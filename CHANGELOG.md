@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.12 (beta) — 2026-11-15
+
+### Added
+- **More places to find artist pictures and album covers.** Choose Artist
+  Image now also searches TheAudioDB, and Download Album Art also searches
+  Deezer, iTunes and TheAudioDB, alongside MusicBrainz and the Cover Art
+  Archive. A dropdown next to the search box picks "All sources" or just
+  one (it remembers the choice), and every result says where it came from.
+- **Fanart.tv and Discogs**, for those with a free key of their own.
+  Settings → Library → Artwork sources has a switch for each (off until you
+  turn it on), a field for the key or token, and a Get a Key… button that
+  opens the page where you sign in and make one.
+- **Use a picture from a link.** Both pickers have a field to paste a link
+  to any picture on the web.
+
+### Changed
+- **Automatic artist pictures look further.** When Deezer has no artist
+  with exactly that name, Konos tries TheAudioDB, then Fanart.tv and
+  Discogs if they're on. If a source can't be reached, the artist is tried
+  again next time instead of being written off for a month.
+
 ## 0.7.11 (beta) — 2026-11-08
 
 ### Changed

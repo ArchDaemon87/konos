@@ -42,6 +42,12 @@ static const QHash<QString, QVariant> &defaults()
         {"privacy/history", true},
         {"privacy/positions", true},
         {"privacy/metaNetwork", false},
+        {"art/fanart", false},        // Fanart.tv artwork: needs the user's own key
+        {"art/fanartKey", ""},
+        {"art/discogs", false},       // Discogs artwork: needs the user's own token
+        {"art/discogsToken", ""},
+        {"art/artistSource", ""},     // Choose Artist Image: "" all sources, or one source id
+        {"art/albumSource", ""},      // Download Album Art: the same
         {"controls/seekStep", 10},
         {"controls/volumeStep", 5},
         {"controls/wheel", 0},

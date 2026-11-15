@@ -1,9 +1,11 @@
 #include "datafile.h"
 #include "musiceditors.h"
 #include "artistimages.h"
+#include "artsources.h"
 #include "filedialogs.h"
 #include "library.h"
 #include "musicindex.h"
+#include "prefs.h"
 #include "theme.h"
 #include "version.h"
 #include "widgets.h"
@@ -66,76 +68,134 @@ QString credit(const QJsonArray &credits)
 
 TagLib::String tl(const QString &s) { return TagLib::String(s.toStdString(), TagLib::String::UTF8); }
 
-const char *const kUserAgent = "Konos/" KONOS_VERSION " ( desktop media player )";
+using ArtSources::musicBrainz;
 
-// A request to the MusicBrainz web service. Queued so requests go out at most
-// once a second, as MusicBrainz asks (shared by every editor).
-void musicBrainz(QObject *context, const QString &path, const QList<QPair<QString, QString>> &query,
-                 std::function<void(const QJsonObject &reply, const QString &error)> done, int attempt = 0)
+// "All sources" or one of them, for a picker's search; remembers the choice.
+Dropdown *sourcePicker(const QStringList &sources, const QString &prefKey)
 {
-    static qint64 nextRequest = 0;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    // When it's busy (503, its rate limit), wait longer and ask again.
-    const qint64 wait = qMax<qint64>(0, nextRequest - now) + attempt * 1500;
-    nextRequest = qMax(now, nextRequest) + 1100 + attempt * 1500;
-    QPointer<QObject> self(context);
-    QTimer::singleShot(int(wait), context, [self, path, query, done, attempt] {
-        if (!self)
-            return;
-        QUrl url("https://musicbrainz.org/ws/2/" + path);
-        QUrlQuery q;
-        for (const auto &kv : query)
-            q.addQueryItem(kv.first, kv.second);
-        q.addQueryItem("fmt", "json");
-        url.setQuery(q);
-        QNetworkRequest req(url);
-        // MusicBrainz asks every program to name itself.
-        req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
-        req.setRawHeader("Accept", "application/json");
-        req.setTransferTimeout(20000);
-        QNetworkReply *reply = ArtistImages::instance().network()->get(req);
-        QObject::connect(reply, &QNetworkReply::finished, self, [self, reply, path, query, done, attempt] {
-            reply->deleteLater();
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (status == 503 && attempt < 3)
-                musicBrainz(self, path, query, done, attempt + 1);
-            else if (status == 503)
-                done({}, QObject::tr("MusicBrainz is busy; try again in a moment."));
-            else if (reply->error() != QNetworkReply::NoError)
-                done({}, QObject::tr("Couldn't reach MusicBrainz (%1).").arg(reply->errorString()));
-            else
-                done(QJsonDocument::fromJson(reply->readAll()).object(), QString());
-        });
-    });
+    auto *d = new Dropdown;
+    d->setToolTip(QObject::tr("Where to search. More sources can be switched on in Settings → Library."));
+    d->addItem(QObject::tr("All sources"), QString());
+    for (const QString &source : sources)
+        d->addItem(ArtSources::label(source), source);
+    const int i = d->findData(prefs().string(prefKey));
+    d->setCurrentIndex(i < 0 ? 0 : i);
+    QObject::connect(d, &QComboBox::currentIndexChanged, d,
+                     [d, prefKey] { prefs().set(prefKey, d->currentData().toString()); });
+    return d;
 }
 
-// A picture from the web (following redirects, as the Cover Art Archive's do).
-QNetworkReply *download(const QString &url, int timeoutMs = 60000)
+QStringList chosenSources(const Dropdown *picker, const QStringList &all)
 {
-    QNetworkRequest req{QUrl(url)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    req.setTransferTimeout(timeoutMs);
-    return ArtistImages::instance().network()->get(req);
+    const QString one = picker->currentData().toString();
+    return one.isEmpty() ? all : QStringList{one};
 }
 
-// A cover from the Cover Art Archive ("…/front"): 1200 pixels across, else
-// 500, else the picture as uploaded (older uploads lack the bigger sizes).
-void downloadCover(QObject *context, const QString &front, std::function<void(const QByteArray &, const QString &)> done,
-                   int step = 0)
+bool isLink(const QString &s) { return s.startsWith("https://") || s.startsWith("http://"); }
+
+// "Or paste a link to a picture" and its button, under a picker's results.
+QHBoxLayout *linkRow(QLineEdit *&field, QPushButton *&use)
 {
-    static const char *const sizes[] = {"-1200", "-500", ""};
-    QNetworkReply *reply = download(front + sizes[step]);
-    QObject::connect(reply, &QNetworkReply::finished, context, [context, reply, front, done, step] {
+    auto *row = new QHBoxLayout;
+    field = Dialog::field(QObject::tr("Or paste a link to a picture (https://…)"));
+    use = Dialog::button(QObject::tr("Use Link"));
+    use->setEnabled(false);
+    QObject::connect(field, &QLineEdit::textChanged, use, [use](const QString &text) { use->setEnabled(isLink(text.trimmed())); });
+    row->addWidget(field, 1);
+    row->addWidget(use);
+    return row;
+}
+
+// Loads a grid tile's picture from the first of urls that works (a source's
+// small copy, then the full picture). ok: one did.
+void loadThumb(QObject *owner, QListWidgetItem *item, QStringList urls, std::function<bool()> stale,
+               std::function<void(bool ok)> finished)
+{
+    QNetworkReply *reply = ArtSources::get(urls.takeFirst(), 30000);
+    QObject::connect(reply, &QNetworkReply::finished, owner, [owner, reply, item, urls, stale, finished] {
         reply->deleteLater();
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (reply->error() == QNetworkReply::NoError)
-            done(reply->readAll(), {});
-        else if (status == 404 && step < 2)
-            downloadCover(context, front, done, step + 1);
-        else
-            done({}, QObject::tr("Couldn't download the cover (%1).").arg(reply->errorString()));
+        if (stale())
+            return;
+        QPixmap pm;
+        if (reply->error() == QNetworkReply::NoError && pm.loadFromData(reply->readAll())) {
+            item->setIcon(QIcon(pm));
+            finished(true);
+        } else if (!urls.isEmpty()) {
+            loadThumb(owner, item, urls, stale, finished);
+        } else {
+            finished(false);
+        }
     });
+}
+
+// Searches each source and adds what it finds to the grid as it arrives,
+// each picture showing once its thumbnail has loaded (so links that lead
+// nowhere never show). stale: a newer search has started.
+void searchSources(QObject *owner, QListWidget *grid, QLabel *status, const QStringList &sources,
+                   std::function<bool()> stale, std::function<void(const QString &, ArtSources::Done)> run,
+                   const QString &pickText, const QString &noneText)
+{
+    grid->clear();
+    if (sources.isEmpty()) {
+        status->setText(noneText);
+        return;
+    }
+    status->setText(sources.size() == 1 ? QObject::tr("Searching %1…").arg(ArtSources::label(sources.first()))
+                                        : QObject::tr("Searching %1 sources…").arg(sources.size()));
+    QPixmap blank(grid->iconSize());
+    blank.fill(theme().tone(QColor(0x22, 0x22, 0x22)));
+    auto pending = QSharedPointer<int>::create(int(sources.size()));
+    auto thumbs = QSharedPointer<int>::create(0);
+    auto errors = QSharedPointer<QStringList>::create();
+    auto shown = [grid] {
+        int n = 0;
+        for (int i = 0; i < grid->count(); ++i)
+            n += !grid->item(i)->isHidden();
+        return n;
+    };
+    auto settle = [status, pending, thumbs, errors, shown, pickText, noneText] {
+        if (*pending > 0 || *thumbs > 0)
+            return;
+        if (shown() > 0)
+            status->setText(pickText);
+        else if (!errors->isEmpty())
+            status->setText(errors->join(' '));
+        else
+            status->setText(noneText);
+    };
+    for (const QString &source : sources) {
+        run(source, [owner, grid, status, stale, blank, pending, thumbs, errors, settle,
+                     pickText](const QList<ArtSources::Result> &results, const QString &error) {
+            if (stale())
+                return;
+            --*pending;
+            if (!error.isEmpty())
+                *errors << error;
+            for (const ArtSources::Result &r : results) {
+                QStringList about{ArtSources::label(r.source)};
+                if (!r.subtitle.isEmpty())
+                    about << r.subtitle;
+                auto *item = new QListWidgetItem(QIcon(blank), r.title + "\n" + about.join(" · "));
+                item->setData(Qt::UserRole, r.full);
+                item->setToolTip(item->text());
+                grid->addItem(item);
+                item->setHidden(true); // (only takes once it's in the list)
+                ++*thumbs;
+                QStringList urls{r.thumb};
+                if (r.full != r.thumb && !r.full.contains("coverartarchive.org/")) // (no "…/front" size games)
+                    urls << r.full;
+                loadThumb(owner, item, urls, stale, [item, status, thumbs, settle, pickText](bool ok) {
+                    if (ok) {
+                        item->setHidden(false);
+                        status->setText(pickText);
+                    }
+                    --*thumbs;
+                    settle();
+                });
+            }
+            settle();
+        });
+    }
 }
 
 // Edit Metadata's songs. The number, title and artist columns are places on
@@ -403,9 +463,11 @@ ArtistPictureOverlay::ArtistPictureOverlay(const QString &artist, QWidget *windo
     : PanelOverlay(tr("Artist Image — %1").arg(artist), {900, 680}, window), m_artist(artist)
 {
     auto *bar = new QHBoxLayout;
+    m_source = sourcePicker(ArtSources::artistSources(), "art/artistSource");
     m_query = field(tr("Artist name"));
     m_query->setText(artist);
     auto *find = button(tr("Search"));
+    bar->addWidget(m_source);
     bar->addWidget(m_query, 1);
     bar->addWidget(find);
     body()->addLayout(bar);
@@ -419,6 +481,8 @@ ArtistPictureOverlay::ArtistPictureOverlay(const QString &artist, QWidget *windo
     m_results->setWordWrap(true);
     m_results->setUniformItemSizes(true);
     body()->addWidget(m_results, 1);
+    QPushButton *useLink;
+    body()->addLayout(linkRow(m_link, useLink));
 
     auto *foot = new QHBoxLayout;
     auto *fromFile = button(tr("From File…"));
@@ -442,6 +506,13 @@ ArtistPictureOverlay::ArtistPictureOverlay(const QString &artist, QWidget *windo
 
     connect(find, &QPushButton::clicked, this, &ArtistPictureOverlay::search);
     connect(m_query, &QLineEdit::returnPressed, this, &ArtistPictureOverlay::search);
+    connect(m_source, &QComboBox::currentIndexChanged, this, &ArtistPictureOverlay::search);
+    auto pasted = [this] {
+        if (isLink(m_link->text().trimmed()))
+            use(m_link->text().trimmed());
+    };
+    connect(useLink, &QPushButton::clicked, this, pasted);
+    connect(m_link, &QLineEdit::returnPressed, this, pasted);
     connect(m_results, &QListWidget::currentItemChanged, this,
             [this](QListWidgetItem *item) { m_use->setEnabled(item); });
     connect(m_results, &QListWidget::itemDoubleClicked, this,
@@ -465,38 +536,15 @@ void ArtistPictureOverlay::search()
     if (query.isEmpty())
         return;
     const int generation = ++m_generation;
-    m_results->clear();
     m_use->setEnabled(false);
-    m_status->setText(tr("Searching Deezer…"));
-    ArtistImages::instance().search(query, [this, generation](const QList<ArtistImages::Candidate> &found,
-                                                              const QString &error) {
-        if (generation != m_generation)
-            return;
-        if (!error.isEmpty()) {
-            m_status->setText(error);
-            return;
-        }
-        m_status->setText(found.isEmpty() ? tr("No pictures found. Try another spelling, or use a file.")
-                                          : tr("Pick the right picture."));
-        QPixmap blank(150, 150);
-        blank.fill(theme().tone(QColor(0x22, 0x22, 0x22)));
-        for (const auto &c : found) {
-            auto *item = new QListWidgetItem(QIcon(blank), c.fans > 0 ? tr("%1\n%2 fans").arg(c.name, QLocale().toString(c.fans))
-                                                                      : c.name);
-            item->setData(Qt::UserRole, c.picture);
-            item->setToolTip(c.name);
-            m_results->addItem(item);
-            // Thumbnails arrive one by one.
-            QNetworkReply *reply = ArtistImages::instance().network()->get(QNetworkRequest(QUrl(c.thumb)));
-            const int row = m_results->count() - 1;
-            connect(reply, &QNetworkReply::finished, this, [this, reply, row, generation] {
-                reply->deleteLater();
-                QPixmap pm;
-                if (generation == m_generation && pm.loadFromData(reply->readAll()) && row < m_results->count())
-                    m_results->item(row)->setIcon(QIcon(pm));
-            });
-        }
-    });
+    QPointer<ArtistPictureOverlay> self(this);
+    searchSources(this, m_results, m_status, chosenSources(m_source, ArtSources::artistSources()),
+                  [self, generation] { return !self || generation != self->m_generation; },
+                  [this, query](const QString &source, ArtSources::Done done) {
+                      ArtSources::searchArtists(this, source, query, done);
+                  },
+                  tr("Pick the right picture."),
+                  tr("No pictures found. Try another spelling or source, paste a link, or use a file."));
 }
 
 void ArtistPictureOverlay::use(const QString &urlOrFile)
@@ -687,7 +735,7 @@ AlbumEditorOverlay::AlbumEditorOverlay(const QStringList &tracks, QWidget *windo
 void AlbumEditorOverlay::musicBrainz(const QString &path, const QList<QPair<QString, QString>> &query,
                                      std::function<void(const QJsonObject &, const QString &)> done)
 {
-    ::musicBrainz(this, path, query, std::move(done));
+    ArtSources::musicBrainz(this, path, query, std::move(done));
 }
 
 void AlbumEditorOverlay::searchMusicBrainz()
@@ -884,7 +932,7 @@ void AlbumEditorOverlay::save()
     }
     m_status->setText(tr("Downloading the cover…"));
     QPointer<AlbumEditorOverlay> self(this);
-    downloadCover(this, "https://coverartarchive.org/release/" + m_releaseId + "/front",
+    ArtSources::download(this, "https://coverartarchive.org/release/" + m_releaseId + "/front",
                   [self, finish, tracks = m_tracks](const QByteArray &image, QString error) mutable {
         if (!self)
             return;
@@ -910,9 +958,11 @@ AlbumArtOverlay::AlbumArtOverlay(const QStringList &tracks, QWidget *window)
         m_artist = t->albumArtist.isEmpty() ? t->artist : t->albumArtist;
     }
     auto *bar = new QHBoxLayout;
+    m_source = sourcePicker(ArtSources::albumSources(), "art/albumSource");
     m_query = field(tr("Album and artist"));
     m_query->setText((m_album + " " + m_artist).trimmed());
     auto *find = button(tr("Search"));
+    bar->addWidget(m_source);
     bar->addWidget(m_query, 1);
     bar->addWidget(find);
     body()->addLayout(bar);
@@ -926,6 +976,8 @@ AlbumArtOverlay::AlbumArtOverlay(const QStringList &tracks, QWidget *window)
     m_results->setWordWrap(true);
     m_results->setUniformItemSizes(true);
     body()->addWidget(m_results, 1);
+    QPushButton *useLink;
+    body()->addLayout(linkRow(m_link, useLink));
 
     m_folderCopy = new QCheckBox(tr("Also save it as cover.jpg in the album folder"));
     // Ticked when there's a cover.jpg already, so it doesn't go on showing the old one.
@@ -951,6 +1003,13 @@ AlbumArtOverlay::AlbumArtOverlay(const QStringList &tracks, QWidget *window)
 
     connect(find, &QPushButton::clicked, this, &AlbumArtOverlay::search);
     connect(m_query, &QLineEdit::returnPressed, this, &AlbumArtOverlay::search);
+    connect(m_source, &QComboBox::currentIndexChanged, this, &AlbumArtOverlay::search);
+    auto pasted = [this] {
+        if (isLink(m_link->text().trimmed()))
+            apply(m_link->text().trimmed());
+    };
+    connect(useLink, &QPushButton::clicked, this, pasted);
+    connect(m_link, &QLineEdit::returnPressed, this, pasted);
     connect(m_results, &QListWidget::currentItemChanged, this,
             [this](QListWidgetItem *item) { m_use->setEnabled(item && !item->isHidden()); });
     connect(m_results, &QListWidget::itemDoubleClicked, this,
@@ -977,82 +1036,15 @@ void AlbumArtOverlay::search()
     if (text.isEmpty())
         return;
     const int generation = ++m_generation;
-    m_results->clear();
     m_use->setEnabled(false);
-    m_status->setText(tr("Searching MusicBrainz…"));
-    // The album and artist fields when it's still what was filled in, else free text.
-    auto quoted = [](QString s) { return "\"" + s.replace('"', ' ') + "\""; };
-    QString query = text;
-    if (!m_album.isEmpty() && text == (m_album + " " + m_artist).trimmed())
-        query = "releasegroup:" + quoted(m_album) + (m_artist.isEmpty() ? QString() : " AND artist:" + quoted(m_artist));
-    // Release groups: an album once, however many pressings it had.
-    musicBrainz(this, "release-group/", {{"query", query}, {"limit", "24"}},
-                [this, generation](const QJsonObject &reply, const QString &error) {
-        if (generation != m_generation)
-            return;
-        if (!error.isEmpty()) {
-            m_status->setText(error);
-            return;
-        }
-        // Albums with this very title first (MusicBrainz's order otherwise).
-        QJsonArray groups;
-        QList<QJsonValue> rest;
-        for (const QJsonValue &v : reply.value("release-groups").toArray()) {
-            const QJsonObject g = v.toObject();
-            if (g.value("primary-type").toString() == "Album" &&
-                g.value("title").toString().compare(m_album, Qt::CaseInsensitive) == 0)
-                groups.append(v);
-            else
-                rest << v;
-        }
-        for (const QJsonValue &v : rest)
-            groups.append(v);
-        if (groups.isEmpty()) {
-            m_status->setText(tr("No albums found. Try different words, or use a file."));
-            return;
-        }
-        m_status->setText(tr("Looking for covers…"));
-        QPixmap blank(170, 170);
-        blank.fill(theme().tone(QColor(0x22, 0x22, 0x22)));
-        auto pending = QSharedPointer<int>::create(int(groups.size()));
-        for (const QJsonValue &v : groups) {
-            const QJsonObject g = v.toObject();
-            const QString id = g.value("id").toString();
-            QStringList info;
-            if (!g.value("first-release-date").toString().isEmpty())
-                info << g.value("first-release-date").toString().left(4);
-            if (!g.value("primary-type").toString().isEmpty())
-                info << g.value("primary-type").toString();
-            auto *item = new QListWidgetItem(QIcon(blank), g.value("title").toString() + "\n" +
-                                                               credit(g.value("artist-credit").toArray()) +
-                                                               (info.isEmpty() ? QString() : " · " + info.join(" · ")));
-            item->setData(Qt::UserRole, "https://coverartarchive.org/release-group/" + id + "/front");
-            item->setToolTip(item->text());
-            item->setHidden(true); // until its cover turns up (not every album has one)
-            m_results->addItem(item);
-            QNetworkReply *thumb = download("https://coverartarchive.org/release-group/" + id + "/front-250", 30000);
-            connect(thumb, &QNetworkReply::finished, this, [this, thumb, item, generation, pending] {
-                thumb->deleteLater();
-                if (generation != m_generation)
-                    return;
-                QPixmap pm;
-                if (thumb->error() == QNetworkReply::NoError && pm.loadFromData(thumb->readAll())) {
-                    item->setIcon(QIcon(pm));
-                    item->setHidden(false);
-                }
-                int shown = 0;
-                for (int i = 0; i < m_results->count(); ++i)
-                    shown += !m_results->item(i)->isHidden();
-                if (--*pending == 0) {
-                    m_status->setText(shown ? tr("Pick the cover that matches your copy.")
-                                            : tr("None of these albums has a cover in the Cover Art Archive. "
-                                                 "Try different words, or use a file."));
-                } else if (shown) {
-                    m_status->setText(tr("Pick the cover that matches your copy."));
-                }
-            });
-        }
-    });
+    QPointer<AlbumArtOverlay> self(this);
+    searchSources(this, m_results, m_status, chosenSources(m_source, ArtSources::albumSources()),
+                  [self, generation] { return !self || generation != self->m_generation; },
+                  [this, text](const QString &source, ArtSources::Done done) {
+                      ArtSources::searchAlbums(this, source, text, m_album, m_artist, done);
+                  },
+                  tr("Pick the cover that matches your copy."),
+                  tr("No covers found. Try different words or another source, paste a link, or use a file."));
 }
 
 void AlbumArtOverlay::apply(const QString &urlOrFile)
@@ -1072,7 +1064,7 @@ void AlbumArtOverlay::apply(const QString &urlOrFile)
         self->m_status->setText(error);
         self->m_use->setEnabled(self->m_results->currentItem());
     };
-    if (!urlOrFile.startsWith("https://")) {
+    if (!isLink(urlOrFile)) {
         QFile f(urlOrFile);
         if (!f.open(QIODevice::ReadOnly)) {
             m_status->setText(tr("Couldn't read %1.").arg(QFileInfo(urlOrFile).fileName()));
@@ -1084,7 +1076,7 @@ void AlbumArtOverlay::apply(const QString &urlOrFile)
         return;
     }
     m_status->setText(tr("Downloading the cover…"));
-    downloadCover(this, urlOrFile, [self, embed](const QByteArray &image, const QString &error) {
+    ArtSources::download(this, urlOrFile, [self, embed](const QByteArray &image, const QString &error) {
         if (!self)
             return;
         if (!error.isEmpty()) {

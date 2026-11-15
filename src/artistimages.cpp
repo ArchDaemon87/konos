@@ -1,5 +1,6 @@
 #include "datafile.h"
 #include "artistimages.h"
+#include "artsources.h"
 #include "version.h"
 #include "library.h"
 
@@ -20,15 +21,7 @@
 #include <QUrlQuery>
 
 namespace {
-// "AC/DC" and "ac-dc" are the same artist; so are "Sigur Rós" and "sigur rós".
-QString normalised(const QString &name)
-{
-    QString out;
-    for (const QChar ch : name.toCaseFolded())
-        if (ch.isLetterOrNumber())
-            out += ch;
-    return out;
-}
+using ArtSources::normalised;
 
 QNetworkRequest request(const QUrl &url)
 {
@@ -86,7 +79,7 @@ QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
             if (QFile::exists(d + "/" + n))
                 return m_known[name] = d + "/" + n;
 
-    // 2. One fetched earlier. A ".none" marker means Deezer had nothing; ask
+    // 2. One fetched earlier. A ".none" marker means no source had one; ask
     //    again after a month in case it has since.
     const QString base = cacheBase(name);
     if (QFile::exists(base + ".jpg"))
@@ -115,33 +108,6 @@ QNetworkAccessManager *ArtistImages::network()
 bool ArtistImages::hasChoice(const QString &name) const
 {
     return QFile::exists(cacheBase(name) + ".user.jpg");
-}
-
-void ArtistImages::search(const QString &query,
-                          std::function<void(const QList<Candidate> &, const QString &error)> done)
-{
-    QUrl url("https://api.deezer.com/search/artist");
-    url.setQuery(QUrlQuery{{"q", query}, {"limit", "24"}});
-    QNetworkReply *reply = network()->get(request(url));
-    connect(reply, &QNetworkReply::finished, this, [reply, done] {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            done({}, tr("Couldn't reach Deezer (%1).").arg(reply->errorString()));
-            return;
-        }
-        QList<Candidate> out;
-        for (const QJsonValue &v : QJsonDocument::fromJson(reply->readAll()).object().value("data").toArray()) {
-            const QJsonObject o = v.toObject();
-            Candidate c;
-            c.name = o.value("name").toString();
-            c.thumb = o.value("picture_medium").toString();
-            c.picture = o.value("picture_xl").toString();
-            c.fans = o.value("nb_fan").toInt();
-            if (!c.thumb.isEmpty() && !c.thumb.contains("/artist//"))
-                out << c;
-        }
-        done(out, QString());
-    });
 }
 
 void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::function<void(const QString &)> done)
@@ -229,14 +195,44 @@ void ArtistImages::next()
             break;
         }
         if (picture.isEmpty()) {
-            done(name, {});
+            QStringList rest = ArtSources::artistSources();
+            rest.removeAll(ArtSources::Deezer);
+            fallback(name, rest);
             return;
         }
-        QNetworkReply *img = m_net->get(request(QUrl(picture)));
-        connect(img, &QNetworkReply::finished, this, [this, img, name] {
-            img->deleteLater();
-            done(name, img->error() == QNetworkReply::NoError ? img->readAll() : QByteArray());
-        });
+        fetch(name, picture);
+    });
+}
+
+void ArtistImages::fallback(const QString &name, QStringList sources, bool failed)
+{
+    if (sources.isEmpty()) {
+        if (failed) {
+            // A source couldn't be asked: don't write it off for a month,
+            // try again next time the list is shown.
+            m_queued.remove(name);
+            m_busy = false;
+            m_pace.start();
+        } else {
+            done(name, {});
+        }
+        return;
+    }
+    const QString source = sources.takeFirst();
+    ArtSources::findArtistPicture(this, source, name, [this, name, sources, failed](const QString &url, bool error) {
+        if (url.isEmpty())
+            fallback(name, sources, failed || error);
+        else
+            fetch(name, url);
+    });
+}
+
+void ArtistImages::fetch(const QString &name, const QString &url)
+{
+    QNetworkReply *img = m_net->get(request(QUrl(url)));
+    connect(img, &QNetworkReply::finished, this, [this, img, name] {
+        img->deleteLater();
+        done(name, img->error() == QNetworkReply::NoError ? img->readAll() : QByteArray());
     });
 }
 

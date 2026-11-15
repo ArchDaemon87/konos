@@ -22,6 +22,7 @@
 #include "durations.h"
 #include <QAbstractItemView>
 #include <QListView>
+#include <QLineEdit>
 #include <QListWidget>
 #include "chrome.h"
 #include "effects.h"
@@ -161,7 +162,15 @@ void MainWindow::runDevScript()
             }
             else if (cmd == "artistpic") // artistpic:Name
                 (new ArtistPictureOverlay(arg, this))->open();
-            else if (cmd == "albumedit") { // albumedit:Album name (no album artist)
+            else if (cmd == "albumart") { // albumart:search text (Download Album Art with no songs)
+                auto *overlay = new AlbumArtOverlay({}, this);
+                overlay->open();
+                for (auto *f : overlay->findChildren<QLineEdit *>())
+                    if (f->placeholderText() == tr("Album and artist")) {
+                        f->setText(arg);
+                        emit f->returnPressed();
+                    }
+            } else if (cmd == "albumedit") { // albumedit:Album name (no album artist)
                 QStringList tracks;
                 for (const auto &g : musicIndex().groups(MusicIndex::Album))
                     if (g.name == arg)

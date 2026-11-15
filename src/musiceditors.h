@@ -6,6 +6,7 @@
 #include <QWidget>
 #include <functional>
 
+class Dropdown;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -38,7 +39,8 @@ private:
 };
 
 // Music → Artists → right-click → "Choose Artist Image…": pick one of the
-// pictures Deezer has for that name (or similar names), or a file.
+// pictures the artwork sources (ArtSources) have for that name (or similar
+// names), a picture from a link, or a file.
 class ArtistPictureOverlay : public PanelOverlay {
     Q_OBJECT
 public:
@@ -49,7 +51,8 @@ private:
     void use(const QString &urlOrFile);
 
     QString m_artist;
-    QLineEdit *m_query;
+    Dropdown *m_source;
+    QLineEdit *m_query, *m_link;
     QListWidget *m_results;
     QLabel *m_status;
     QPushButton *m_use;
@@ -97,8 +100,8 @@ private:
 };
 
 // Music → album → right-click → Edit → "Download Album Art…": covers from the
-// Cover Art Archive (found through MusicBrainz), or a picture file, embedded
-// into the album's songs.
+// artwork sources (ArtSources), a link, or a picture file, embedded into the
+// album's songs.
 class AlbumArtOverlay : public PanelOverlay {
     Q_OBJECT
 public:
@@ -110,7 +113,8 @@ private:
 
     QStringList m_tracks;
     QString m_album, m_artist;
-    QLineEdit *m_query;
+    Dropdown *m_source;
+    QLineEdit *m_query, *m_link;
     QListWidget *m_results;
     QCheckBox *m_folderCopy;
     QLabel *m_status;

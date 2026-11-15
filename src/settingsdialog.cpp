@@ -1068,6 +1068,50 @@ QWidget *SettingsOverlay::pageLibrary()
     v->addWidget(note(tr("Folders are browsed live; nothing is imported or copied. Thumbnails are generated with "
                          "ffmpegthumbnailer or ffmpeg when installed.")));
 
+    v->addSpacing(16);
+    v->addWidget(sectionHeading(tr("Artwork sources")));
+    v->addWidget(note(tr("Choose Artist Image and Download Album Art search Deezer, iTunes, TheAudioDB and "
+                         "MusicBrainz (with the Cover Art Archive), which need no account. Two more sources need a "
+                         "free key of your own: sign in on their site, create the key, and paste it here. They stay "
+                         "off until you switch them on.")));
+    // A keyed source: switch, key field and a button to the page that makes a key.
+    auto keyedSource = [this, v](const QString &name, const QString &flagKey, const QString &keyKey,
+                                 const QString &keyLabel, const QString &placeholder, const QString &info,
+                                 const QString &signUp) {
+        v->addWidget(settingRow(name, prefToggle(flagKey, this), info));
+        auto *row = new QWidget;
+        auto *lay = new QHBoxLayout(row);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(10);
+        auto *key = new QLineEdit(prefs().string(keyKey));
+        key->setPlaceholderText(placeholder);
+        key->setEchoMode(QLineEdit::PasswordEchoOnEdit);
+        key->setFixedSize(330, 40);
+        auto *get = new QPushButton(tr("Get a Key…"));
+        get->setCursor(Qt::PointingHandCursor);
+        get->setFixedHeight(40);
+        get->setToolTip(signUp);
+        lay->addWidget(key);
+        lay->addWidget(get);
+        v->addWidget(settingRow(keyLabel, row));
+        // The key field waits for the switch; the link to get one is always there.
+        auto sync = [key, flagKey] { key->setEnabled(prefs().flag(flagKey)); };
+        sync();
+        connect(&prefs(), &Prefs::changed, key, [sync, flagKey](const QString &k) {
+            if (k == flagKey)
+                sync();
+        });
+        connect(key, &QLineEdit::editingFinished, this, [key, keyKey] { prefs().set(keyKey, key->text().trimmed()); });
+        connect(get, &QPushButton::clicked, this, [signUp] { QDesktopServices::openUrl(QUrl(signUp)); });
+    };
+    keyedSource(tr("Fanart.tv"), "art/fanart", "art/fanartKey", tr("API key"), tr("Paste your API key"),
+                tr("High-quality artist photos and album covers. Sign in at fanart.tv, then get a personal API key."),
+                "https://fanart.tv/get-an-api-key/");
+    keyedSource(tr("Discogs"), "art/discogs", "art/discogsToken", tr("Token"), tr("Paste your token"),
+                tr("A huge catalogue, rare and vinyl releases included. Sign in at discogs.com, then under "
+                   "Settings → Developers choose Generate new token."),
+                "https://www.discogs.com/settings/developers");
+
     QVBoxLayout *adv = advancedSection(v);
     adv->addWidget(settingRow(tr("Show hidden files and folders"), prefToggle("library/showHidden", this),
                               tr("Names starting with a dot")));

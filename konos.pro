@@ -42,6 +42,7 @@ SOURCES += \
     src/mediainfocard.cpp \
     src/appstyle.cpp \
     src/artistimages.cpp \
+    src/artsources.cpp \
     src/chrome.cpp \
     src/disc.cpp \
     src/effects.cpp \
@@ -86,6 +87,7 @@ HEADERS += \
     src/subtitletimeline.h \
     src/mediainfocard.h \
     src/artistimages.h \
+    src/artsources.h \
     src/chrome.h \
     src/disc.h \
     src/effects.h \

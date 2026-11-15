@@ -12,7 +12,8 @@ class QNetworkAccessManager;
 
 // Pictures of artists for Music → Artists ("Artist image"). Uses an
 // artist.jpg (or .png/.webp) in the artist's folder if there is one, otherwise
-// looks the name up on Deezer's public catalogue and caches the picture.
+// looks the name up on Deezer's public catalogue, then on the other artwork
+// sources that are on (ArtSources), and caches the picture.
 // Nothing is looked up unless the user picks "Artist image".
 class ArtistImages : public QObject {
     Q_OBJECT
@@ -25,11 +26,6 @@ public:
     QString image(const QString &name, const QStringList &trackPaths);
 
     // Choosing a picture by hand (Artists → right-click → Choose Artist Image).
-    struct Candidate {
-        QString name, thumb, picture; // thumb: small image URL, picture: large
-        int fans = 0;
-    };
-    void search(const QString &query, std::function<void(const QList<Candidate> &, const QString &error)> done);
     // Fetches a URL (or reads a file) and keeps it as the artist's picture,
     // ahead of artist.jpg and the automatic one.
     void choose(const QString &name, const QString &urlOrFile, std::function<void(const QString &error)> done);
@@ -45,6 +41,8 @@ private:
     QString cacheBase(const QString &name) const;
     void store(const QString &name, const QByteArray &data, std::function<void(const QString &)> done);
     void next();
+    void fallback(const QString &name, QStringList sources, bool failed = false); // after Deezer: the others in turn
+    void fetch(const QString &name, const QString &url);
     void done(const QString &name, const QByteArray &data);
 
     QNetworkAccessManager *m_net = nullptr;

@@ -390,8 +390,15 @@ QImage VideoWidget::snapshot() const
         img = img.copy(src);
     if (m_rotation) // as shown: rotated, then flipped
         img = img.transformed(QTransform().rotate(90 * m_rotation));
-    if (m_flipH || m_flipV)
+    if (m_flipH || m_flipV) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
         img = img.flipped((m_flipH ? Qt::Horizontal : Qt::Orientations()) | (m_flipV ? Qt::Vertical : Qt::Orientations()));
+#else
+        // QImage::flipped() arrived in Qt 6.9; older Qt (Debian stable, Ubuntu LTS)
+        // only has mirrored().
+        img = img.mirrored(m_flipH, m_flipV);
+#endif
+    }
     return img;
 }
 

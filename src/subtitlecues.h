@@ -1,5 +1,7 @@
 #pragma once
 
+#include "subtitleparse.h"
+
 #include <QHash>
 #include <QList>
 #include <QObject>
@@ -13,10 +15,7 @@ class QProcess;
 class SubtitleCues : public QObject {
     Q_OBJECT
 public:
-    struct Cue {
-        qint64 start, end; // ms
-        QString text;      // one line, formatting removed
-    };
+    using Cue = SubtitleCue;
     enum State { Unknown, Loading, Ready, Failed };
 
     static SubtitleCues &instance();

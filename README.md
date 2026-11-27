@@ -106,8 +106,8 @@ it from this tree, following `packaging/flatpak/README.md`:
 
 ```sh
 flatpak-builder --user --install --force-clean --state-dir=.flatpak-builder \
-    .flatpak-build packaging/flatpak/io.gitlab.thedoodabides87.Konos.yaml
-flatpak run io.gitlab.thedoodabides87.Konos
+    .flatpak-build packaging/flatpak/io.github.TheDoodAbides87.Konos.yaml
+flatpak run io.github.TheDoodAbides87.Konos
 ```
 
 ### Other Linux distributions (AppImage)

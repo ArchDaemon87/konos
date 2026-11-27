@@ -56,7 +56,7 @@ if [ $BUILD_ONLY = 1 ] && [ -n "$(git status --porcelain)" ]; then
     # A test build of uncommitted work: the files git knows about or would add.
     echo ">> source archive of the working tree (uncommitted changes included)"
     git ls-files -z --cached --others --exclude-standard | grep -zv '^VLC Redesign (Community)/' |
-        tar --null -T - --transform "s,^,konos-$PKGVER/," -czf "$ARCH_DIR/konos-$PKGVER.tar.gz"
+        tar --null -T - --ignore-failed-read --transform "s,^,konos-$PKGVER/," -czf "$ARCH_DIR/konos-$PKGVER.tar.gz"
 else
     echo ">> source archive of HEAD"
     git archive --format=tar.gz --prefix="konos-$PKGVER/" -o "$ARCH_DIR/konos-$PKGVER.tar.gz" HEAD

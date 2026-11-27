@@ -103,6 +103,6 @@ echo
 echo "Built into $DIST:"
 printf '  %s\n' "${PKGS[@]##*/}" konos.db konos.db.tar.gz konos.files konos.files.tar.gz ${APPIMAGE:+"$(basename "$APPIMAGE")"} version.json
 echo
-echo "To release, tag this commit and push the tag; CI builds the same files and"
-echo "publishes them with GitLab Pages:"
-echo "  git tag $VERSION_LABEL && git push origin $VERSION_LABEL"
+echo "To release, tag this commit and push the tag to your GitLab remote; CI"
+echo "builds the same files and publishes them with GitLab Pages:"
+echo "  git tag $VERSION_LABEL && git push <gitlab-remote> $VERSION_LABEL"

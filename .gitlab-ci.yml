@@ -69,7 +69,9 @@ pages:
   rules:
     - if: $CI_COMMIT_TAG
   before_script:
-    - pacman -Syu --noconfirm --needed base-devel git qt6-base qt6-svg taglib libvlc curl
+    - pacman -Syu --noconfirm --needed base-devel git qt6-base qt6-svg qt6-wayland taglib
+      hicolor-icon-theme libvlc vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-ass
+      vlc-plugin-freetype curl
   script:
     # makepkg refuses to run as root, so the whole tree is built as a user.
     - useradd -m builder

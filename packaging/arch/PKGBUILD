@@ -3,13 +3,20 @@
 # Built by packaging/release.sh from a `git archive` of the source tree, then
 # published to the [konos] pacman repository (the releases repo on GitHub).
 # To build by hand: packaging/release.sh --build-only
+#
+# Split package: one source tarball, one build of each flavour.
+#   konos          the plain player
+#   konos-omarchy  the same player following the Omarchy desktop theme
+# Both install the same files, so konos-omarchy conflicts with konos and
+# provides it: pacman can swap one for the other, and only one is installed.
 
-pkgname=konos
-pkgver=0.7.12beta
+pkgbase=konos
+pkgname=('konos' 'konos-omarchy')
+pkgver=0.7.13beta
 pkgrel=1
 pkgdesc="Konos Media Player: plays videos, music, discs and streams (libVLC)"
 arch=('x86_64')
-url="https://github.com/TheDoodAbides87/konos-releases"
+url="https://github.com/TheDoodAbides87/konos"
 license=('MIT')
 depends=(
     'qt6-base' 'qt6-svg' 'qt6-wayland' 'taglib' 'hicolor-icon-theme'
@@ -41,13 +48,28 @@ options=('!debug')
 
 build() {
     cd "konos-$pkgver"
-    mkdir -p build
-    cd build
-    qmake6 ../konos.pro CONFIG+=omarchy
-    make
+    for variant in plain omarchy; do
+        mkdir -p "build-$variant"
+        cd "build-$variant"
+        if [ "$variant" = omarchy ]; then
+            qmake6 ../konos.pro CONFIG+=omarchy
+        else
+            qmake6 ../konos.pro
+        fi
+        make
+        cd ..
+    done
 }
 
-package() {
-    cd "konos-$pkgver/build"
-    make INSTALL_ROOT="$pkgdir" install
+package_konos() {
+    cd "konos-$pkgver"
+    make -C build-plain INSTALL_ROOT="$pkgdir" install
+}
+
+package_konos-omarchy() {
+    pkgdesc="Konos Media Player following the Omarchy desktop theme (libVLC)"
+    provides=('konos')
+    conflicts=('konos')
+    cd "konos-$pkgver"
+    make -C build-omarchy INSTALL_ROOT="$pkgdir" install
 }

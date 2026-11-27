@@ -11,6 +11,10 @@ packaging/arch/*.tar.gz
 packaging/arch/*.pkg.tar.*
 dist/
 
+# Flatpak build output and state (see packaging/flatpak)
+.flatpak-build/
+.flatpak-builder/
+
 # Design reference screenshots from the VLC community redesign (not ours to publish)
 VLC Redesign (Community)/
 

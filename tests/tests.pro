@@ -10,9 +10,11 @@ INCLUDEPATH += ../src
 
 SOURCES += \
     tst_konos.cpp \
+    ../src/updatemanifest.cpp \
     ../src/versioncmp.cpp \
     ../src/subtitleparse.cpp
 
 HEADERS += \
+    ../src/updatemanifest.h \
     ../src/versioncmp.h \
     ../src/subtitleparse.h

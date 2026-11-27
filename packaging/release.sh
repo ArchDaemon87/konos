@@ -42,6 +42,7 @@ if [ -n "${CI_COMMIT_TAG:-}" ] && [ "$CI_COMMIT_TAG" != "$VERSION_LABEL" ]; then
 fi
 
 cd "$ROOT"
+export MAKEFLAGS="${MAKEFLAGS:--j$(nproc)}"
 if [ "$(sed -n 's/^pkgver=//p' "$ARCH_DIR/PKGBUILD")" != "$PKGVER" ]; then
     echo "packaging/arch/PKGBUILD has pkgver=$(sed -n 's/^pkgver=//p' "$ARCH_DIR/PKGBUILD"); src/version.h says $PKGVER." >&2
     echo "Set pkgver=$PKGVER (and pkgrel=1) in the PKGBUILD and commit it." >&2

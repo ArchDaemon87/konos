@@ -92,6 +92,12 @@ public:
     void showFolder(Section section, const QString &path);
     // Music → view ("songs", "albums", "artists", "genres", "folders"), optionally one group in it.
     void showMusic(const QString &view, const QString &groupKey = QString(), const QString &albumKey = QString());
+    // The Music section's views, in menu order: {view, icon name}. The root
+    // page lists them and the sidebar's Music item drops them down.
+    static QList<QPair<QString, QString>> musicMenuEntries();
+    static QString musicLabel(const QString &view);
+    QString musicView() const { return m_loc.music; } // "": the root page
+    QString folder() const { return m_loc.path; }
     // The now-playing links: open a track's album or artist. False when the
     // track isn't in the music index (or has no tags to go by).
     bool showAlbumOf(const QString &trackPath);
@@ -166,6 +172,7 @@ private:
     int viewMode() const;
     QList<Column> detailColumns() const;
     void addPinAction(class QMenu &menu, const QModelIndex &index);
+    void addFavoriteAction(class QMenu &menu, const QModelIndex &index, bool isAlbum);
     Library::Pin pinFor(const QModelIndex &index) const;
     Library::Pin pinForHere() const;
     void reloadNetwork(int &order, QString &empty);
@@ -221,6 +228,11 @@ private:
 
     QWidget *m_header;
     QHBoxLayout *m_crumbs;
+    QWidget *m_crumbHost = nullptr;
+    // Fit the header to the width: the breadcrumb keeps its room, the count and
+    // the artist-image choice give way, and the crumbs elide from the left.
+    void fitCrumbs();
+    bool m_wantArtistArt = false;
     IconButton *m_backBtn, *m_fwdBtn, *m_sortBtn, *m_viewBtn, *m_moreBtn;
     IconButton *m_searchBtn = nullptr, *m_popBtn = nullptr;
     IconButton *m_repeatBtn = nullptr, *m_shuffleBtn = nullptr, *m_removeBtn = nullptr, *m_addBtn = nullptr;
@@ -231,7 +243,7 @@ private:
     QPointer<AlbumTracksPanel> m_albumPanel;
     int m_albumAnchor = -1, m_albumWidth = 0; // where and how wide it was laid out
     QLabel *m_count;
-    class Dropdown *m_artistArt = nullptr; // Artists: "Artist image" / "Album cover"
+    class SegmentedToggle *m_artistArt = nullptr; // Artists: artist images or album covers
     QLabel *m_title = nullptr;
     QLineEdit *m_search;
 };

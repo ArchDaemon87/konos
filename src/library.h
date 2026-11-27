@@ -105,12 +105,28 @@ public:
     void unpin(const QString &kind, const QString &target);
     void movePin(int from, int to);
 
+    // Home's Favorites row: an album (by its music-index key) or a video (by
+    // path), starred from the right-click menu.
+    struct Favorite {
+        QString kind;   // "album" or "video"
+        QString target; // the album key, or the file path
+        QString name;
+        QString detail; // the album artist, or the video's folder
+        QString art;    // album: a track whose cover stands for it
+        bool operator==(const Favorite &o) const { return kind == o.kind && target == o.target; }
+    };
+    QList<Favorite> favorites() const { return m_favorites; }
+    bool isFavorite(const QString &kind, const QString &target) const;
+    void addFavorite(const Favorite &favorite);
+    void removeFavorite(const QString &kind, const QString &target);
+
 signals:
     void recentChanged();
     void positionsChanged();
     void playlistsChanged();
     void streamsChanged();
     void pinsChanged();
+    void favoritesChanged();
 
 private:
     Library();
@@ -128,6 +144,7 @@ private:
     QHash<QString, QPair<QString, QString>> m_names; // saved URL → (name, picture)
     QStringList m_podcasts;
     QList<Pin> m_pins;
+    QList<Favorite> m_favorites;
     QHash<QString, Meta> m_meta;
     QHash<QString, int> m_folderVisits;
     QTimer m_saveTimer;

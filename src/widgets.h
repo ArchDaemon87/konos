@@ -29,6 +29,10 @@ public:
     void setHoverBackground(bool on) { m_hoverBg = on; }
     void setIconColor(const QColor &color);
     void setLabelPixelSize(int px) { m_labelPx = px; update(); }
+    // A trailing chevron for a row that folds: 1 open (pointing down), -1 closed (pointing right).
+    void setChevron(int direction) { m_chevron = direction; update(); }
+    // A tick at the right edge: the view you are in.
+    void setCheckMark(bool on) { m_check = on; update(); }
 
     QSize sizeHint() const override;
 
@@ -46,7 +50,28 @@ private:
     bool m_selected = false;
     bool m_hover = false;
     bool m_hoverBg = true;
+    int m_chevron = 0;
+    bool m_check = false;
     QColor m_iconColor;
+};
+
+// Two icons in one pill, one of them on: an either/or you can see at a glance
+// (the Artists view's artist images / album covers).
+class SegmentedToggle : public QWidget {
+    Q_OBJECT
+public:
+    SegmentedToggle(const QString &firstIcon, const QString &secondIcon, QWidget *parent = nullptr);
+    void setCurrent(int index);
+    int currentIndex() const { return m_index; }
+    void setButtonToolTip(int index, const QString &text);
+
+signals:
+    void changed(int index);
+
+private:
+    void apply();
+    QList<IconButton *> m_buttons;
+    int m_index = 0;
 };
 
 // The accent pill play/pause button.

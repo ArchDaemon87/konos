@@ -61,15 +61,25 @@ class NavBar : public QWidget {
 public:
     NavBar(bool expanded, QWidget *parent = nullptr);
     void setCurrent(Section section, bool highlight = true);
+    class IconButton *item(Section section) const; // its row in the bar, or nullptr
+    // Which Music view is open: ticks it, and opens the group so you can see it.
+    void setMusicView(const QString &view);
+    class IconButton *musicViewItem(const QString &view) const;
 
 signals:
     void sectionClicked(Section section);
+    void musicViewClicked(const QString &view); // a view in Music's fold
     void addClicked(const QPoint &globalPos);
     void pinClicked(const Library::Pin &pin);
 
 private:
     void rebuildPins();
+    void setMusicOpen(bool open);
     QList<QPair<Section, IconButton *>> m_items;
+    class IconButton *m_music = nullptr;
+    QWidget *m_musicGroup = nullptr;
+    QList<QPair<QString, IconButton *>> m_musicViews;
+    bool m_musicOpen = true;
     class QVBoxLayout *m_pins;
     QWidget *m_pinRule;
     bool m_expanded;

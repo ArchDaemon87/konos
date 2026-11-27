@@ -139,6 +139,7 @@ private:
     void updateMiniPlayer();
     bool m_sidebar = true;     // rail + side panel visible in player view
     bool m_sidePanel = true;   // side panel (beyond the rail) open
+    bool m_sidePanelDismissed = false; // the user closed it: don't reopen it on play
     bool m_panelOpen = false;  // queue / bookmarks / chapters panel on the right
     bool m_fullscreen = false;
     bool m_hideUi = false;

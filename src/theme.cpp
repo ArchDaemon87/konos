@@ -107,6 +107,8 @@ static const QHash<QString, QString> &iconSources()
         {"upload", R"(<path d="M12 15.5V4.5M6.5 9.5L12 4l5.5 5.5"/><path d="M4.5 15v3a2.5 2.5 0 0 0 2.5 2.5h10a2.5 2.5 0 0 0 2.5-2.5v-3"/>)"},
         {"heart", R"(<path d="M12 19.5s-7.5-4.4-7.5-9.6A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.5 2.3c0 5.2-7.5 9.6-7.5 9.6z"/>)"},
         {"heart-fill", R"(<path d="M12 19.5s-7.5-4.4-7.5-9.6A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.5 2.3c0 5.2-7.5 9.6-7.5 9.6z" fill="currentColor"/>)"},
+        {"star", R"(<path d="m12 3.4 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.9l6.1-.9z"/>)"},
+        {"star-fill", R"(<path d="m12 3.4 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.9l6.1-.9z" fill="currentColor"/>)"},
         {"bookmarks", R"(<path d="M8 4.5h9a1 1 0 0 1 1 1V20l-5.5-3.5L7 20V5.5"/><path d="M5 7v12"/>)"},
         {"spacer", R"(<rect x="6.5" y="6.5" width="11" height="11" rx="1.5" stroke-dasharray="2 2"/>)"},
         {"divider", R"(<path d="M12 4v16"/>)"},
@@ -133,6 +135,8 @@ static const QHash<QString, QString> &iconSources()
         {"song", R"(<circle cx="8.5" cy="17" r="3"/><path d="M11.5 17V4.5c2.5 0 5.5 1.5 5.5 4.5"/>)"},
         {"album", R"(<rect x="4" y="8.5" width="16" height="12" rx="2"/><path d="M6 5.5h12M8 2.5h8"/><circle cx="10.5" cy="16.5" r="1.8"/><path d="M12.3 16.5v-5l2.5 1"/>)"},
         {"artist", R"(<circle cx="9" cy="7.5" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6.5 6.5-6.5 1.5 0 2.9.5 4 1.4"/><circle cx="16.5" cy="17.5" r="2"/><path d="M18.5 17.5V10l2.5 1"/>)"},
+        {"artist-art", R"(<circle cx="8.6" cy="6.8" r="4.3"/><path d="M2.2 20.6v-.5a6.4 6.4 0 0 1 6.4-6.4h2.4"/><circle cx="17.3" cy="17.9" r="2.4"/><path d="M19.7 17.9V8.9c1.6.4 2.6 1.7 2.6 3.3"/>)"},
+        {"album-art", R"(<rect x="5" y="8" width="14" height="12.5" rx="2.4"/><path d="M8 4.5h8"/><circle cx="10.4" cy="15.6" r="1.9" fill="currentColor" stroke="none"/><path d="M12.3 15.2V10.4" stroke-width="1.8"/><path d="M12.3 10.6c1.8.2 2.8 1.3 2.8 2.9"/>)"},
         {"genre", R"(<rect x="5.5" y="2.5" width="13" height="19" rx="2"/><circle cx="12" cy="14.5" r="3.5"/><circle cx="12" cy="7" r="1.2"/>)"},
         {"disc", R"(<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/><path d="M12 6.5a5.5 5.5 0 0 0-5.5 5.5"/>)"},
         {"chapters", R"(<path d="M5 6.5h14M5 12h14M5 17.5h9"/>)"},
@@ -514,6 +518,7 @@ QWidget#Root, QWidget#Library, QStackedWidget#Content { background: %window; }
 QWidget#Chrome { background: %chrome; }
 QWidget#SidePanel { background: %input; }
 QWidget#NavPanel { background: %panel; border-radius: 6px; }
+QWidget#Segmented { background: %input; border-radius: 8px; }
 QWidget#VideoArea { background: %video; }
 QLabel { background: transparent; color: %text; }
 QLabel[role="dim"] { color: %dim; }

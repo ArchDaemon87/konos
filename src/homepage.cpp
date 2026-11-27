@@ -33,6 +33,8 @@ qreal cardScale()
 class HomeCard : public QWidget {
 public:
     QString path, title, subtitle;
+    QString art; // what to draw, when it isn't the file at path (an album cover)
+    bool playBadge = true; // the circle on hover: this one plays when you click
     EntryKind kind = EntryKind::Video;
     std::function<void()> activated;
     std::function<void(const QPoint &)> menuRequested;
@@ -69,7 +71,7 @@ protected:
         clip.addRoundedRect(thumb, 8, 8);
         p.save();
         p.setClipPath(clip);
-        QPixmap pm = Thumbnailer::instance().get(path);
+        QPixmap pm = Thumbnailer::instance().get(art.isEmpty() ? path : art);
         if (kind == EntryKind::Video) {
             p.fillRect(thumb, Qt::black);
         } else if (kind == EntryKind::Audio && pm.isNull()) {
@@ -88,7 +90,7 @@ protected:
         }
         if (hover) {
             p.fillRect(thumb, QColor(255, 255, 255, 16));
-            if (kind != EntryKind::Folder) {
+            if (kind != EntryKind::Folder && playBadge) {
                 const QRectF circle(thumb.center().x() - 22, thumb.center().y() - 22, 44, 44);
                 p.setPen(Qt::NoPen);
                 p.setBrush(QColor(0, 0, 0, 150));
@@ -144,14 +146,15 @@ public:
     QList<HomeCard *> cards;
     std::function<void()> headerClicked;
 
-    HomeRow(const QString &title, QWidget *parent) : QWidget(parent)
+    HomeRow(const QString &title, QWidget *parent, bool link = true) : QWidget(parent)
     {
         auto *v = new QVBoxLayout(this);
         v->setContentsMargins(0, 0, 0, 0);
         v->setSpacing(14);
-        m_header = new QPushButton(title + QStringLiteral("  ›"));
+        m_header = new QPushButton(link ? title + QStringLiteral("  ›") : title);
         m_header->setProperty("role", "homeHeader");
-        m_header->setCursor(Qt::PointingHandCursor);
+        m_header->setCursor(link ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        m_header->setEnabled(link);
         m_header->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         connect(m_header, &QPushButton::clicked, this, [this] {
             if (headerClicked)
@@ -225,12 +228,14 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     auto *v = new QVBoxLayout(content);
     v->setContentsMargins(0, 6, 20, 24);
     v->setSpacing(36);
+    m_favorites = new HomeRow(tr("Favorites"), content, false); // nowhere to go: remove one with a right-click
     m_continue = new HomeRow(tr("Continue Watching"), content);
     m_listen = new HomeRow(tr("Listen Again"), content);
     m_folders = new HomeRow(tr("Frequently Visited Folders"), content);
     m_continue->headerClicked = [this] { emit sectionRequested(Section::Recent); };
     m_listen->headerClicked = [this] { emit sectionRequested(Section::Music); };
     m_folders->headerClicked = [this] { emit sectionRequested(Section::Videos); };
+    v->addWidget(m_favorites);
     v->addWidget(m_continue);
     v->addWidget(m_listen);
     v->addWidget(m_folders);
@@ -246,6 +251,7 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     m_reload.setSingleShot(true);
     m_reload.setInterval(1500);
     connect(&m_reload, &QTimer::timeout, this, &HomePage::reload);
+    connect(&library(), &Library::favoritesChanged, this, &HomePage::reload);
     connect(&library(), &Library::positionsChanged, this, [this] {
         for (HomeCard *c : std::as_const(m_continue->cards))
             c->update();
@@ -275,8 +281,29 @@ QStringList HomePage::continueWatching() const
 
 void HomePage::reload()
 {
-    for (HomeRow *row : {m_continue, m_listen, m_folders})
+    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders})
         row->clear();
+
+    // Favorites: the albums and videos starred from the right-click menu, in
+    // the order they were starred.
+    const QList<Library::Favorite> favorites = library().favorites();
+    for (int i = 0; i < favorites.size(); ++i) {
+        const Library::Favorite &f = favorites.at(i);
+        HomeCard *card = m_favorites->add();
+        card->title = f.name;
+        card->subtitle = f.detail;
+        card->path = f.target;
+        card->art = f.art;
+        if (f.kind == "album") {
+            card->kind = EntryKind::Audio; // square, sleeve-shaped
+            card->playBadge = false;       // clicking opens the album
+            card->activated = [this, key = f.target] { emit albumRequested(key); };
+        } else {
+            card->kind = EntryKind::Video;
+            card->activated = [this, loc = f.target] { emit playRequested({loc}, 0); };
+        }
+        card->menuRequested = [this, i](const QPoint &pos) { showFavoriteMenu(i, pos); };
+    }
 
     const QStringList videos = continueWatching();
     m_shownContinue = videos;
@@ -327,10 +354,15 @@ void HomePage::reload()
     setFilter(m_filter);
 }
 
+QWidget *HomePage::favoriteCard(int index) const
+{
+    return index >= 0 && index < m_favorites->cards.size() ? m_favorites->cards.at(index) : nullptr;
+}
+
 void HomePage::setFilter(const QString &text)
 {
     m_filter = text.trimmed();
-    for (HomeRow *row : {m_continue, m_listen, m_folders}) {
+    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders}) {
         row->filter = m_filter;
         row->relayout(m_filter);
     }
@@ -344,9 +376,29 @@ void HomePage::setFilter(const QString &text)
 int HomePage::itemCount() const
 {
     int n = 0;
-    for (HomeRow *row : {m_continue, m_listen, m_folders})
+    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders})
         n += row->count();
     return n;
+}
+
+void HomePage::showFavoriteMenu(int index, const QPoint &globalPos)
+{
+    const QList<Library::Favorite> favorites = library().favorites();
+    if (index < 0 || index >= favorites.size())
+        return;
+    const Library::Favorite fav = favorites.at(index);
+    const QColor accent = theme().accent();
+    QMenu menu(this);
+    if (fav.kind == "album")
+        menu.addAction(theme().icon("album", accent), tr("Open album"), this,
+                       [this, key = fav.target] { emit albumRequested(key); });
+    else
+        menu.addAction(theme().icon("play", accent), tr("Play video"), this,
+                       [this, loc = fav.target] { emit playRequested({loc}, 0); });
+    menu.addSeparator();
+    menu.addAction(theme().icon("star-fill", accent), tr("Remove from Favorites"), this,
+                   [fav] { library().removeFavorite(fav.kind, fav.target); });
+    menu.exec(globalPos);
 }
 
 void HomePage::showMenu(const QString &path, EntryKind kind, const QPoint &globalPos)

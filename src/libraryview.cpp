@@ -284,6 +284,20 @@ protected:
 };
 } // namespace
 
+QList<QPair<QString, QString>> LibraryView::musicMenuEntries()
+{
+    return {{"artists", "artist"},
+            {"albums", "album"},
+            {"songs", "song"},
+            {"genres", "genre"},
+            {"folders", "folder"}};
+}
+
+QString LibraryView::musicLabel(const QString &view)
+{
+    return musicViewName(view);
+}
+
 QString sectionName(Section s)
 {
     switch (s) {
@@ -1051,19 +1065,23 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     searchIcon->move(12, 9);
     searchIcon->resize(18, 18);
 
-    m_artistArt = new Dropdown(this);
-    m_artistArt->addItem(tr("Album cover"), "cover");
-    m_artistArt->addItem(tr("Artist image"), "artist");
+    // Artist images or album covers, as one of two pictures rather than a
+    // dropdown that says which: the silhouette is the artist, the record is
+    // the cover.
+    m_artistArt = new SegmentedToggle("artist-art", "album-art", this);
+    m_artistArt->setButtonToolTip(0, tr("Artist images"));
+    m_artistArt->setButtonToolTip(1, tr("Album covers"));
     m_artistArt->setToolTip(tr("Picture shown for each artist"));
-    m_artistArt->setFixedSize(mode == Full ? 170 : 150, 32);
-    m_artistArt->setCurrentIndex(qMax(0, m_artistArt->findData(prefs().get("music/artistArt").toString())));
+    m_artistArt->setFixedSize(70, 32);
+    m_artistArt->setCurrent(prefs().get("music/artistArt").toString() == "artist" ? 0 : 1);
     m_artistArt->hide();
-    connect(m_artistArt, &QComboBox::activated, this, [this](int i) {
-        prefs().set("music/artistArt", m_artistArt->itemData(i).toString()); // reloads
+    connect(m_artistArt, &SegmentedToggle::changed, this, [this](int i) {
+        prefs().set("music/artistArt", i == 0 ? "artist" : "cover"); // reloads
     });
 
     m_header = new QWidget(this);
-    auto *crumbHost = new QWidget(m_header);
+    m_crumbHost = new QWidget(m_header);
+    QWidget *crumbHost = m_crumbHost;
     m_crumbs = new QHBoxLayout(crumbHost);
     m_crumbs->setContentsMargins(0, 0, 0, 0);
     m_crumbs->setSpacing(4);
@@ -1076,8 +1094,7 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         h->addWidget(m_backBtn);
         h->addWidget(m_fwdBtn);
         h->addSpacing(10);
-        h->addWidget(crumbHost);
-        h->addStretch();
+        h->addWidget(crumbHost, 1); // the crumbs get what the toolbar leaves
         h->addWidget(m_artistArt);
         h->addSpacing(12);
         h->addWidget(m_count);
@@ -1269,6 +1286,8 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         connect(m_home, &HomePage::playRequested, this, &LibraryView::playRequested);
         connect(m_home, &HomePage::enqueueRequested, this, &LibraryView::enqueueRequested);
         connect(m_home, &HomePage::sectionRequested, this, [this](Section s) { navigate({s, {}, {}}); });
+        connect(m_home, &HomePage::albumRequested, this,
+                [this](const QString &key) { navigate({Section::Music, {}, {}, "albums", "g:" + key}); });
         connect(m_home, &HomePage::folderRequested, this, [this](const QString &path) {
             // Open it under Music if it's inside a music folder, else Videos.
             Section section = Section::Videos;
@@ -1394,7 +1413,7 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
             ((key == "music/artistMode" || key == "music/artistArt") && m_loc.music == "artists"))
             reload();
         if (key == "music/artistArt")
-            m_artistArt->setCurrentIndex(qMax(0, m_artistArt->findData(prefs().get(key).toString())));
+            m_artistArt->setCurrent(prefs().get(key).toString() == "artist" ? 0 : 1);
         if (key == "music/albumYearDesc" && m_loc.music == "artists" && !m_loc.group.isEmpty() && m_loc.album.isEmpty()) {
             loadSort();
             applySort();
@@ -1490,6 +1509,10 @@ void LibraryView::navigate(const Location &target, bool record)
 {
     closeAlbumPanel();
     Location loc = target;
+    // Music has no root page to speak of — the views are in the sidebar — so
+    // Music itself means Artists, its first view.
+    if (loc.section == Section::Music && loc.music.isEmpty())
+        loc.music = "artists";
     // A music folder (e.g. from Home) opens under Music → Folders.
     if (loc.section == Section::Music && !loc.path.isEmpty())
         loc.music = "folders";
@@ -1577,7 +1600,8 @@ void LibraryView::reload()
     }
     m_sortBtn->setVisible(!home && !menu);
     m_viewBtn->setVisible(!home && !menu && m_mode != QueueTab);
-    m_artistArt->setVisible(m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty());
+    m_wantArtistArt = m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty();
+    m_artistArt->setVisible(m_wantArtistArt);
     if (home) {
         m_home->reload();
         m_count->setText(m_home->itemCount() == 1 ? tr("1 item") : tr("%1 items").arg(m_home->itemCount()));
@@ -1855,9 +1879,7 @@ void LibraryView::reloadMusic(int &order, QString &empty)
         add.path = "add-music-folder";
         add.name = tr("Add");
         addEntry(add, order++);
-        const QList<QPair<QString, QString>> views = {
-            {"songs", "song"}, {"albums", "album"}, {"artists", "artist"}, {"genres", "genre"}, {"folders", "folder"}};
-        for (const auto &v : views) {
+        for (const auto &v : musicMenuEntries()) {
             LibraryEntry e;
             e.kind = EntryKind::Category;
             e.path = v.first;
@@ -2076,6 +2098,7 @@ void LibraryView::rebuildHeader()
     for (int i = 0; i < parts.size(); ++i) {
         const bool last = i == parts.size() - 1;
         auto *crumb = new QLabel(parts[i]);
+        crumb->setProperty("fullText", parts[i]); // fitCrumbs() elides from this
         crumb->setProperty("role", last ? "crumbCurrent" : "crumb");
         if (!last) {
             crumb->setCursor(Qt::PointingHandCursor);
@@ -2090,6 +2113,85 @@ void LibraryView::rebuildHeader()
             m_crumbs->addWidget(caret);
         }
     }
+    m_crumbs->addStretch(); // crumbs pack left
+    QTimer::singleShot(0, this, &LibraryView::fitCrumbs); // after the styles give the labels their fonts
+}
+
+void LibraryView::fitCrumbs()
+{
+    if (!m_crumbHost || !m_crumbs || m_mode != Full)
+        return;
+    // The header gives way in this order, so the breadcrumb always has room:
+    // the item count, the artist-image choice, then a narrower search field.
+    const int w = width();
+    if (m_count)
+        m_count->setVisible(w >= 860);
+    if (m_artistArt)
+        m_artistArt->setVisible(m_wantArtistArt && w >= 860);
+    if (m_search) {
+        m_search->setMinimumWidth(160);
+        m_search->setVisible(w >= 680);
+    }
+    const int avail = m_crumbHost->width();
+    if (avail <= 0)
+        return;
+
+    QList<QLabel *> texts;
+    int carets = 0;
+    for (int i = 0; i < m_crumbs->count(); ++i) {
+        auto *l = qobject_cast<QLabel *>(m_crumbs->itemAt(i)->widget());
+        if (!l)
+            continue;
+        if (l->pixmap().isNull() && !l->property("fullText").toString().isEmpty())
+            texts << l;
+        else if (!l->pixmap().isNull())
+            ++carets;
+    }
+    if (texts.isEmpty())
+        return;
+
+    auto full = [](QLabel *l) { return l->property("fullText").toString(); };
+    auto widthOf = [&](QLabel *l) { return l->fontMetrics().horizontalAdvance(full(l)); };
+    auto elide = [&](QLabel *l, int room) {
+        l->setText(l->fontMetrics().elidedText(full(l), Qt::ElideRight, qMax(1, room)));
+    };
+
+    // The crumb you are on keeps its words; the ones to its left give way first.
+    const int budget = avail - (carets * (17 + m_crumbs->spacing()) + int(texts.size()) * m_crumbs->spacing());
+    if (budget <= 0) {
+        for (QLabel *l : texts)
+            elide(l, 12);
+        return;
+    }
+    QLabel *current = texts.last();
+    for (QLabel *l : texts)
+        l->setText(full(l));
+    if (texts.size() == 1) {
+        if (widthOf(current) > budget)
+            elide(current, budget);
+        return;
+    }
+    // Prefer squeezing only the crumb you are on: "Music › Artists" is worth
+    // keeping whole even when the artist's name is long.
+    int others = 0;
+    for (int i = 0; i < texts.size() - 1; ++i)
+        others += widthOf(texts.at(i));
+    int room = budget - others;
+    if (room < 60) {
+        // Deep in a folder: the older crumbs give way as well.
+        for (int i = 0; i < texts.size() - 1; ++i) {
+            QLabel *l = texts.at(i);
+            const int share = qMax(20, budget / (int(texts.size()) * 2));
+            if (widthOf(l) <= share)
+                continue;
+            elide(l, share);
+        }
+        room = budget;
+        for (int i = 0; i < texts.size() - 1; ++i)
+            room -= widthOf(texts.at(i));
+    }
+    if (widthOf(current) > room)
+        elide(current, qMax(40, room));
 }
 
 void LibraryView::updateQueueCount()
@@ -2301,6 +2403,7 @@ void LibraryView::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
     updateGrid();
+    fitCrumbs();
 }
 
 int LibraryView::viewMode() const
@@ -2475,6 +2578,11 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
     if (albums.isEmpty())
         return false;
 
+    // An artist tile is edited as its artist, not only as the sum of its albums.
+    QString artistKey;
+    if (artists && tiles.size() == 1 && EntryKind(tiles.first().data(KindRole).toInt()) == EntryKind::Group)
+        artistKey = tiles.first().data(PathRole).toString().mid(2);
+
     // Both editors write into the files, and say so before they do.
     const QColor accent = theme().accent();
     QMenu *edit = menu.addMenu(theme().icon("edit", accent), tr("Edit"));
@@ -2483,9 +2591,17 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
         everything << a.songs;
     auto metadata = [this](const QStringList &songs) { (new AlbumEditorOverlay(songs, window()))->open(); };
     auto art = [this](const QStringList &songs) { (new AlbumArtOverlay(songs, window()))->open(); };
+    auto picture = [this](const QString &artist) {
+        (new ArtistPictureOverlay(artist, window()))->open();
+    };
     if (albums.size() == 1) {
         edit->addAction(theme().icon("tune", accent), tr("Edit Metadata…"), this, [metadata, everything] { metadata(everything); });
         edit->addAction(theme().icon("save-down", accent), tr("Download Album Art…"), this, [art, everything] { art(everything); });
+        if (!artistKey.isEmpty() && artistImages()) {
+            edit->addSeparator();
+            edit->addAction(theme().icon("artist", accent), tr("Choose Artist Image…"), this,
+                            [picture, artistKey] { picture(artistKey); });
+        }
         return true;
     }
     // Several albums: all at once (the fields they share), or one of them.
@@ -2497,6 +2613,11 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
         const QString label = QFontMetrics(meta->font()).elidedText(a.name, Qt::ElideRight, 320) + "…";
         meta->addAction(label, this, [metadata, songs = a.songs] { metadata(songs); });
         cover->addAction(label, this, [art, songs = a.songs] { art(songs); });
+    }
+    if (!artistKey.isEmpty() && artistImages()) {
+        edit->addSeparator();
+        edit->addAction(theme().icon("artist", accent), tr("Choose Artist Image…"), this,
+                        [picture, artistKey] { picture(artistKey); });
     }
     return true;
 }
@@ -2750,7 +2871,7 @@ Library::Pin LibraryView::pinForHere() const
     QString name;
     for (int i = m_crumbs->count() - 1; i >= 0 && name.isEmpty(); --i) // the last breadcrumb
         if (auto *l = qobject_cast<QLabel *>(m_crumbs->itemAt(i)->widget()); l && !l->text().isEmpty())
-            name = l->text();
+            name = l->property("fullText").toString();
     if (name.isEmpty())
         name = title;
     switch (m_loc.section) {
@@ -2842,6 +2963,35 @@ static QString seriesFolderFor(const QString &file)
     return here;
 }
 
+void LibraryView::addFavoriteAction(QMenu &menu, const QModelIndex &index, bool isAlbum)
+{
+    const QString path = index.data(PathRole).toString();
+    Library::Favorite fav;
+    if (isAlbum) {
+        fav.kind = "album";
+        fav.target = path.mid(2); // "g:" / "a:" + the album key
+        fav.name = index.data(Qt::DisplayRole).toString();
+        fav.detail = index.data(ArtistRole).toString();
+        fav.art = index.data(ThumbRole).toString();
+    } else if (!path.isEmpty() && !Library::isUrl(path)) {
+        fav.kind = "video";
+        fav.target = path;
+        fav.name = index.data(Qt::DisplayRole).toString();
+        fav.detail = QFileInfo(QFileInfo(path).absolutePath()).fileName();
+    } else {
+        return;
+    }
+    const QColor accent = theme().accent();
+    const bool on = library().isFavorite(fav.kind, fav.target);
+    menu.addAction(theme().icon(on ? "star-fill" : "star", accent),
+                   on ? tr("Remove from Favorites") : tr("Add to Favorites"), this, [fav, on] {
+                       if (on)
+                           library().removeFavorite(fav.kind, fav.target);
+                       else
+                           library().addFavorite(fav);
+                   });
+}
+
 void LibraryView::showContextMenu(const QPoint &pos)
 {
     // At the pointer, or under a tile's ⋯ button when that opened it.
@@ -2916,6 +3066,8 @@ void LibraryView::showContextMenu(const QPoint &pos)
         menu.addAction(theme().icon("play-fill", accent), tr("Play from beginning"), this,
                        [this, path] { emit playFromRequested(path, 0); });
         menu.addSeparator();
+        addFavoriteAction(menu, index, false);
+        menu.addSeparator();
     }
 
     // Several entries, or a single media file: queue actions for the selection.
@@ -2961,6 +3113,8 @@ void LibraryView::showContextMenu(const QPoint &pos)
         const bool album = path.startsWith("a:") || m_loc.music == "albums";
         const bool artist = m_loc.music == "artists" && m_loc.group.isEmpty();
         addPinAction(menu, index);
+        if (album)
+            addFavoriteAction(menu, index, true);
         addPlaylistMenu(menu, items, name);
         menu.addSeparator();
         const QString quoted = QFontMetrics(menu.font()).elidedText(name, Qt::ElideRight, 260);
@@ -2977,11 +3131,7 @@ void LibraryView::showContextMenu(const QPoint &pos)
                        [this, items] { emit enqueueRequested(items); });
         if (album || artist)
             menu.addSeparator();
-        addEditMenu(menu, {index});
-        if (artist && artistImages() && !path.mid(2).isEmpty())
-            menu.addAction(theme().icon("artist", accent), tr("Choose Artist Image…"), this, [this, name = path.mid(2)] {
-                (new ArtistPictureOverlay(name, window()))->open();
-            });
+        addEditMenu(menu, {index}); // an artist's picture is chosen in there too
         const MusicIndex::Track *first = items.isEmpty() ? nullptr : musicIndex().track(items.first());
         const bool goArtist = album && first && m_loc.music != "artists";
         if (goArtist || first)

@@ -28,12 +28,7 @@
       <li>DVD and Blu-ray playback, capture devices, Convert and Stream</li>
       <li>Dark and light themes with a choice of accent colours</li>
     </ul>
-    <p>
-      The design is by <a href="https://www.youtube.com/@juxtopposed">Juxtopposed</a>,
-      from the video <a href="https://youtu.be/ERFeOgqk324">I Redesigned VLC After
-      25 Years</a>. Konos is an independent project, not affiliated with or
-      endorsed by VideoLAN or Juxtopposed.
-    </p>
+    <p>The design is by Juxtopposed, from “I Redesigned VLC After 25 Years”. Konos is an independent project, not affiliated with or endorsed by VideoLAN or Juxtopposed.</p>
   </description>
 
   <launchable type="desktop-id">io.github.TheDoodAbides87.Konos.desktop</launchable>
@@ -63,6 +58,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.7.14" date="2026-11-27" type="development">
+      <description>
+        <p>Media keys via MPRIS, links and a spinning record on the now-playing cover, and recent music and videos kept apart.</p>
+      </description>
+    </release>
     <release version="0.7.13" date="2026-11-27" type="development">
       <description>
         <p>Konos is available as a Flatpak.</p>

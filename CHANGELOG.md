@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.14 (beta) — 2026-11-27
 
 ### Added
+- **Favorites, on Home.** Right-click an album or a video and choose “Add to
+  Favorites”; they appear in a Favorites row at the top of Home — album covers
+  square, videos with their thumbnail — and a right-click on a card there takes
+  one back off. Clicking an album opens it; clicking a video plays it.
 - **The now-playing cover: links, and a record that spins.** While music plays,
   a vinyl record slides out from behind the sleeve and turns at 33⅓ rpm; it
   holds still while paused and slides back in when playback stops. The track
@@ -30,6 +34,38 @@
 - **Build instructions for Debian and Ubuntu**, and a stated minimum of Qt 6.8.
 
 ### Changed
+- **“Choose Artist Image…” moved into Edit.** On an artist's right-click menu it
+  sat loose at the bottom while metadata and album art lived under Edit; the
+  three are together now.
+- **The artist/album toggle's album icon is a sleeve.** An album case with a
+  note inside, rather than a record with one beside it, so it reads as the same
+  family as the silhouette next to it.
+- **Home in the sidebar takes you Home.** While music played, its sidebar item
+  opened Home as a narrow list of folders; it now opens the Home screen with the
+  player untouched, since that page already lays the same things out better.
+- **Artist images or album covers is a picture, not a dropdown.** The Artists
+  view's "Artist image" menu is now two icons in a pill — a silhouette for
+  artist images, a record for album covers — with the one in use highlighted.
+  It reads at a glance and takes a third of the room.
+- **Music keeps its sidebar and its panel.** Playing a song no longer hands the
+  whole window to the cover: the bar stays and the browse panel opens on Artists
+  beside it — artists, albums, songs, genres and folders, one click away, with
+  the music still playing and the panel remembering where you left it. There is
+  no Home panel beside the player: Home opens the Home screen. Video is
+  unchanged: it takes the window with the icon rail beside it.
+- **Music means Artists.** The Music section's own page — a short list of the
+  five views — is gone, since the views are in the sidebar: Music opens Artists,
+  and the fold reads Artists, Albums, Songs, Genres, Folders.
+- **The header fits the window.** Narrowing the window used to push the
+  breadcrumb under the item count and the artist-image choice. Now those step
+  aside first and long crumbs elide from the left ("Music › Artists ›
+  ASIAN KUN…"), so the trail you are on stays readable at any width.
+- **Music folds out in the sidebar.** Its item opens like a folder — the views
+  appear indented under it, in the order above, with a tick on the view you're
+  in, and the group folds away again when you click Music. No more near-empty
+  page taking the whole window to offer five choices. The views come from one
+  list (`LibraryView::musicMenuEntries`), so the bar can't drift from what the
+  library offers.
 - Version comparison and subtitle parsing now live in `src/versioncmp.*` and
   `src/subtitleparse.*`, so they can be tested without a window or libVLC.
 - **The project moves to GitLab.** Source, releases, the pacman repository and

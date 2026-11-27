@@ -5,6 +5,7 @@
 #include "theme.h"
 #include "waveform.h"
 #include "library.h"
+#include "libraryview.h"
 #include "widgets.h"
 
 #include <QDir>
@@ -229,6 +230,34 @@ NavBar::NavBar(bool expanded, QWidget *parent) : QWidget(parent), m_expanded(exp
         }
         v->addWidget(b);
         m_items.append({s, b});
+        if (expanded && s == Section::Music) {
+            // Music is a group, like a folder: its views fold out under it and
+            // stay there, so choosing one never costs you the screen first.
+            m_music = b;
+            const QVariant saved = prefs().get("ui/musicOpen");
+            m_musicOpen = saved.isValid() ? saved.toBool() : true;
+            m_musicGroup = new QWidget(this);
+            auto *box = new QVBoxLayout(m_musicGroup);
+            box->setContentsMargins(10, 0, 0, 4);
+            box->setSpacing(2);
+            for (const auto &entry : LibraryView::musicMenuEntries()) {
+                auto *row = new IconButton(entry.second, m_musicGroup);
+                row->setLabel(LibraryView::musicLabel(entry.first));
+                row->setFixedHeight(38);
+                row->setLabelPixelSize(14);
+                row->setIconPixelSize(18);
+                box->addWidget(row);
+                m_musicViews.append({entry.first, row});
+                connect(row, &IconButton::clicked, this, [this, view = entry.first] {
+                    emit musicViewClicked(view);
+                });
+            }
+            v->addWidget(m_musicGroup);
+            m_musicGroup->setVisible(m_musicOpen);
+            b->setChevron(m_musicOpen ? 1 : -1);
+            connect(b, &IconButton::clicked, this, [this] { setMusicOpen(!m_musicOpen); });
+            continue; // its click folds, it isn't a destination
+        }
         connect(b, &IconButton::clicked, this, [this, s] { emit sectionClicked(s); });
     }
     // Pinned folders, playlists, albums, lists… (right-click → Pin to Sidebar).
@@ -257,6 +286,14 @@ NavBar::NavBar(bool expanded, QWidget *parent) : QWidget(parent), m_expanded(exp
         setFixedWidth(212);
     else
         setFixedWidth(52);
+}
+
+IconButton *NavBar::item(Section section) const
+{
+    for (const auto &i : m_items)
+        if (i.first == section)
+            return i.second;
+    return nullptr;
 }
 
 void NavBar::rebuildPins()
@@ -310,6 +347,37 @@ void NavBar::rebuildPins()
         });
         m_pins->addWidget(b);
     }
+}
+
+void NavBar::setMusicOpen(bool open)
+{
+    m_musicOpen = open;
+    if (m_music)
+        m_music->setChevron(open ? 1 : -1);
+    if (m_musicGroup)
+        m_musicGroup->setVisible(open);
+    prefs().set("ui/musicOpen", open);
+}
+
+IconButton *NavBar::musicViewItem(const QString &view) const
+{
+    for (const auto &i : m_musicViews)
+        if (i.first == view)
+            return i.second;
+    return nullptr;
+}
+
+void NavBar::setMusicView(const QString &view)
+{
+    bool ticked = false;
+    for (auto &[v, row] : m_musicViews) {
+        const bool on = !view.isEmpty() && v == view;
+        row->setCheckMark(on);
+        row->setActive(on);
+        ticked = ticked || on;
+    }
+    if (ticked && !m_musicOpen)
+        setMusicOpen(true);
 }
 
 void NavBar::setCurrent(Section section, bool highlight)

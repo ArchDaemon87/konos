@@ -15,6 +15,7 @@
 #include "subtitlecues.h"
 #include "musiceditors.h"
 #include "musicindex.h"
+#include "homepage.h"
 #include "playerpanel.h"
 #include "librarydialogs.h"
 #include "miniplayer.h"
@@ -210,6 +211,60 @@ void MainWindow::runDevScript()
                         QCoreApplication::sendEvent(a, &ev);
                         break;
                     }
+            } else if (cmd == "homecard") { // homecard:index (a real click on a Favorites card)
+                if (auto *home = m_library->findChild<HomePage *>())
+                    if (QWidget *card = home->favoriteCard(arg.toInt()))
+                        QTest::mouseClick(card, Qt::LeftButton);
+            } else if (cmd == "menushot") { // menushot:path[,action text] (the next menu: its items, a picture, then that action)
+                onNextMenu([arg](QMenu *m) {
+                    QString dump; // the tree, since qInfo doesn't reach the terminal here
+                    std::function<void(QMenu *, int)> walk = [&](QMenu *menu, int depth) {
+                        for (QAction *a : menu->actions()) {
+                            dump += QString(depth * 2, ' ') + (a->isSeparator() ? QStringLiteral("---") : a->text()) + '\n';
+                            if (a->menu())
+                                walk(a->menu(), depth + 1);
+                        }
+                    };
+                    walk(m, 0);
+                    QFile f(arg.section(',', 0, 0) + ".txt");
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Text))
+                        f.write(dump.toUtf8());
+                    QTimer::singleShot(0, m, [m, arg] {
+                        QPixmap pm(m->size() * m->devicePixelRatio());
+                        pm.setDevicePixelRatio(m->devicePixelRatio());
+                        pm.fill(Qt::transparent);
+                        m->render(&pm); // a popup can't be grabbed on Wayland: paint a copy
+                        // "over": the window as it is behind the menu, with the menu on top
+                        if (arg.section(',', 2) == "over" && m->parentWidget()) {
+                            QWidget *win = m->parentWidget()->window();
+                            QPixmap bg = win->grab();
+                            QPainter p(&bg);
+                            p.drawPixmap(m->pos() - win->mapToGlobal(QPoint(0, 0)), pm);
+                            p.end();
+                            bg.save(arg.section(',', 0, 0));
+                        } else {
+                            pm.save(arg.section(',', 0, 0));
+                        }
+                    });
+                    const QString pick = arg.section(',', 1).trimmed();
+                    if (!pick.isEmpty())
+                        QTimer::singleShot(60, m, [m, pick] {
+                            for (QAction *a : m->actions())
+                                if (a->text() == pick) {
+                                    a->trigger(); // what choosing it does, menu and all
+                                    break;
+                                }
+                        });
+                });
+            } else if (cmd == "navclick") { // navclick:music|songs|albums… (a real click on that sidebar row)
+                if (auto *nav = findChild<NavBar *>("NavPanel")) {
+                    const QString what = arg.section(',', 0, 0);
+                    IconButton *b = nav->musicViewItem(what);
+                    if (!b)
+                        b = nav->item(sectionFrom(what));
+                    if (b)
+                        QTest::mouseClick(b, Qt::LeftButton);
+                }
             } else if (cmd == "libclick") { // libclick:row[,ctrl|shift|double|menu[,menu shot path]] (real mouse input on a library row)
                 if (auto *view = m_library->findChild<QListView *>("entries")) {
                     const QString how = arg.section(',', 1, 1);
@@ -229,8 +284,18 @@ void MainWindow::runDevScript()
                     else if (how == "menu") {
                         const QString shotPath = arg.section(',', 2);
                         onNextMenu([shotPath](QMenu *m) {
-                            for (QAction *a : m->actions())
-                                qInfo() << "menu item" << a->text();
+                            QString dump;
+                            std::function<void(QMenu *, int)> walk = [&](QMenu *menu, int depth) {
+                                for (QAction *a : menu->actions()) {
+                                    dump += QString(depth * 2, ' ') + (a->isSeparator() ? QStringLiteral("---") : a->text()) + '\n';
+                                    if (a->menu())
+                                        walk(a->menu(), depth + 1);
+                                }
+                            };
+                            walk(m, 0);
+                            QFile f(shotPath + ".txt");
+                            if (f.open(QIODevice::WriteOnly | QIODevice::Text))
+                                f.write(dump.toUtf8());
                             QTimer::singleShot(0, m, [m, shotPath] {
                                 if (shotPath.isEmpty())
                                     return;

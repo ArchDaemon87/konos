@@ -136,6 +136,63 @@ void IconButton::paintEvent(QPaintEvent *)
     p.setFont(f);
     p.setPen(m_selected || m_hover ? c.text : c.textDim);
     p.drawText(QRect(x + m_iconSize + 14, 0, width(), height()), Qt::AlignVCenter | Qt::AlignLeft, m_label);
+    // Trailing marks: the tick says "this is the view you are in", the chevron
+    // says whether the group under this row is open.
+    const int mark = 15;
+    if (m_check) {
+        const QPixmap tick = theme().pixmap("check", theme().accent(), mark, devicePixelRatioF());
+        p.drawPixmap(QPointF(width() - 12 - mark, (height() - mark) / 2.0), tick);
+    }
+    if (m_chevron != 0) {
+        const QColor col = m_hover ? c.text : c.textMuted;
+        const QPixmap chev = theme().pixmap(m_chevron > 0 ? "chevron-down" : "chevron-right", col, mark,
+                                            devicePixelRatioF());
+        p.drawPixmap(QPointF(width() - 12 - mark, (height() - mark) / 2.0), chev);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SegmentedToggle
+
+SegmentedToggle::SegmentedToggle(const QString &firstIcon, const QString &secondIcon, QWidget *parent)
+    : QWidget(parent)
+{
+    setObjectName("Segmented");
+    setAttribute(Qt::WA_StyledBackground);
+    auto *h = new QHBoxLayout(this);
+    h->setContentsMargins(2, 2, 2, 2);
+    h->setSpacing(2);
+    for (const QString &icon : {firstIcon, secondIcon}) {
+        auto *b = new IconButton(icon, this);
+        b->setFixedSize(30, 28);
+        b->setIconPixelSize(18);
+        h->addWidget(b);
+        m_buttons << b;
+        const int index = int(m_buttons.size()) - 1;
+        connect(b, &IconButton::clicked, this, [this, index] {
+            setCurrent(index);
+            emit changed(index);
+        });
+    }
+    apply();
+}
+
+void SegmentedToggle::setCurrent(int index)
+{
+    m_index = qBound(0, index, int(m_buttons.size()) - 1);
+    apply();
+}
+
+void SegmentedToggle::setButtonToolTip(int index, const QString &text)
+{
+    if (index >= 0 && index < m_buttons.size())
+        m_buttons.at(index)->setToolTip(text);
+}
+
+void SegmentedToggle::apply()
+{
+    for (int i = 0; i < m_buttons.size(); ++i)
+        m_buttons.at(i)->setSelectedLook(i == m_index); // filled behind, accent icon
 }
 
 // ---------------------------------------------------------------------------

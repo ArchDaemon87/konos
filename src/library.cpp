@@ -145,6 +145,12 @@ void Library::load()
         m_pins << Pin{o.value("kind").toString(), o.value("target").toString(), o.value("name").toString(),
                       o.value("section").toInt()};
     }
+    for (const auto &v : root.value("favorites").toArray()) {
+        const QJsonObject o = v.toObject();
+        m_favorites << Favorite{o.value("kind").toString(), o.value("target").toString(),
+                                o.value("name").toString(), o.value("detail").toString(),
+                                o.value("art").toString()};
+    }
     const QJsonObject meta = root.value("meta").toObject();
     for (auto it = meta.begin(); it != meta.end(); ++it) {
         const QJsonObject o = it.value().toObject();
@@ -184,6 +190,16 @@ void Library::save() const
     for (const Pin &p : m_pins)
         pins.append(QJsonObject{{"kind", p.kind}, {"target", p.target}, {"name", p.name}, {"section", p.section}});
     root.insert("pins", pins);
+    QJsonArray favorites;
+    for (const Favorite &f : m_favorites) {
+        QJsonObject o{{"kind", f.kind}, {"target", f.target}, {"name", f.name}};
+        if (!f.detail.isEmpty())
+            o.insert("detail", f.detail);
+        if (!f.art.isEmpty())
+            o.insert("art", f.art);
+        favorites.append(o);
+    }
+    root.insert("favorites", favorites);
     QJsonObject meta;
     for (auto it = m_meta.begin(); it != m_meta.end(); ++it) {
         QJsonObject o;
@@ -552,6 +568,28 @@ void Library::movePin(int from, int to)
     m_pins.move(from, to);
     scheduleSave();
     emit pinsChanged();
+}
+
+bool Library::isFavorite(const QString &kind, const QString &target) const
+{
+    return m_favorites.contains(Favorite{kind, target, {}, {}, {}});
+}
+
+void Library::addFavorite(const Favorite &favorite)
+{
+    if (favorite.target.isEmpty() || m_favorites.contains(favorite))
+        return;
+    m_favorites.append(favorite);
+    scheduleSave();
+    emit favoritesChanged();
+}
+
+void Library::removeFavorite(const QString &kind, const QString &target)
+{
+    if (m_favorites.removeAll(Favorite{kind, target, {}, {}, {}}) == 0)
+        return;
+    scheduleSave();
+    emit favoritesChanged();
 }
 
 void Library::removeStream(const QString &url)

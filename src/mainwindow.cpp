@@ -384,7 +384,29 @@ void MainWindow::buildUi()
     connect(m_title, &TitleBar::pipRequested, this, [this] { setPip(!m_pip); });
     connect(m_title, &TitleBar::closeRequested, this, &QWidget::close);
 
-    connect(m_nav, &NavBar::sectionClicked, this, &MainWindow::showLibrary);
+    // The bar is beside the player too, where a section means "browse it over
+    // there" rather than "leave the player".
+    connect(m_nav, &NavBar::sectionClicked, this, [this](Section section) {
+        // Beside the player a section browses in the panel — except Home, which
+        // is a screen of its own and always goes there.
+        if (m_view == View::Player && section != Section::Home)
+            openSidePanel(section);
+        else
+            showLibrary(section);
+    });
+    // Music's views live in its own fold in the bar; picking one opens it.
+    connect(m_nav, &NavBar::musicViewClicked, this, [this](const QString &view) {
+        if (m_view == View::Player) { // browse it beside the cover
+            m_side->showMusic(view);
+            m_sidePanel = true;
+            m_sidePanelDismissed = false;
+            m_sidebar = true;
+            updateLayout();
+            return;
+        }
+        m_library->showMusic(view);
+        setView(View::Library);
+    });
     connect(m_nav, &NavBar::pinClicked, this, [this](const Library::Pin &pin) {
         m_library->openPin(pin);
         if (pin.kind != "file")
@@ -564,7 +586,10 @@ void MainWindow::buildUi()
         m_rail->setCurrent(s, m_sidePanel);
         m_title->setLocation(s);
     });
-    connect(m_library, &LibraryView::sectionShown, this, [this](Section s) { m_nav->setCurrent(s); });
+    connect(m_library, &LibraryView::sectionShown, this, [this](Section s) {
+        m_nav->setCurrent(s);
+        m_nav->setMusicView(s == Section::Music ? m_library->musicView() : QString());
+    });
 
     connect(m_controls, &ControlBar::previousClicked, this, &MainWindow::previous);
     connect(m_controls, &ControlBar::nextClicked, this, [this] { next(true); });
@@ -884,6 +909,17 @@ void MainWindow::showLibrary(Section section)
 
 void MainWindow::showPlayer()
 {
+    // Music keeps the sidebar and its browse panel — navigating while it plays
+    // is the point — and the panel opens on Artists, its first view. A panel you
+    // closed stays closed (m_sidePanelDismissed); one you left open keeps what
+    // it was showing. Video takes the window as before.
+    if (!m_player->hasVideo()) {
+        m_sidebar = true;
+        if (!m_sidePanelDismissed && (!m_sidePanel || m_side->section() == Section::Home)) {
+            m_sidePanel = true;
+            m_side->showMusic("artists"); // no Home panel while it plays
+        }
+    }
     setView(View::Player);
 }
 
@@ -908,10 +944,23 @@ void MainWindow::updateLayout()
                               : TitleBar::LibraryMode);
     m_title->setSidebarActive(m_sidebar);
     m_title->setLocation(m_side->section());
-    m_navHolder->setVisible(!player && !chromeHidden);
-    m_rail->setVisible(player && m_sidebar && !chromeHidden);
+    // Music keeps the sidebar — browsing while it plays is the point — and the
+    // panel you had open stays open beside it. Video wants the room, so it keeps
+    // the icon rail and no labels.
+    const bool music = player && !m_player->hasVideo();
+    m_navHolder->setVisible(!chromeHidden && (!player || (music && m_sidebar)));
+    m_rail->setVisible(player && !music && m_sidebar && !chromeHidden);
     m_side->setVisible(player && m_sidebar && m_sidePanel && !chromeHidden);
     m_rail->setCurrent(m_side->section(), m_sidePanel);
+    // The bar says where its clicks will take you: in the library that is the
+    // library's place, beside the player it is the panel's.
+    if (!player) {
+        m_nav->setCurrent(m_library->section());
+        m_nav->setMusicView(m_library->section() == Section::Music ? m_library->musicView() : QString());
+    } else if (music) {
+        m_nav->setCurrent(m_side->section(), m_sidePanel);
+        m_nav->setMusicView(m_side->section() == Section::Music ? m_side->musicView() : QString());
+    }
     m_content->setCurrentWidget(player ? m_videoArea : static_cast<QWidget *>(m_library));
     m_panel->setVisible((player ? m_panelOpen : m_libraryQueue) && !chromeHidden);
     m_controls->setQueueActive((player ? m_panelOpen : m_libraryQueue) && m_panel->tab() == PlayerPanel::QueueTab);
@@ -1030,6 +1079,7 @@ void MainWindow::toggleSidebar()
     m_sidebar = !m_sidebar;
     if (m_sidebar)
         m_sidePanel = true;
+    m_sidePanelDismissed = !m_sidebar; // hiding it is a decision, not a pause
     updateLayout();
 }
 
@@ -1057,8 +1107,10 @@ void MainWindow::openSidePanel(Section section)
     }
     if (m_side->section() == section && m_sidePanel && m_side->isVisible()) {
         m_sidePanel = false; // clicking the current section collapses the panel
+        m_sidePanelDismissed = true;
     } else {
         m_sidePanel = true;
+        m_sidePanelDismissed = false;
         m_side->showSection(section);
     }
     m_sidebar = true;

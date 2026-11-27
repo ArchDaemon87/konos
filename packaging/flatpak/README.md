@@ -9,8 +9,8 @@ sandbox, so it installs on any distribution that has Flatpak.
 flatpak install flathub org.kde.Sdk//6.10 org.kde.Platform//6.10
 flatpak-builder --user --install --force-clean \
     --state-dir=.flatpak-builder .flatpak-build \
-    packaging/flatpak/io.github.TheDoodAbides87.Konos.yaml
-flatpak run io.github.TheDoodAbides87.Konos
+    packaging/flatpak/io.gitlab.thedoodabides87.Konos.yaml
+flatpak run io.gitlab.thedoodabides87.Konos
 ```
 
 The first build takes a while: libVLC and the libraries its plugins use are
@@ -41,8 +41,8 @@ are stripped, so the first start does not scan `plugins/`.
 
 `--filesystem=host` and `--device=all` are needed for media files, optical
 discs and capture devices, in the same spirit as VLC's own Flatpak. Settings
-live in `~/.var/app/io.github.TheDoodAbides87.Konos/config/konos`, the library
-and thumbnail caches under `~/.var/app/io.github.TheDoodAbides87.Konos/`.
+live in `~/.var/app/io.gitlab.thedoodabides87.Konos/config/konos`, the library
+and thumbnail caches under `~/.var/app/io.gitlab.thedoodabides87.Konos/`.
 
 ## Differences from the pacman package
 

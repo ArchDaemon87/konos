@@ -496,7 +496,7 @@ void MainWindow::runDevScript()
                 for (const QString &pair : arg.split('|'))
                     qInfo() << "cmp" << pair << UpdateCheck::compare(pair.section(' ', 0, 0), pair.section(' ', 1, 1));
             } else if (cmd == "fakeupdate") // fakeupdate:version (the notice a newer release would show)
-                emit UpdateCheck::instance().finished(true, arg, "https://github.com/" KONOS_RELEASES_REPO "/releases", {}, false);
+                emit UpdateCheck::instance().finished(true, arg, KONOS_RELEASES_URL, {}, false);
             else if (cmd == "shortcuts")
                 showShortcuts();
             else if (cmd == "customize")

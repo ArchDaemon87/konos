@@ -1,6 +1,7 @@
 #include <QtTest>
 
 #include "subtitleparse.h"
+#include "updatemanifest.h"
 #include "versioncmp.h"
 
 // Unit tests for the parts of Konos that are plain logic: version ordering
@@ -18,6 +19,9 @@ private slots:
     void windows1252FallsBack();
     void cuesAreSortedAndInvalidOnesDropped();
     void nonSubtitleDataGivesNothing();
+    void updateManifest();
+    void updateManifestRejectsBadData_data();
+    void updateManifestRejectsBadData();
 };
 
 void KonosTests::versionOrder_data()
@@ -141,6 +145,52 @@ void KonosTests::cuesAreSortedAndInvalidOnesDropped()
 void KonosTests::nonSubtitleDataGivesNothing()
 {
     QVERIFY(parseSubtitleCues("just some text\nwith no timings\n").isEmpty());
+}
+
+void KonosTests::updateManifest()
+{
+    const QByteArray json = R"({
+        "version": "0.7.14-beta",
+        "page": "https://gitlab.com/thedoodabides87/konos/-/releases",
+        "appimage": {
+            "url": "https://thedoodabides87.gitlab.io/konos/Konos-0.7.14-beta-x86_64.AppImage",
+            "size": 123456,
+            "sha256": "ABCDEF"
+        }
+    })";
+
+    UpdateManifest m;
+    QVERIFY(parseUpdateManifest(json, m));
+    QCOMPARE(m.version, QStringLiteral("0.7.14-beta"));
+    QCOMPARE(m.page, QStringLiteral("https://gitlab.com/thedoodabides87/konos/-/releases"));
+    QCOMPARE(m.appImageUrl,
+             QStringLiteral("https://thedoodabides87.gitlab.io/konos/Konos-0.7.14-beta-x86_64.AppImage"));
+    QCOMPARE(m.appImageSize, qint64(123456));
+    QCOMPARE(m.appImageSha256, QStringLiteral("abcdef"));
+
+    // A release without an AppImage is still a valid manifest.
+    UpdateManifest noImage;
+    QVERIFY(parseUpdateManifest(R"({"version": "0.7.14"})", noImage));
+    QVERIFY(noImage.appImageUrl.isEmpty());
+    QCOMPARE(noImage.appImageSize, qint64(-1));
+}
+
+void KonosTests::updateManifestRejectsBadData_data()
+{
+    QTest::addColumn<QByteArray>("json");
+    QTest::newRow("not JSON") << QByteArray("not json");
+    QTest::newRow("not an object") << QByteArray("[1, 2]");
+    QTest::newRow("no version") << QByteArray(R"({"page": "x"})");
+    QTest::newRow("blank version") << QByteArray(R"({"version": "  "})");
+    QTest::newRow("image without url") << QByteArray(R"({"version": "1.0", "appimage": {"size": 1}})");
+}
+
+void KonosTests::updateManifestRejectsBadData()
+{
+    QFETCH(QByteArray, json);
+
+    UpdateManifest m;
+    QVERIFY(!parseUpdateManifest(json, m));
 }
 
 QTEST_APPLESS_MAIN(KonosTests)

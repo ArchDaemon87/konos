@@ -89,7 +89,7 @@ Konos publishes a small pacman repository with its releases. Add it to
 ```ini
 [konos]
 SigLevel = Optional TrustAll
-Server = https://github.com/TheDoodAbides87/konos/releases/latest/download
+Server = https://thedoodabides87.gitlab.io/konos
 ```
 
 then `sudo pacman -Sy konos`, or `sudo pacman -Sy konos-omarchy` for the build
@@ -106,14 +106,14 @@ it from this tree, following `packaging/flatpak/README.md`:
 
 ```sh
 flatpak-builder --user --install --force-clean --state-dir=.flatpak-builder \
-    .flatpak-build packaging/flatpak/io.github.TheDoodAbides87.Konos.yaml
-flatpak run io.github.TheDoodAbides87.Konos
+    .flatpak-build packaging/flatpak/io.gitlab.thedoodabides87.Konos.yaml
+flatpak run io.gitlab.thedoodabides87.Konos
 ```
 
 ### Other Linux distributions (AppImage)
 
 Download `Konos-<version>-x86_64.AppImage` from the
-[releases](https://github.com/TheDoodAbides87/konos/releases/latest), make it
+[releases](https://gitlab.com/thedoodabides87/konos/-/releases), make it
 executable (`chmod +x`) and run it. It has libVLC and Qt inside. When a new
 version is out, Konos offers **Update Now**: it downloads the new AppImage over
 the old one, and the update starts the next time you open Konos.
@@ -166,15 +166,15 @@ make -j$(nproc)
 ./konos-tests
 ```
 
-The tests cover version ordering (which decides whether an update is offered)
-and subtitle parsing (SRT, WebVTT, SSA/ASS); they need no display, libVLC or
-network. CI builds both configurations and runs them on every merge request.
+The tests cover version ordering (which decides whether an update is offered),
+subtitle parsing (SRT, WebVTT, SSA/ASS) and the release manifest the update
+check reads; they need no display, libVLC or network. CI builds both
+configurations and runs them on every merge request.
 
-### Arch package and releases
+### Arch package and release
 
 ```sh
-./packaging/release.sh --build-only   # → dist/: the pacman package + repo database, and the AppImage
-./packaging/release.sh                # build, then publish a release here (asks first)
+./packaging/release.sh --build-only   # → dist/: both packages, the repository database, the AppImage, version.json
 ./packaging/build-appimage.sh         # just the AppImage → dist/Konos-<version>-x86_64.AppImage
 ```
 
@@ -183,16 +183,15 @@ The packages are built from the last commit (`git archive HEAD`; with
 `packaging/arch/PKGBUILD`. It is a split package: one source tarball, and two
 packages built from it — `konos`, and `konos-omarchy` (the same player with
 `CONFIG+=omarchy`). `konos-omarchy` provides and conflicts with `konos`, so
-pacman swaps one for the other. Publishing needs `gh` logged in; the release is
-not marked as a pre-release, because `releases/latest` (which pacman and the
-update check read) skips those. The version comes from `src/version.h`; keep
+pacman swaps one for the other. The version comes from `src/version.h`; keep
 `pkgver` in the PKGBUILD in step (`0.7.13` + `beta` → `0.7.13beta`, which pacman
 sorts before `0.7.13`).
 
-Source, packages and releases live in this one repository, so the releases page
-also serves the packages: it carries the two pacman packages, the repository
-database (`konos.db`, `konos.files`) and the AppImage, which pacman and browsers
-download without a login.
+Tagging is the release. Push a tag that matches `src/version.h` and the pipeline
+rebuilds the same files and publishes them with GitLab Pages at
+<https://thedoodabides87.gitlab.io/konos>: the two packages, the repository
+database (`konos.db`, `konos.files`), the AppImage and `version.json`, which the
+update check reads. Pacman and browsers download them without a login.
 
 ### OpenSubtitles
 

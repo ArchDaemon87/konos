@@ -17,6 +17,11 @@
 // follows the Omarchy desktop theme when it's there.
 #define KONOS_EDITION ""
 
-// Where updates are published: this repository's releases, which also serve the
-// pacman repository. The update check reads the latest release from it.
-#define KONOS_RELEASES_REPO "TheDoodAbides87/konos"
+// Where the project lives and where release files are published. The pacman
+// repository, the AppImage and version.json are served by GitLab Pages from
+// the tag pipeline; the update check reads version.json.
+#define KONOS_PROJECT_PATH "thedoodabides87/konos"
+#define KONOS_PROJECT_URL "https://gitlab.com/" KONOS_PROJECT_PATH
+#define KONOS_RELEASES_URL KONOS_PROJECT_URL "/-/releases"
+#define KONOS_DOWNLOAD_URL "https://thedoodabides87.gitlab.io/konos"
+#define KONOS_UPDATE_URL KONOS_DOWNLOAD_URL "/version.json"

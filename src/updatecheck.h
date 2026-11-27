@@ -4,11 +4,11 @@
 
 class QNetworkAccessManager;
 
-// Asks GitHub for the latest release in the public releases repository
-// (KONOS_RELEASES_REPO) and says whether it's newer than this build. Only the
-// request itself is sent; nothing about the user or their media.
+// Asks the download server for version.json (KONOS_UPDATE_URL) and says
+// whether it is newer than this build. Only the request itself is sent;
+// nothing about the user or their media.
 //
-// The Arch package is updated by pacman from the same releases, so there the
+// The Arch package is updated by pacman from the same server, so there the
 // app only points to `pacman -Syu`. (The Mac and Windows builds will download
 // and install the update themselves.)
 class UpdateCheck : public QObject {

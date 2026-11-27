@@ -769,7 +769,7 @@ AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {5
            "<p>Konos is in early development: it changes often and things may break.</p>"
            "<p>Konos's own code is MIT-licensed. libVLC is LGPL 2.1 or later; Qt 6 is LGPL 3. Konos is independent "
            "and not affiliated with VideoLAN or Juxtopposed. “VLC” is a trademark of VideoLAN.</p>"
-           "<p><a href='https://github.com/" KONOS_RELEASES_REPO "/releases'>Releases and what's new</a></p>")
+           "<p><a href='" KONOS_RELEASES_URL "'>Releases and what's new</a></p>")
             .arg(QString::fromUtf8(libvlc_get_version()).section(' ', 0, 0)));
     text->setWordWrap(true);
     text->setTextFormat(Qt::RichText);

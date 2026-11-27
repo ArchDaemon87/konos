@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.TheDoodAbides87.Konos</id>
+  <id>io.gitlab.thedoodabides87.Konos</id>
 
   <name>Konos</name>
   <summary>Play videos, music, discs and streams</summary>
-  <developer id="io.github.thedoodabides87">
+  <developer id="io.gitlab.thedoodabides87">
     <name>TheDoodVibes87</name>
   </developer>
 
@@ -35,11 +35,11 @@
     </p>
   </description>
 
-  <launchable type="desktop-id">io.github.TheDoodAbides87.Konos.desktop</launchable>
+  <launchable type="desktop-id">io.gitlab.thedoodabides87.Konos.desktop</launchable>
 
-  <url type="homepage">https://github.com/TheDoodAbides87/konos</url>
-  <url type="vcs-browser">https://github.com/TheDoodAbides87/konos</url>
-  <url type="bugtracker">https://github.com/TheDoodAbides87/konos/issues</url>
+  <url type="homepage">https://gitlab.com/thedoodabides87/konos</url>
+  <url type="vcs-browser">https://gitlab.com/thedoodabides87/konos</url>
+  <url type="bugtracker">https://gitlab.com/thedoodabides87/konos/-/issues</url>
 
   <categories>
     <category>AudioVideo</category>

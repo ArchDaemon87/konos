@@ -4,19 +4,17 @@
 
 #include <QCryptographicHash>
 #include "prefs.h"
+#include "updatemanifest.h"
 #include "version.h"
 #include "versioncmp.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QDir>
 #include <QFile>
-#include <QJsonArray>
 #include <QSaveFile>
 
 UpdateCheck &UpdateCheck::instance()
@@ -70,7 +68,7 @@ void UpdateCheck::installUpdate()
     }
     QNetworkReply *reply = m_net->get(req);
     // Checked before the new file replaces the old one: its size and SHA-256
-    // must match what GitHub lists for the release, and it must be a program.
+    // must match what the release manifest lists, and it must be a program.
     auto hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
     auto got = std::make_shared<qint64>(0);
     auto head = std::make_shared<QByteArray>();
@@ -139,46 +137,31 @@ void UpdateCheck::run(bool manual)
     m_running = true;
     if (!m_net)
         m_net = new QNetworkAccessManager(this);
-    QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/" KONOS_RELEASES_REPO "/releases/latest")));
+    QNetworkRequest req{QUrl(QStringLiteral(KONOS_UPDATE_URL))};
     req.setHeader(QNetworkRequest::UserAgentHeader, "Konos/" + currentVersion());
-    req.setRawHeader("Accept", "application/vnd.github+json");
     req.setTransferTimeout(15000);
     QNetworkReply *reply = m_net->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply, manual] {
         reply->deleteLater();
         m_running = false;
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status == 404) { // the repository has no releases yet
+        if (status == 404) { // nothing has been published yet
             emit finished(false, {}, {}, tr("No releases have been published yet."), manual);
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
-            emit finished(false, {}, {}, tr("Couldn't reach GitHub (%1).").arg(reply->errorString()), manual);
+            emit finished(false, {}, {}, tr("Couldn't reach the download server (%1).").arg(reply->errorString()), manual);
+            return;
+        }
+        UpdateManifest manifest;
+        if (!parseUpdateManifest(reply->readAll(), manifest)) {
+            emit finished(false, {}, {}, tr("The update information couldn't be read."), manual);
             return;
         }
         prefs().set("updates/lastCheck", QDateTime::currentSecsSinceEpoch());
-        const QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
-        QString version = o.value("tag_name").toString();
-        if (version.startsWith('v'))
-            version.remove(0, 1);
-        const QString page = o.value("html_url").toString();
-        m_appImageUrl.clear();
-        m_appImageSize = -1;
-        m_appImageSha256.clear();
-        for (const QJsonValue &v : o.value("assets").toArray()) {
-            const QJsonObject a = v.toObject();
-            if (!a.value("name").toString().endsWith("-x86_64.AppImage"))
-                continue;
-            m_appImageUrl = a.value("browser_download_url").toString();
-            m_appImageSize = qint64(a.value("size").toDouble(-1));
-            // GitHub gives each file's checksum as "sha256:<hex>".
-            if (const QString digest = a.value("digest").toString(); digest.startsWith("sha256:"))
-                m_appImageSha256 = digest.mid(7).toLower();
-        }
-        if (version.isEmpty()) {
-            emit finished(false, {}, {}, tr("GitHub's answer didn't include a version."), manual);
-            return;
-        }
-        emit finished(compare(version, currentVersion()) > 0, version, page, {}, manual);
+        m_appImageUrl = manifest.appImageUrl;
+        m_appImageSize = manifest.appImageSize;
+        m_appImageSha256 = manifest.appImageSha256;
+        emit finished(compare(manifest.version, currentVersion()) > 0, manifest.version, manifest.page, {}, manual);
     });
 }

@@ -12,6 +12,14 @@
 ### Changed
 - Version comparison and subtitle parsing now live in `src/versioncmp.*` and
   `src/subtitleparse.*`, so they can be tested without a window or libVLC.
+- **The project moves to GitLab.** Source, releases, the pacman repository and
+  the AppImage are at <https://gitlab.com/thedoodabides87/konos>; the packages,
+  the AppImage and `version.json` are published with GitLab Pages at
+  <https://thedoodabides87.gitlab.io/konos>, and the Flatpak id is
+  `io.gitlab.thedoodabides87.Konos`.
+- **The update check reads `version.json`** from the download server instead of
+  the GitHub releases API, and verifies the AppImage against the size and
+  SHA-256 in that file.
 
 ### Fixed
 - **Building against Qt 6.8** (Debian 13, Ubuntu 25.04): `QImage::flipped()` is
@@ -28,7 +36,7 @@
   same way VLC's own Flatpak does. The build sets the window's app id to the
   Flatpak id, so the icon, the desktop entry and the taskbar agree. Settings,
   the library and thumbnails live under
-  `~/.var/app/io.github.TheDoodAbides87.Konos`. It isn't on Flathub yet.
+  `~/.var/app/io.gitlab.thedoodabides87.Konos`. It isn't on Flathub yet.
 
 ### Changed
 - **The Arch package is a split package**: one source tarball, two packages —
@@ -36,7 +44,7 @@
   conflict and provide each other, so pacman swaps one for the other).
   `packaging/release.sh` builds and publishes both.
 - **One repository, and Konos knows what's in it.** Source, the pacman packages,
-  the repository database and the AppImage are all in `TheDoodAbides87/konos`,
+  the repository database and the AppImage are all in `thedoodabides87/konos`,
   so a release's assets serve the [konos] pacman repository as well as the
   AppImage download. With a release repository to read again, the daily update
   check is back: Settings → General → Updates offers **Check Now**, the player

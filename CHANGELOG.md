@@ -15,8 +15,7 @@
 - **The project moves to GitLab.** Source, releases, the pacman repository and
   the AppImage are at <https://gitlab.com/thedoodabides87/konos>; the packages,
   the AppImage and `version.json` are published with GitLab Pages at
-  <https://thedoodabides87.gitlab.io/konos>, and the Flatpak id is
-  `io.gitlab.thedoodabides87.Konos`.
+  <https://thedoodabides87.gitlab.io/konos>.
 - **The update check reads `version.json`** from the download server instead of
   the GitHub releases API, and verifies the AppImage against the size and
   SHA-256 in that file.
@@ -36,7 +35,7 @@
   same way VLC's own Flatpak does. The build sets the window's app id to the
   Flatpak id, so the icon, the desktop entry and the taskbar agree. Settings,
   the library and thumbnails live under
-  `~/.var/app/io.gitlab.thedoodabides87.Konos`. It isn't on Flathub yet.
+  `~/.var/app/io.github.TheDoodAbides87.Konos`. It isn't on Flathub yet.
 
 ### Changed
 - **The Arch package is a split package**: one source tarball, two packages —

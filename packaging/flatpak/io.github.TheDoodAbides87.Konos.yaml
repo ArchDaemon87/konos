@@ -1,4 +1,4 @@
-app-id: io.gitlab.thedoodabides87.Konos
+app-id: io.github.TheDoodAbides87.Konos
 runtime: org.kde.Platform
 runtime-version: '6.10'
 sdk: org.kde.Sdk

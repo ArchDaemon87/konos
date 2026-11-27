@@ -125,10 +125,26 @@ releases page.
 
 ## Building
 
-Dependencies (Arch): `qt6-base qt6-svg qt6-wayland taglib libvlc
-vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-ass vlc-plugin-freetype` and a
-C++17 compiler. Optional: `ffmpegthumbnailer` or `ffmpeg` for library
-thumbnails and the subtitle timeline.
+Konos needs **Qt 6.8 or newer**, libVLC 3.0.x with its headers, TagLib and a
+C++17 compiler. Qt 6.12 is what the released builds use. Distributions that
+still ship an older Qt (Debian 12, Ubuntu 24.04) can use the AppImage or the
+Flatpak instead.
+
+### Arch Linux and Omarchy
+
+```sh
+sudo pacman -S --needed base-devel qt6-base qt6-svg qt6-wayland taglib libvlc \
+    vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-ass vlc-plugin-freetype
+```
+
+### Debian 13 and newer, Ubuntu 25.04 and newer
+
+```sh
+sudo apt install qt6-base-dev libqt6svg6-dev libvlc-dev libvlccore-dev \
+    libtag1-dev g++ make
+```
+
+### Build and run
 
 ```sh
 mkdir build && cd build
@@ -136,6 +152,23 @@ qmake6 ../konos.pro            # add CONFIG+=omarchy to follow the Omarchy theme
 make -j$(nproc)
 ./konos [files or URLs…]
 ```
+
+Optional: `ffmpegthumbnailer` or `ffmpeg` for library thumbnails and the
+subtitle timeline. The VLC plugins for discs, capture devices and conversion
+are listed as optional dependencies in `packaging/arch/PKGBUILD`.
+
+### Tests
+
+```sh
+mkdir build-tests && cd build-tests
+qmake6 ../tests/tests.pro
+make -j$(nproc)
+./konos-tests
+```
+
+The tests cover version ordering (which decides whether an update is offered)
+and subtitle parsing (SRT, WebVTT, SSA/ASS); they need no display, libVLC or
+network. CI builds both configurations and runs them on every merge request.
 
 ### Arch package and releases
 

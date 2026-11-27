@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Tests, and a CI pipeline that runs them.** `tests/` covers version ordering
+  (which decides whether an update is offered) and subtitle parsing (SRT,
+  WebVTT and SSA/ASS). `.gitlab-ci.yml` builds the player twice — plain and
+  `CONFIG+=omarchy` — and runs the tests on every merge request.
+- **Build instructions for Debian and Ubuntu**, and a stated minimum of Qt 6.8.
+
+### Changed
+- Version comparison and subtitle parsing now live in `src/versioncmp.*` and
+  `src/subtitleparse.*`, so they can be tested without a window or libVLC.
+
+### Fixed
+- **Building against Qt 6.8** (Debian 13, Ubuntu 25.04): `QImage::flipped()` is
+  Qt 6.9 and newer, so flipping a snapshot falls back to `mirrored()` on older
+  Qt. The AppImage and Flatpak builds were not affected.
+
 ## 0.7.13 (beta) — 2026-11-27
 
 ### Added

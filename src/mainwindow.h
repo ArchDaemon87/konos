@@ -7,6 +7,7 @@
 #include <QTimer>
 
 class ControlBar;
+class MprisServer;
 class NavBar;
 class Player;
 class QStackedWidget;
@@ -104,6 +105,7 @@ private:
     void saveSession();
 
     Player *m_player;
+    MprisServer *m_mpris = nullptr;
     VideoWidget *m_video;
     QWidget *m_videoArea;
     TitleBar *m_title;

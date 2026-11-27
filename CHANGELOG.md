@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Media keys and media widgets work.** Konos exports MPRIS
+  (`org.mpris.MediaPlayer2.konos`), so the play/pause, next and previous keys,
+  desktop media panels (Omarchy's included) and tools like `playerctl` see it
+  and drive it: playback status, title, artist, album and artwork, position and
+  seeking, volume, speed, repeat and shuffle, and opening a link. Until now the
+  desktop sent play/pause to whichever other player was registered — Cider,
+  Brave — and Konos was never in the list.
 - **Tests, and a CI pipeline that runs them.** `tests/` covers version ordering
   (which decides whether an update is offered) and subtitle parsing (SRT,
   WebVTT and SSA/ASS). `.gitlab-ci.yml` builds the player twice — plain and

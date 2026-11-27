@@ -219,6 +219,8 @@ Outside Omarchy it falls back to the stock dark look.
 
 ## Notes
 
+- Konos exports MPRIS as `org.mpris.MediaPlayer2.konos`, so the desktop's media
+  keys, its media panel and tools like `playerctl` see and control it.
 - Video is rendered through libVLC's memory callbacks as planar YUV and converted
   and scaled by an OpenGL shader, so the same code path works on X11 and Wayland.
 - Hardware decoding uses VA-API (`vaapi_drm`; frames are copied back from the

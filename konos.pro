@@ -67,6 +67,7 @@ SOURCES += \
     src/libraryview.cpp \
     src/mainwindow.cpp \
     src/musiceditors.cpp \
+    src/mpris.cpp \
     src/playerpanel.cpp \
     src/durations.cpp \
     src/musicindex.cpp \
@@ -112,6 +113,7 @@ HEADERS += \
     src/libraryview.h \
     src/mainwindow.h \
     src/musiceditors.h \
+    src/mpris.h \
     src/playerpanel.h \
     src/durations.h \
     src/musicindex.h \

@@ -1424,6 +1424,28 @@ void LibraryView::showMusic(const QString &view, const QString &groupKey, const 
               albumKey.isNull() ? QString() : "a:" + albumKey});
 }
 
+bool LibraryView::showAlbumOf(const QString &trackPath)
+{
+    const MusicIndex::Track *t = musicIndex().track(trackPath);
+    if (!t || t->album.isEmpty())
+        return false;
+    // As MusicIndex groups albums: the album's name and album artist.
+    showMusic("albums", t->album + '\n' + t->albumArtist);
+    return true;
+}
+
+bool LibraryView::showArtistOf(const QString &trackPath)
+{
+    const MusicIndex::Track *t = musicIndex().track(trackPath);
+    if (!t || t->artist.isEmpty())
+        return false;
+    const QString key = musicField("artists") == MusicIndex::Artist || t->albumArtist.isEmpty()
+                            ? t->artist
+                            : t->albumArtist;
+    showMusic("artists", key);
+    return true;
+}
+
 void LibraryView::refresh()
 {
     reload();

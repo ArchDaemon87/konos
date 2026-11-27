@@ -3,8 +3,14 @@
 #include "player.h"
 #include "theme.h"
 
+#include <QConicalGradient>
+#include <QDateTime>
 #include <QMouseEvent>
 #include <QOpenGLContext>
+#include <QRadialGradient>
+#include <QTimer>
+
+#include <cmath>
 #include <QOpenGLShaderProgram>
 #include <QPainter>
 #include <QPainterPath>
@@ -20,6 +26,16 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(player, &Player::mediaChanged, this, qOverload<>(&QWidget::update));
     connect(player, &Player::stateChanged, this, qOverload<>(&QWidget::update));
     connect(&theme(), &Theme::changed, this, qOverload<>(&QWidget::update));
+    // The record slides out and turns while music plays: a timer while it is
+    // moving or spinning, stopped otherwise.
+    m_vinylTimer = new QTimer(this);
+    m_vinylTimer->setInterval(33);
+    connect(m_vinylTimer, &QTimer::timeout, this, &VideoWidget::stepVinyl);
+    connect(player, &Player::stateChanged, this, [this] {
+        m_vinylStep = 0;
+        if (!m_vinylTimer->isActive())
+            m_vinylTimer->start();
+    });
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
         if (g == Effects::Crop)
             update();
@@ -309,6 +325,7 @@ void VideoWidget::paintGL()
 
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
+    m_titleRect = m_artistRect = m_albumRect = QRectF(); // set again by paintAudio
     if (m_player->hasMedia() && m_player->state() != Player::Error)
         paintAudio(p);
     else
@@ -326,6 +343,8 @@ void VideoWidget::paintAudio(QPainter &p)
     }
     const int side = qMin(qMin(width(), height()) / 2, 360);
     const QRectF art((width() - side) / 2.0, (height() - side) / 2.0 - 40, side, side);
+    if (m_vinylOut > 0.001)
+        paintVinyl(p, art); // before the sleeve: only the part past its edge shows
     QPainterPath clip;
     clip.addRoundedRect(art, 12, 12);
     if (!m_art.isNull()) {
@@ -346,19 +365,48 @@ void VideoWidget::paintAudio(QPainter &p)
     f.setWeight(QFont::Medium);
     p.setFont(f);
     p.setPen(theme().tone(QColor(0xe6, 0xe6, 0xe6)));
-    const QRectF titleRect(0, art.bottom() + 20, width(), 30);
-    p.drawText(titleRect, Qt::AlignCenter, QFontMetrics(f).elidedText(m_player->title(), Qt::ElideRight, width() - 80));
-    QStringList sub;
-    if (!m_player->artist().isEmpty())
-        sub << m_player->artist();
-    if (!m_player->album().isEmpty())
-        sub << m_player->album();
-    if (!sub.isEmpty()) {
-        f.setPixelSize(15);
-        f.setWeight(QFont::Normal);
-        p.setFont(f);
+    const QFontMetrics titleFm(f);
+    const QString title = titleFm.elidedText(m_player->title(), Qt::ElideRight, width() - 80);
+    const int titleWidth = titleFm.horizontalAdvance(title);
+    m_titleRect = QRectF((width() - titleWidth) / 2.0, art.bottom() + 20, titleWidth, 30);
+    p.drawText(m_titleRect, Qt::AlignCenter, title);
+    if (m_hoverLink == TitleLink)
+        p.drawLine(QPointF(m_titleRect.left(), m_titleRect.bottom() - 2),
+                   QPointF(m_titleRect.right(), m_titleRect.bottom() - 2));
+
+    // Artist and album under the title, each a link to its page.
+    f.setPixelSize(15);
+    f.setWeight(QFont::Normal);
+    p.setFont(f);
+    const QFontMetrics fm(f);
+    const int room = qMax(60, (width() - 80) / 2);
+    const QString artist = fm.elidedText(m_player->artist(), Qt::ElideRight, room);
+    const QString album = fm.elidedText(m_player->album(), Qt::ElideRight, room);
+    const QString dot = artist.isEmpty() || album.isEmpty() ? QString() : QStringLiteral("  ·  ");
+    const int artistWidth = artist.isEmpty() ? 0 : fm.horizontalAdvance(artist);
+    const int albumWidth = album.isEmpty() ? 0 : fm.horizontalAdvance(album);
+    const int dotWidth = fm.horizontalAdvance(dot);
+    const QRectF line(0, m_titleRect.bottom() + 4, width(), 24);
+    qreal x = (width() - (artistWidth + dotWidth + albumWidth)) / 2.0;
+    if (artistWidth > 0) {
+        m_artistRect = QRectF(x, line.top(), artistWidth, line.height());
+        p.setPen(m_hoverLink == ArtistLink ? theme().accent().lighter(120) : theme().accent());
+        p.drawText(m_artistRect, Qt::AlignCenter, artist);
+        if (m_hoverLink == ArtistLink)
+            p.drawLine(QPointF(x, line.bottom() - 3), QPointF(x + artistWidth, line.bottom() - 3));
+        x += artistWidth;
+    }
+    if (dotWidth > 0) {
         p.setPen(c.textMuted);
-        p.drawText(QRectF(0, titleRect.bottom() + 4, width(), 24), Qt::AlignCenter, sub.join("  ·  "));
+        p.drawText(QRectF(x, line.top(), dotWidth, line.height()), Qt::AlignCenter, dot);
+        x += dotWidth;
+    }
+    if (albumWidth > 0) {
+        m_albumRect = QRectF(x, line.top(), albumWidth, line.height());
+        p.setPen(m_hoverLink == AlbumLink ? c.text : c.textDim);
+        p.drawText(m_albumRect, Qt::AlignCenter, album);
+        if (m_hoverLink == AlbumLink)
+            p.drawLine(QPointF(x, line.bottom() - 3), QPointF(x + albumWidth, line.bottom() - 3));
     }
 }
 
@@ -378,6 +426,110 @@ void VideoWidget::paintIdle(QPainter &p)
                              ? tr("This media couldn't be played.")
                              : tr("Drop media here, or press Ctrl+O to open a file");
     p.drawText(QRectF(0, logo.bottom() + 28, width(), 24), Qt::AlignCenter, text);
+}
+
+// ---------------------------------------------------------------------------
+// The record
+
+void VideoWidget::stepVinyl()
+{
+    if (m_player->hasVideo()) { // a video: no sleeve to slide out of
+        m_vinylTimer->stop();
+        m_vinylOut = 0.0;
+        m_vinylAngle = 0.0;
+        return;
+    }
+    const bool spinning = m_player->isPlaying();
+    // Paused keeps the record out but still: only Stopped puts it away.
+    const qreal target = spinning || m_player->state() == Player::Paused ? 1.0 : 0.0;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qreal dt = m_vinylStep > 0 ? qBound(0.0, (now - m_vinylStep) / 1000.0, 0.2) : 0.0;
+    m_vinylStep = now;
+    if (spinning && m_vinylOut > 0.99)
+        m_vinylAngle = std::fmod(m_vinylAngle + 200.0 * dt, 360.0); // 33⅓ rpm
+    const qreal slide = dt * 3.2; // out (or back in) in about a third of a second
+    if (m_vinylOut < target)
+        m_vinylOut = qMin(target, m_vinylOut + slide);
+    else if (m_vinylOut > target)
+        m_vinylOut = qMax(target, m_vinylOut - slide);
+    if (m_vinylOut <= 0.0 && !spinning)
+        m_vinylAngle = 0.0; // the next record starts from its beginning
+    update();
+    if (!spinning && m_vinylOut == target)
+        m_vinylTimer->stop();
+}
+
+void VideoWidget::paintVinyl(QPainter &p, const QRectF &art) const
+{
+    const qreal r = art.width() * 0.47;
+    const QPointF inside(art.center().x(), art.center().y());
+    const QPointF out(art.right(), art.center().y()); // half of it clear of the sleeve
+    const QPointF centre = inside + (out - inside) * m_vinylOut;
+
+    p.save();
+    p.translate(centre);
+    p.rotate(m_vinylAngle);
+
+    QRadialGradient body(0, 0, r);
+    body.setColorAt(0.0, QColor(40, 40, 43));
+    body.setColorAt(0.72, QColor(24, 24, 26));
+    body.setColorAt(1.0, QColor(12, 12, 13));
+    p.setBrush(body);
+    p.setPen(QPen(QColor(255, 255, 255, 24), 1));
+    p.drawEllipse(QPointF(0, 0), r, r);
+
+    // Grooves.
+    p.setBrush(Qt::NoBrush);
+    for (int i = 1; i <= 16; ++i) {
+        const qreal rr = r * (0.42 + 0.56 * i / 16.0);
+        p.setPen(QPen(QColor(255, 255, 255, 8 + (i % 3) * 5), 1));
+        p.drawEllipse(QPointF(0, 0), rr, rr);
+    }
+
+    // A sheen that turns with the record; grooves alone are symmetric.
+    QConicalGradient sheen(0, 0, 30);
+    sheen.setColorAt(0.00, QColor(255, 255, 255, 34));
+    sheen.setColorAt(0.13, QColor(255, 255, 255, 0));
+    sheen.setColorAt(0.50, QColor(255, 255, 255, 26));
+    sheen.setColorAt(0.63, QColor(255, 255, 255, 0));
+    sheen.setColorAt(1.00, QColor(255, 255, 255, 34));
+    p.setPen(Qt::NoPen);
+    p.setBrush(sheen);
+    p.drawEllipse(QPointF(0, 0), r - 2, r - 2);
+
+    // The label is the cover, so the turn reads as a turn.
+    const qreal label = r * 0.36;
+    QPainterPath labelClip;
+    labelClip.addEllipse(QPointF(0, 0), label, label);
+    p.save();
+    p.setClipPath(labelClip);
+    if (!m_art.isNull()) {
+        const QSizeF scaled = QSizeF(m_art.size()).scaled(label * 2, label * 2, Qt::KeepAspectRatioByExpanding);
+        p.drawPixmap(QRectF(-scaled.width() / 2, -scaled.height() / 2, scaled.width(), scaled.height()),
+                     m_art, QRectF(m_art.rect()));
+    } else {
+        p.fillRect(QRectF(-label, -label, label * 2, label * 2), theme().tone(QColor(0x2a, 0x2a, 0x2c)));
+    }
+    p.restore();
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(0, 0, 0, 90), 1));
+    p.drawEllipse(QPointF(0, 0), label, label);
+    // Spindle hole.
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(10, 10, 10));
+    p.drawEllipse(QPointF(0, 0), r * 0.045, r * 0.045);
+    p.restore();
+}
+
+VideoWidget::Link VideoWidget::linkAt(const QPoint &pos) const
+{
+    if (m_titleRect.contains(pos))
+        return TitleLink;
+    if (m_artistRect.contains(pos))
+        return ArtistLink;
+    if (m_albumRect.contains(pos))
+        return AlbumLink;
+    return NoLink;
 }
 
 QImage VideoWidget::snapshot() const
@@ -411,8 +563,21 @@ void VideoWidget::mousePressEvent(QMouseEvent *e)
 
 void VideoWidget::mouseReleaseEvent(QMouseEvent *e)
 {
-    if (e->button() == Qt::LeftButton && (e->pos() - m_pressPos).manhattanLength() < 6)
-        emit clicked(e->pos());
+    if (e->button() != Qt::LeftButton || (e->pos() - m_pressPos).manhattanLength() >= 6)
+        return;
+    // A link under the pointer opens its page instead of toggling the controls.
+    switch (linkAt(e->pos())) {
+    case TitleLink:
+    case AlbumLink:
+        emit albumClicked();
+        return;
+    case ArtistLink:
+        emit artistClicked();
+        return;
+    case NoLink:
+        break;
+    }
+    emit clicked(e->pos());
 }
 
 void VideoWidget::mouseDoubleClickEvent(QMouseEvent *e)
@@ -423,6 +588,15 @@ void VideoWidget::mouseDoubleClickEvent(QMouseEvent *e)
 
 void VideoWidget::mouseMoveEvent(QMouseEvent *e)
 {
+    const Link link = linkAt(e->pos());
+    if (link != m_hoverLink) {
+        m_hoverLink = link;
+        if (link == NoLink)
+            unsetCursor();
+        else
+            setCursor(Qt::PointingHandCursor);
+        update(); // the underline follows the pointer
+    }
     emit mouseMoved(e->pos());
 }
 

@@ -1,0 +1,59 @@
+# GitLab CI for Konos.
+#
+# Builds the player on Arch Linux (the distribution Konos targets) and checks
+# that the binary starts. Two configurations are built: CONFIG+=omarchy adds
+# code paths (the Omarchy theme) that a plain build does not compile, so both
+# need to keep building.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+stages:
+  - build
+  - test
+
+default:
+  image: archlinux:latest
+  interruptible: true
+  before_script:
+    - pacman -Syu --noconfirm --needed base-devel qt6-base qt6-svg taglib libvlc
+
+.build:
+  stage: build
+  script:
+    - mkdir -p build
+    - cd build
+    - qmake6 ../konos.pro $QMAKE_CONFIG
+    - make -j"$(nproc)"
+    # A start-up check: --version parses the command line and exits before the
+    # window, so it catches a binary that links but cannot load its libraries.
+    - QT_QPA_PLATFORM=offscreen ./konos --version
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - build/konos
+
+build:
+  extends: .build
+  variables:
+    QMAKE_CONFIG: ""
+
+build-omarchy:
+  extends: .build
+  variables:
+    QMAKE_CONFIG: "CONFIG+=omarchy"
+
+test:
+  stage: test
+  before_script:
+    - pacman -Syu --noconfirm --needed base-devel qt6-base
+  script:
+    - mkdir -p build-tests
+    - cd build-tests
+    - qmake6 ../tests/tests.pro
+    - make -j"$(nproc)"
+    - QT_QPA_PLATFORM=offscreen ./konos-tests

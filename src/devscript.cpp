@@ -420,7 +420,21 @@ void MainWindow::runDevScript()
                 resize(arg.section(',', 0, 0).toInt(), arg.section(',', 1).toInt());
             } else if (cmd == "videomove") // as if the pointer moved over the video
                 emit m_video->mouseMoved(QPoint(m_video->width() / 2, m_video->height() / 2));
-            else if (cmd == "rotate")
+            else if (cmd == "videohover") { // videohover:x,y (a real pointer move over the video)
+                const QPointF pt(arg.section(',', 0, 0).toDouble(), arg.section(',', 1, 1).toDouble());
+                QMouseEvent me(QEvent::MouseMove, pt, m_video->mapToGlobal(pt), Qt::NoButton, Qt::NoButton,
+                               Qt::NoModifier);
+                QApplication::sendEvent(m_video, &me);
+            } else if (cmd == "videoclick") { // videoclick:x,y (a real left click on the video)
+                const QPointF pt(arg.section(',', 0, 0).toDouble(), arg.section(',', 1, 1).toDouble());
+                const QPointF gp = m_video->mapToGlobal(pt);
+                QMouseEvent move(QEvent::MouseMove, pt, gp, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(m_video, &move);
+                QMouseEvent press(QEvent::MouseButtonPress, pt, gp, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(m_video, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, pt, gp, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(m_video, &release);
+            } else if (cmd == "rotate")
                 m_video->setRotation(arg.toInt());
             else if (cmd == "flip")
                 m_video->setFlip(arg.contains('h'), arg.contains('v'));

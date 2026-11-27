@@ -92,6 +92,10 @@ public:
     void showFolder(Section section, const QString &path);
     // Music → view ("songs", "albums", "artists", "genres", "folders"), optionally one group in it.
     void showMusic(const QString &view, const QString &groupKey = QString(), const QString &albumKey = QString());
+    // The now-playing links: open a track's album or artist. False when the
+    // track isn't in the music index (or has no tags to go by).
+    bool showAlbumOf(const QString &trackPath);
+    bool showArtistOf(const QString &trackPath);
     void setQueue(const QStringList &items, int current);
     void setNowPlaying(const QString &location);
     void refresh();

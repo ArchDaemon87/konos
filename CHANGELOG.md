@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- **The now-playing cover: links, and a record that spins.** While music plays,
+  a vinyl record slides out from behind the sleeve and turns at 33⅓ rpm; it
+  holds still while paused and slides back in when playback stops. The track
+  title and the album name are links to the album's page, and the artist is a
+  link to the artist's.
 - **Recent and Home keep music and videos apart.** A “Music” title above the
   songs and a “Videos” title above the videos, always in that order whatever
   the sort, so a long recent list no longer runs the two together.

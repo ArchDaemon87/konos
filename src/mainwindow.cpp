@@ -110,6 +110,17 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     connect(m_mpris, &MprisServer::openUriRequested, this,
             [this](const QString &uri) { openLocations({uri}); });
 
+    // The now-playing view's links: the title and the album name open the
+    // album, the artist opens the artist.
+    connect(m_video, &VideoWidget::albumClicked, this, [this] {
+        if (!m_current.isEmpty() && m_library->showAlbumOf(m_current))
+            setView(View::Library);
+    });
+    connect(m_video, &VideoWidget::artistClicked, this, [this] {
+        if (!m_current.isEmpty() && m_library->showArtistOf(m_current))
+            setView(View::Library);
+    });
+
     m_positionTimer.setInterval(5000);
     connect(&m_positionTimer, &QTimer::timeout, this, &MainWindow::savePosition);
     m_positionTimer.start();

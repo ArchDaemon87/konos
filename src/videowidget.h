@@ -40,6 +40,9 @@ public:
 
 signals:
     void clicked(const QPoint &pos);
+    // The now-playing view's links (audio only): the track's album and artist.
+    void albumClicked();
+    void artistClicked();
     void doubleClicked();
     void contextMenuRequested(const QPoint &globalPos);
     void mouseMoved(const QPoint &pos);
@@ -56,6 +59,12 @@ protected:
     void wheelEvent(QWheelEvent *) override;
 
 private:
+    // What the pointer is on in the now-playing view: the title (which opens
+    // the album) or one of the two links under it.
+    enum Link { NoLink, TitleLink, ArtistLink, AlbumLink };
+    Link linkAt(const QPoint &pos) const;
+    void stepVinyl();
+    void paintVinyl(class QPainter &p, const QRectF &art) const;
     bool paintVideo();
     void releaseGL();
     void paintAudio(class QPainter &p);
@@ -73,6 +82,15 @@ private:
     QPixmap m_art;
     QString m_artPath;
     QPoint m_pressPos;
+
+    // Where the title, artist and album were last painted (the links).
+    QRectF m_titleRect, m_artistRect, m_albumRect;
+    Link m_hoverLink = NoLink;
+    // The record that slides out from behind the sleeve while music plays.
+    class QTimer *m_vinylTimer = nullptr;
+    qreal m_vinylOut = 0.0;   // 0: behind the cover, 1: half out
+    qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
+    qint64 m_vinylStep = 0;   // when the last step ran
 
     QOpenGLShaderProgram *m_program = nullptr;
     GLuint m_textures[3] = {0, 0, 0};

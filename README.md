@@ -27,7 +27,7 @@ mark without its tile that the app draws in its own window.
 
 Licensed under the [MIT licence](LICENSE).
 
-**Version 0.7.12 (beta).** See [CHANGELOG.md](CHANGELOG.md).
+**Version 0.7.13 (beta).** See [CHANGELOG.md](CHANGELOG.md).
 
 ## What's implemented
 
@@ -83,31 +83,45 @@ In a DVD menu, the arrow keys and Enter (or the mouse) pick menu buttons.
 
 ### Arch Linux (pacman)
 
-Releases are published as a small pacman repository. Add it to
+Konos publishes a small pacman repository with its releases. Add it to
 `/etc/pacman.conf` once:
 
 ```ini
 [konos]
 SigLevel = Optional TrustAll
-Server = https://github.com/TheDoodAbides87/konos-releases/releases/latest/download
+Server = https://github.com/TheDoodAbides87/konos/releases/latest/download
 ```
 
-then `sudo pacman -Sy konos`. From then on `sudo pacman -Syu` updates Konos with
-the rest of the system, and Konos tells you when a new version is out
+then `sudo pacman -Sy konos`, or `sudo pacman -Sy konos-omarchy` for the build
+that follows the Omarchy desktop theme. The two packages conflict, so pacman
+keeps one of them. From then on `sudo pacman -Syu` updates Konos with the rest
+of the system, and Konos tells you when a new version is out
 (Settings → General → Updates).
+
+### Flatpak
+
+Konos builds as a Flatpak with libVLC and ffmpeg inside the sandbox, so it runs
+on any distribution that has Flatpak. It isn't on Flathub yet: build and install
+it from this tree, following `packaging/flatpak/README.md`:
+
+```sh
+flatpak-builder --user --install --force-clean --state-dir=.flatpak-builder \
+    .flatpak-build packaging/flatpak/io.github.TheDoodAbides87.Konos.yaml
+flatpak run io.github.TheDoodAbides87.Konos
+```
 
 ### Other Linux distributions (AppImage)
 
 Download `Konos-<version>-x86_64.AppImage` from the
-[releases](https://github.com/TheDoodAbides87/konos-releases/releases/latest),
-make it executable (`chmod +x`) and run it. It has libVLC and Qt inside. When a
-new version is out, Konos offers **Update Now**: it downloads the new AppImage
-over the old one, and the update starts the next time you open Konos.
+[releases](https://github.com/TheDoodAbides87/konos/releases/latest), make it
+executable (`chmod +x`) and run it. It has libVLC and Qt inside. When a new
+version is out, Konos offers **Update Now**: it downloads the new AppImage over
+the old one, and the update starts the next time you open Konos.
 
 ### macOS and Windows
 
-Planned: a `.dmg` and a Windows installer (`.exe`) that update themselves from
-the same releases.
+Planned: a `.dmg` and a Windows installer (`.exe`), published on the same
+releases page.
 
 ## Building
 
@@ -127,21 +141,25 @@ make -j$(nproc)
 
 ```sh
 ./packaging/release.sh --build-only   # → dist/: the pacman package + repo database, and the AppImage
-./packaging/release.sh                # build, then publish to the releases repo (asks first)
+./packaging/release.sh                # build, then publish a release here (asks first)
 ./packaging/build-appimage.sh         # just the AppImage → dist/Konos-<version>-x86_64.AppImage
 ```
 
-The package is built from the last commit (`git archive HEAD`; with
+The packages are built from the last commit (`git archive HEAD`; with
 `--build-only` and uncommitted changes, from the working tree) by
-`packaging/arch/PKGBUILD`, with `CONFIG+=omarchy`. Publishing needs `gh`
-logged in; the release is not marked as a pre-release, because
-`releases/latest` (which pacman and the update check read) skips those. The
-version comes from `src/version.h`; keep `pkgver` in the PKGBUILD in step
-(`0.5.0` + `beta` → `0.5.0beta`, which pacman sorts before `0.5.0`).
+`packaging/arch/PKGBUILD`. It is a split package: one source tarball, and two
+packages built from it — `konos`, and `konos-omarchy` (the same player with
+`CONFIG+=omarchy`). `konos-omarchy` provides and conflicts with `konos`, so
+pacman swaps one for the other. Publishing needs `gh` logged in; the release is
+not marked as a pre-release, because `releases/latest` (which pacman and the
+update check read) skips those. The version comes from `src/version.h`; keep
+`pkgver` in the PKGBUILD in step (`0.7.13` + `beta` → `0.7.13beta`, which pacman
+sorts before `0.7.13`).
 
-The source repository is private; built packages go to the public
-`TheDoodAbides87/konos-releases` repository, which holds only releases, so the
-app and pacman can download them without a login.
+Source, packages and releases live in this one repository, so the releases page
+also serves the packages: it carries the two pacman packages, the repository
+database (`konos.db`, `konos.files`) and the AppImage, which pacman and browsers
+download without a login.
 
 ### OpenSubtitles
 
@@ -158,8 +176,8 @@ keep to yourself.
 
 ### Omarchy theme
 
-`qmake6 CONFIG+=omarchy` (the Arch package is built this way) makes Konos take
-its colours from the current Omarchy theme
+`qmake6 CONFIG+=omarchy` (the `konos-omarchy` package is built this way) makes
+Konos take its colours from the current Omarchy theme
 (`~/.local/state/omarchy/current/theme/colors.toml`) and follow theme changes
 while running. Settings → Interface gains an **Omarchy** theme and an
 **Omarchy theme** accent swatch; Dark, Light and System are still there. Each

@@ -1,15 +1,14 @@
 #!/bin/bash
-# Builds the Arch package and publishes it as a GitHub release on the public
-# releases repository, which doubles as the [konos] pacman repository:
+# Builds the Arch package and publishes it as a GitHub release in this
+# repository, whose releases double as the [konos] pacman repository:
 #
 #   [konos]
 #   SigLevel = Optional TrustAll
-#   Server = https://github.com/TheDoodAbides87/konos-releases/releases/latest/download
+#   Server = https://github.com/TheDoodAbides87/konos/releases/latest/download
 #
-# Each release carries the package plus a fresh repository database listing
-# only that package, so "latest/download" always serves a consistent repo.
-# It also carries the AppImage for other distributions, which the app
-# downloads to update itself.
+# Each release carries the packages plus a fresh repository database listing
+# only that release, so "latest/download" always serves a consistent repo.
+# It also carries the AppImage for other distributions.
 #
 #   packaging/release.sh               build, then publish (asks first)
 #   packaging/release.sh --build-only  build the package and AppImage into dist/ only
@@ -28,6 +27,10 @@ PKGVER="$VERSION${CHANNEL}"   # 0.4.0beta: pacman sorts it before 0.4.0
 TAG="v$VERSION${CHANNEL:+-$CHANNEL}"
 BUILD_ONLY=0
 [ "${1:-}" = "--build-only" ] && BUILD_ONLY=1
+if [ $BUILD_ONLY = 0 ] && [ -z "$REPO" ]; then
+    echo "No release repository configured: uncomment KONOS_RELEASES_REPO in src/version.h to publish." >&2
+    exit 1
+fi
 
 cd "$ROOT"
 if [ "$(sed -n 's/^pkgver=//p' "$ARCH_DIR/PKGBUILD")" != "$PKGVER" ]; then
@@ -54,15 +57,20 @@ echo ">> makepkg"
 mkdir -p "$DIST"
 find "$DIST" -maxdepth 1 -type f \( -name 'konos*' -o -name 'Konos-*.AppImage' \) -delete
 (cd "$ARCH_DIR" && PKGDEST="$DIST" makepkg --force --cleanbuild --clean)
-PKG="$(find "$DIST" -maxdepth 1 -name "konos-$PKGVER-*.pkg.tar.zst" | head -n1)"
+# The split package yields konos and konos-omarchy from the same tarball.
+mapfile -t PKGS < <(find "$DIST" -maxdepth 1 -name "konos*-$PKGVER-*.pkg.tar.zst" | sort)
+if [ "${#PKGS[@]}" -ne 2 ]; then
+    echo "Expected konos and konos-omarchy in $DIST, found ${#PKGS[@]} package(s)." >&2
+    exit 1
+fi
 
 echo ">> repository database"
-repo-add "$DIST/konos.db.tar.gz" "$PKG"
+repo-add "$DIST/konos.db.tar.gz" "${PKGS[@]}"
 # repo-add makes konos.db / konos.files symlinks; release assets must be real files.
 for f in konos.db konos.files; do
     cp --remove-destination "$(readlink -f "$DIST/$f")" "$DIST/$f"
 done
-echo ">> built: $PKG"
+for p in "${PKGS[@]}"; do echo ">> built: $p"; done
 APPIMAGE=""
 if [ -z "${NO_APPIMAGE:-}" ]; then
     echo ">> AppImage"
@@ -88,8 +96,8 @@ releases.
 CREDITS
 
 echo
-echo "About to publish $TAG to https://github.com/$REPO (public) with:"
-ASSETS=("$PKG" "$DIST/konos.db" "$DIST/konos.db.tar.gz" "$DIST/konos.files" "$DIST/konos.files.tar.gz" ${APPIMAGE:+"$APPIMAGE"})
+echo "About to publish $TAG to https://github.com/$REPO with:"
+ASSETS=("${PKGS[@]}" "$DIST/konos.db" "$DIST/konos.db.tar.gz" "$DIST/konos.files" "$DIST/konos.files.tar.gz" ${APPIMAGE:+"$APPIMAGE"})
 printf '  %s\n' "${ASSETS[@]##*/}"
 read -r -p "Publish? [y/N] " answer
 [ "$answer" = "y" ] || [ "$answer" = "Y" ] || { echo "Not published."; exit 0; }

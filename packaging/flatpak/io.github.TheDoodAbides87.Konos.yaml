@@ -1,0 +1,249 @@
+app-id: io.github.TheDoodAbides87.Konos
+runtime: org.kde.Platform
+runtime-version: '6.10'
+sdk: org.kde.Sdk
+command: konos
+
+finish-args:
+  # A media player needs to reach the user's files, the network (streams,
+  # OpenSubtitles, artist pictures), the screen and the sound server.
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  # Optical drives, webcams and capture devices.
+  - --device=all
+  - --filesystem=host
+  - --filesystem=xdg-run/gvfs
+  - --filesystem=/run/udev:ro
+  # Keep the screen awake while a video plays.
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.freedesktop.PowerManagement
+  - --talk-name=org.kde.StatusNotifierWatcher
+
+cleanup:
+  - /include
+  - /share/utf8cpp
+  - /share/doc
+  # VLC's translations also land in a second tree, 42 MB of .mo files nothing
+  # reads; the ones the app shows come from /share/locale.
+  - /share/runtime
+  - '*.a'
+  - '*.la'
+  # The disc tools are build/developer utilities, not part of the player.
+  - /bin/aacs_info
+  - /bin/bd_info
+  - /bin/bd_list_titles
+  - /bin/bd_splice
+
+# The plugin cache records each plugin's size and mtime, so it has to be built
+# after flatpak-builder has stripped all the plugins: otherwise every start
+# finds the cache stale, rescans, and cannot write the new one into the
+# read-only app.
+cleanup-commands:
+  - sh -c '/app/lib/vlc/vlc-cache-gen /app/lib/vlc/plugins && rm -f /app/lib/vlc/vlc-cache-gen'
+
+modules:
+  # libVLC brings the codecs and demuxers; these are the libraries its plugins
+  # dlopen() for subtitles, Matroska, DVDs and Blu-rays. Everything else
+  # (dav1d, taglib, libva, pulse, freetype) comes from the runtime, except
+  # ffmpeg, which is built here for the codecs the runtime leaves out.
+  - name: libass
+    config-opts:
+      - --enable-harfbuzz
+      - --enable-fontconfig
+    sources:
+      - type: archive
+        url: https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz
+        sha256: 2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc
+
+  - name: utfcpp
+    builddir: true
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DUTF8CPP_ENABLE_TESTS=OFF
+    sources:
+      - type: archive
+        url: https://github.com/nemtrif/utfcpp/archive/refs/tags/v4.0.9.tar.gz
+        sha256: 397a9a2a6ed5238f854f490b0177b840abc6b62571ec3e07baa0bb94d3f14d5a
+
+  - name: libebml
+    builddir: true
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DBUILD_SHARED_LIBS=ON
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    sources:
+      - type: archive
+        url: https://dl.matroska.org/downloads/libebml/libebml-1.4.7.tar.xz
+        sha256: 5b08214f929ee54c6187c370f84235fc9d0f2a2258c4d320d68eae6e2bdfd3f7
+
+  - name: libmatroska
+    builddir: true
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DBUILD_SHARED_LIBS=ON
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    sources:
+      - type: archive
+        url: https://dl.matroska.org/downloads/libmatroska/libmatroska-1.7.2.tar.xz
+        sha256: f3e4d406daf7f1399962c43940e4a87de089474d5bcfbf2e6ca516e98bb87cfc
+
+  - name: libdvdread
+    buildsystem: meson
+    config-opts:
+      - --libdir=lib
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libdvdread/7.1.1/libdvdread-7.1.1.tar.xz
+        sha256: a0d47876548bec806774bbf8dbf20bb19ba139464383156b32eb8e59915b90a9
+
+  - name: libdvdnav
+    buildsystem: meson
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libdvdnav/7.0.0/libdvdnav-7.0.0.tar.xz
+        sha256: a2a18f5ad36d133c74bf9106b6445806fa253b09141a46392550394b647b221e
+
+  - name: libdvdcss
+    buildsystem: meson
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libdvdcss/1.6.0/libdvdcss-1.6.0.tar.xz
+        sha256: 7ea556c846b7bfc32d47b41cae56d1863a6b6d5f706bb162778d6f298490977c
+
+  - name: libudfread
+    buildsystem: meson
+    config-opts:
+      - --libdir=lib
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libudfread/libudfread-1.2.0.tar.xz
+        sha512: e3ed8dc7fab472ad382b1b6cd068f1dc0084c34e5ec2c460c1dd84fa14a9d368c4d7af08a23efc5057e7f021f5812222c01247d5f304632716c94fc8c689a1a2
+
+  - name: libbluray
+    buildsystem: meson
+    config-opts:
+      - -Dfontconfig=enabled
+      - -Dfreetype=enabled
+      - -Dlibxml2=enabled
+      - --libdir=lib
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libbluray/1.5.0/libbluray-1.5.0.tar.xz
+        sha256: f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2
+
+  - name: libaacs
+    config-opts:
+      - --with-pic
+      - --enable-shared
+      - --disable-static
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/libaacs/0.12.0/libaacs-0.12.0.tar.bz2
+        sha256: 1996673a9fc45ee4a364c66ffa84756629bf3923e52346c7358b71becb8e4419
+      - type: shell
+        commands:
+          - rm --force --verbose m4/libgcrypt.m4
+          - autoreconf --force --install --verbose
+
+  # The runtime's ffmpeg is built without the patent-encumbered decoders: no
+  # H.264, no HEVC. A media player needs them, so build ffmpeg with the full
+  # decoder set. VLC links this one (and finds it first through /app/lib), and
+  # its ffmpeg binary is what Konos uses for thumbnails.
+  - name: ffmpeg
+    config-opts:
+      - --disable-static
+      - --enable-shared
+      - --disable-doc
+      - --enable-gpl
+      - --enable-libdav1d
+      - --disable-debug
+    cleanup:
+      - /share/ffmpeg
+      - /share/doc
+      - '/lib/*.a'
+    sources:
+      - type: archive
+        url: https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz
+        sha256: f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe
+
+  - name: vlc
+    buildsystem: autotools
+    config-opts:
+      - BUILDCC=gcc
+      - --disable-vlc
+      - --disable-qt
+      - --disable-skins2
+      - --disable-ncurses
+      - --disable-lua
+      - --disable-vlm
+      - --disable-addonmanagermodules
+      - --disable-a52
+      - --disable-mad
+      - --disable-gst-decode
+      - --disable-live555
+      - --disable-projectm
+      - --disable-vsxu
+      - --disable-sdl-image
+      - --disable-update-check
+    # VLC's own desktop files, icons and player binary have no place here: the
+    # app ships its own interface. The headers stay for the Konos build below.
+    cleanup:
+      - /bin/vlc
+      - /bin/vlc-wrapper
+      - /share/applications
+      - /share/icons
+      - /share/man
+      - /share/doc
+      - /share/metainfo
+      - /share/kde4
+      # VLC's own translations installed under a "runtime" tree, and its
+      # helper scripts; the messages Konos shows come from /share/locale.
+      - /share/runtime
+      - /share/vlc/utils
+      - /share/vlc/vlc.ico
+      - /lib/*.a
+      - '*.la'
+    sources:
+      - type: archive
+        url: https://download.videolan.org/videolan/vlc/3.0.24/vlc-3.0.24.tar.xz
+        sha256: e7cab503d1d7d5849b89d2cf0e1ee60d0ef6d012407791b644b9cfc0cc225fdf
+
+  - name: konos
+    buildsystem: simple
+    build-options:
+      env:
+        # konos.pro looks for libVLC and its plugin headers in the usual distro
+        # place (/usr/include); inside the build they are under /app.
+        LIBRARY_PATH: /app/lib
+    build-commands:
+      - mkdir -p build && cd build && qmake6 ../konos.pro CONFIG+=flatpak INCLUDEPATH+=/app/include INCLUDEPATH+=/app/include/vlc/plugins && make -j"${FLATPAK_BUILDER_N_JOBS}"
+      - install -Dm755 build/konos /app/bin/konos
+      - install -Dm644 packaging/konos.desktop /app/share/applications/$FLATPAK_ID.desktop
+      - sed -i -e 's|^Icon=konos$|Icon='"$FLATPAK_ID"'|' -e 's|^StartupWMClass=konos$|StartupWMClass='"$FLATPAK_ID"'|' /app/share/applications/$FLATPAK_ID.desktop
+      - for s in 16 24 32 48 64 128 256 512; do install -Dm644 packaging/icons/${s}x${s}/konos.png /app/share/icons/hicolor/${s}x${s}/apps/$FLATPAK_ID.png; done
+      - install -Dm644 LICENSE /app/share/licenses/$FLATPAK_ID/LICENSE
+      - install -Dm644 resources/fonts/Inter-LICENSE.txt /app/share/licenses/$FLATPAK_ID/Inter-LICENSE.txt
+      - install -Dm644 packaging/flatpak/$FLATPAK_ID.metainfo.xml /app/share/metainfo/$FLATPAK_ID.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .flatpak-build
+          - .flatpak-builder
+          - build
+          - build-appimage
+          - build-omarchy
+          - build-release
+          - dist
+          - legacy-stuff
+          - packaging/arch
+          - VLC Redesign (Community)

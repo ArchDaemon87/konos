@@ -22,6 +22,10 @@ OS_KEY = $$(OPENSUBTITLES_API_KEY)
 # The Arch package is built this way.
 omarchy: DEFINES += KONOS_OMARCHY
 
+# Flatpak build (qmake CONFIG+=flatpak, see packaging/flatpak): the app id is the
+# Flatpak app id, so the window and the exported desktop file agree.
+flatpak: DEFINES += KONOS_APP_ID=\\\"io.github.TheDoodAbides87.Konos\\\"
+
 SOURCES += \
     src/main.cpp \
     src/albumpanel.cpp \

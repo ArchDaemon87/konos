@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.TheDoodAbides87.Konos</id>
+
+  <name>Konos</name>
+  <summary>Play videos, music, discs and streams</summary>
+  <developer id="io.github.thedoodabides87">
+    <name>TheDoodVibes87</name>
+  </developer>
+
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+
+  <description>
+    <p>
+      Konos is a desktop media player for videos, music, discs and streams. It is
+      VLC with a new interface: playback, codecs, subtitles, discs, streaming and
+      audio and video effects all come from libVLC, the engine inside VLC. The
+      interface around it is written from scratch in C++ and Qt 6.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Library of folders with thumbnails and watched progress</li>
+      <li>Player with a queue, bookmarks and chapters</li>
+      <li>Music library by song, album, artist and genre, with gapless queueing</li>
+      <li>Equalizer, compressor, reverb and image adjustments</li>
+      <li>Subtitles from files, links or OpenSubtitles, with a timeline to sync them</li>
+      <li>DVD and Blu-ray playback, capture devices, Convert and Stream</li>
+      <li>Dark and light themes with a choice of accent colours</li>
+    </ul>
+    <p>
+      The design is by Juxtopposed, from the video "I Redesigned VLC After 25
+      Years". Konos is an independent project, not affiliated with or endorsed by
+      VideoLAN.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.TheDoodAbides87.Konos.desktop</launchable>
+
+  <url type="homepage">https://github.com/TheDoodAbides87/konos</url>
+  <url type="vcs-browser">https://github.com/TheDoodAbides87/konos</url>
+  <url type="bugtracker">https://github.com/TheDoodAbides87/konos/issues</url>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Player</category>
+    <category>Video</category>
+    <category>Audio</category>
+  </categories>
+
+  <keywords>
+    <keyword>Konos</keyword>
+    <keyword>Player</keyword>
+    <keyword>Video</keyword>
+    <keyword>Audio</keyword>
+    <keyword>Movie</keyword>
+    <keyword>Music</keyword>
+    <keyword>DVD</keyword>
+    <keyword>Subtitles</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.7.13" date="2026-11-27" type="development">
+      <description>
+        <p>Konos is available as a Flatpak.</p>
+      </description>
+    </release>
+    <release version="0.7.12" date="2026-11-15" type="development">
+      <description>
+        <p>More places to find artist pictures and album covers.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.13 (beta) — 2026-11-27
+
+### Added
+- **Flatpak: Konos on any distribution that has Flatpak.** The build in
+  `packaging/flatpak` uses `org.kde.Platform` 6.10 and bundles libVLC 3 and
+  ffmpeg inside the sandbox, so playback, subtitles, thumbnails and DVDs work
+  without codecs from outside; discs and capture devices reach the hardware the
+  same way VLC's own Flatpak does. The build sets the window's app id to the
+  Flatpak id, so the icon, the desktop entry and the taskbar agree. Settings,
+  the library and thumbnails live under
+  `~/.var/app/io.github.TheDoodAbides87.Konos`. It isn't on Flathub yet.
+
+### Changed
+- **The Arch package is a split package**: one source tarball, two packages —
+  `konos`, and `konos-omarchy` with the Omarchy desktop theme built in (the two
+  conflict and provide each other, so pacman swaps one for the other).
+  `packaging/release.sh` builds and publishes both.
+- **One repository, and Konos knows what's in it.** Source, the pacman packages,
+  the repository database and the AppImage are all in `TheDoodAbides87/konos`,
+  so a release's assets serve the [konos] pacman repository as well as the
+  AppImage download. With a release repository to read again, the daily update
+  check is back: Settings → General → Updates offers **Check Now**, the player
+  shows a notice when a newer release is out, the AppImage updates itself with
+  **Update Now**, and About links to the releases page.
+
 ## 0.7.12 (beta) — 2026-11-15
 
 ### Added

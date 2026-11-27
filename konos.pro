@@ -5,6 +5,13 @@ QT += widgets svg openglwidgets dbus network
 CONFIG += c++17 release
 CONFIG -= debug_and_release
 
+# The code uses Qt 6.7+ APIs; the releases are built with 6.12 and the oldest
+# tested build is 6.8 (Debian 13). Fail with one readable line instead of a
+# screen of compile errors on an older Qt.
+!versionAtLeast(QT_VERSION, 6.8.0) {
+    error("Konos needs Qt 6.8 or newer, but this Qt is $$QT_VERSION.")
+}
+
 # libVLC (public API) + libvlccore (object variables for audio/video filters)
 INCLUDEPATH += /usr/include/vlc/plugins
 LIBS += -lvlc -lvlccore -ltag
@@ -30,6 +37,8 @@ SOURCES += \
     src/main.cpp \
     src/albumpanel.cpp \
     src/updatecheck.cpp \
+    src/versioncmp.cpp \
+    src/subtitleparse.cpp \
     src/netfeeds.cpp \
     src/librarydialogs.cpp \
     src/miniplayer.cpp \

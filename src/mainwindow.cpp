@@ -24,6 +24,7 @@
 #include "filedialogs.h"
 #include "library.h"
 #include "player.h"
+#include "mpris.h"
 #include "prefs.h"
 #include "quicksettings.h"
 #include "settingsdialog.h"
@@ -85,6 +86,29 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     buildUi();
     createActions();
     connectPlayer();
+
+    // Media keys and desktop media widgets (Omarchy's panel included) drive
+    // players over MPRIS. Without it the desktop sent play/pause to whichever
+    // other player was registered and Konos never appeared in the panel.
+    m_mpris = new MprisServer(m_player,
+                              [this] {
+                                  if (m_queue.isEmpty())
+                                      return false;
+                                  return m_index + 1 < m_queue.size() ||
+                                         prefs().integer("playback/repeat") == 2 || m_player->isDisc();
+                              },
+                              [this] { return !m_queue.isEmpty(); }, this);
+    connect(m_mpris, &MprisServer::nextRequested, this, [this] { next(true); });
+    connect(m_mpris, &MprisServer::previousRequested, this, &MainWindow::previous);
+    connect(m_mpris, &MprisServer::raiseRequested, this, [this] {
+        if (isMinimized())
+            showNormal();
+        raise();
+        activateWindow();
+    });
+    connect(m_mpris, &MprisServer::quitRequested, this, &MainWindow::close);
+    connect(m_mpris, &MprisServer::openUriRequested, this,
+            [this](const QString &uri) { openLocations({uri}); });
 
     m_positionTimer.setInterval(5000);
     connect(&m_positionTimer, &QTimer::timeout, this, &MainWindow::savePosition);

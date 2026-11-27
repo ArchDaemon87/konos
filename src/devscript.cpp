@@ -210,9 +210,9 @@ void MainWindow::runDevScript()
                         QCoreApplication::sendEvent(a, &ev);
                         break;
                     }
-            } else if (cmd == "libclick") { // libclick:row[,ctrl|shift|double|menu] (real mouse input on a library row)
+            } else if (cmd == "libclick") { // libclick:row[,ctrl|shift|double|menu[,menu shot path]] (real mouse input on a library row)
                 if (auto *view = m_library->findChild<QListView *>("entries")) {
-                    const QString how = arg.section(',', 1);
+                    const QString how = arg.section(',', 1, 1);
                     const QRect r = view->visualRect(view->model()->index(arg.section(',', 0, 0).toInt(), 0));
                     const Qt::KeyboardModifiers mods = how == "ctrl" ? Qt::ControlModifier
                                                        : how == "shift" ? Qt::ShiftModifier : Qt::NoModifier;
@@ -227,9 +227,20 @@ void MainWindow::runDevScript()
                         }
                     }
                     else if (how == "menu") {
-                        onNextMenu([](QMenu *m) {
+                        const QString shotPath = arg.section(',', 2);
+                        onNextMenu([shotPath](QMenu *m) {
                             for (QAction *a : m->actions())
                                 qInfo() << "menu item" << a->text();
+                            QTimer::singleShot(0, m, [m, shotPath] {
+                                if (shotPath.isEmpty())
+                                    return;
+                                // A popup can't be grabbed on Wayland: paint a copy.
+                                QPixmap pm(m->size() * m->devicePixelRatio());
+                                pm.setDevicePixelRatio(m->devicePixelRatio());
+                                pm.fill(Qt::transparent);
+                                m->render(&pm);
+                                pm.save(shotPath);
+                            });
                         });
                         emit view->customContextMenuRequested(r.center());
                     } else

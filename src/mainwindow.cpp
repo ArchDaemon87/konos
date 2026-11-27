@@ -415,6 +415,7 @@ void MainWindow::buildUi()
 
     for (LibraryView *lv : {m_library, m_side, m_panel->queue()}) {
         connect(lv, &LibraryView::playRequested, this, &MainWindow::playItems);
+        connect(lv, &LibraryView::playFromRequested, this, &MainWindow::playFrom);
         connect(lv, &LibraryView::enqueueRequested, this, &MainWindow::enqueue);
         connect(lv, &LibraryView::enqueueAndPlayRequested, this, [this](const QStringList &items) {
             const QStringList expanded = library().expand(items);
@@ -1299,8 +1300,10 @@ void MainWindow::updateTitle()
 void MainWindow::playItems(const QStringList &items, int index)
 {
     const QStringList expanded = library().expand(items);
-    if (expanded.isEmpty())
+    if (expanded.isEmpty()) {
+        m_forcedStart = -1; // nothing opened: don't force the next thing either
         return;
+    }
     // Map the index through expansion (only shifts when folders/playlists were expanded).
     int mapped = 0;
     if (index > 0 && index < items.size())
@@ -1327,6 +1330,12 @@ void MainWindow::enqueue(const QStringList &items)
     updateQueueViews();
 }
 
+void MainWindow::playFrom(const QString &path, qint64 startMs)
+{
+    m_forcedStart = qMax<qint64>(0, startMs);
+    playItems({path}, 0);
+}
+
 void MainWindow::playIndex(int index)
 {
     if (index < 0 || index >= m_queue.size())
@@ -1343,13 +1352,19 @@ void MainWindow::playIndex(int index)
     m_index = index;
     m_current = m_queue.at(index);
     qint64 start = 0;
+    // "Resume episode" and "Play from beginning" say where to start; the resume
+    // setting doesn't get a say in that case.
+    const bool forcedStart = m_forcedStart >= 0;
+    if (forcedStart)
+        start = m_forcedStart;
+    m_forcedStart = -1;
     const qint64 resume = library().resumeTime(m_current);
     const double progress = library().progress(m_current);
     const int mode = prefs().integer("playback/resume");
     const bool canResume = resume > 5000 && progress < 0.95 && prefs().flag("privacy/positions") &&
                            !Disc::isDiscLocation(m_current);
     const qint64 rewound = qMax<qint64>(0, resume - prefs().integer("playback/resumeRewind") * 1000);
-    if (canResume && mode == 0)
+    if (!forcedStart && canResume && mode == 0)
         start = rewound;
     ShowPresets::instance().beforeOpen(m_current); // the show's subtitle look applies as it opens
     m_defaultsFor.clear();
@@ -1362,10 +1377,10 @@ void MainWindow::playIndex(int index)
         m_player->addAudioFile(audio);
     if (!Disc::isDiscLocation(m_current))
         library().addRecent(m_current);
-    if (canResume && mode == 0) {
+    if (!forcedStart && canResume && mode == 0) {
         m_toast->showAt(Toast::Bottom, tr("Resumed at %1").arg(formatTime(resume)), tr("Start over"),
                         [this] { m_player->seek(0); }, 5000);
-    } else if (canResume && mode == 1) {
+    } else if (!forcedStart && canResume && mode == 1) {
         m_toast->showAt(Toast::Bottom, tr("Continue from %1?").arg(formatTime(resume)), tr("Resume"),
                         [this, rewound] { m_player->seek(rewound); }, 8000);
     }

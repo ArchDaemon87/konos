@@ -41,6 +41,11 @@ public:
     QSize tileSize = {300, 214};
     bool square = false; // Music: tiles shaped like album art, with a detail line
     bool freeLayout = false; // tiles laid out by their size, not a fixed grid
+    // Home and Recent: a "Music" / "Videos" title above the first row of each
+    // kind, so recent music and recent videos don't run together.
+    bool groupMedia = false;
+    // The height of that title above this row (0 for rows that don't start one).
+    int mediaGroupHeader(const QModelIndex &index) const;
     void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
     // Albums, artists, genres and playlists show a play and a ⋯ button on hover.
     enum TileButton { NoButton, PlayButton, MoreButton };
@@ -98,6 +103,7 @@ public:
 
 signals:
     void playRequested(const QStringList &items, int index);
+    void playFromRequested(const QString &path, qint64 startMs); // startMs 0: from the beginning
     void enqueueRequested(const QStringList &items);
     void enqueueAndPlayRequested(const QStringList &items); // added to the end of the queue, playing the first
     void playNextRequested(const QStringList &items);       // inserted after what's playing

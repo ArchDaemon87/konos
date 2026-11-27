@@ -62,6 +62,7 @@ private:
     void hyprlandPip(bool on, QSize size);
 
     void playItems(const QStringList &items, int index);
+    void playFrom(const QString &path, qint64 startMs); // startMs 0: from the beginning
     void enqueue(const QStringList &items);
     void playIndex(int index);
     void next(bool userInitiated = true);
@@ -151,6 +152,7 @@ private:
 
     QStringList m_queue;
     int m_index = -1;
+    qint64 m_forcedStart = -1; // the next playIndex starts here instead of guessing
     QList<int> m_shuffleHistory;
     QString m_current;
 

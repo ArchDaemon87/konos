@@ -25,6 +25,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -142,6 +143,7 @@ public:
     using QSortFilterProxyModel::QSortFilterProxyModel;
     int key = 0;
     int hideBefore = -1; // rows ordered before this are hidden
+    bool groupMedia = false; // Home/Recent: music above videos
 
 protected:
     bool lessThan(const QModelIndex &a, const QModelIndex &b) const override
@@ -164,6 +166,14 @@ protected:
         };
         if (rank(ka) != rank(kb))
             return desc ? rank(ka) > rank(kb) : rank(ka) < rank(kb);
+        if (groupMedia) { // Home/Recent: the music above the videos, whatever the sort
+            auto mediaRank = [](EntryKind k) {
+                return k == EntryKind::Audio ? 0 : k == EntryKind::Video ? 1 : -1;
+            };
+            const int ma = mediaRank(ka), mb = mediaRank(kb);
+            if (ma >= 0 && mb >= 0 && ma != mb)
+                return ma < mb;
+        }
         if (rank(ka) == 0) // the Music menu keeps its order
             return desc ? a.data(OrderRole).toInt() > b.data(OrderRole).toInt()
                         : a.data(OrderRole).toInt() < b.data(OrderRole).toInt();
@@ -353,6 +363,8 @@ EntryDelegate::TileButton EntryDelegate::tileButtonAt(const QRect &itemRect, con
 // The music queue's sizes: a two-line row, and the titles above sections.
 namespace {
 constexpr int kQueueRow = 58, kRecentTitle = 46, kNowTitle = 40, kNextTitle = 46, kNextFrom = 20, kSectionGap = 18;
+// The "Music" / "Videos" title above the first row of each kind on Home and Recent.
+constexpr int kMediaGroupHeader = 30;
 
 struct QueueTitles {
     bool recent = false, now = false, next = false;
@@ -378,6 +390,26 @@ QString trackCount(int n)
 }
 } // namespace
 
+int EntryDelegate::mediaGroupHeader(const QModelIndex &index) const
+{
+    if (!groupMedia)
+        return 0;
+    const auto kind = EntryKind(index.data(KindRole).toInt());
+    if (kind != EntryKind::Audio && kind != EntryKind::Video)
+        return 0; // folders, categories and actions don't start a group
+    // Whether any row of the same kind comes before this one: the first one
+    // carries the title. The list is ordered music first, then videos, so
+    // reaching the other kind means this is the start of its own group.
+    for (int row = index.row() - 1; row >= 0; --row) {
+        const EntryKind above = EntryKind(index.sibling(row, index.column()).data(KindRole).toInt());
+        if (above == kind)
+            return 0;
+        if (above == EntryKind::Audio || above == EntryKind::Video)
+            break;
+    }
+    return kMediaGroupHeader;
+}
+
 int EntryDelegate::queueHeaderHeight(const QModelIndex &index) const
 {
     const QueueTitles t = queueTitles(musicQueue, index);
@@ -400,7 +432,7 @@ QSize EntryDelegate::sizeHint(const QStyleOptionViewItem &, const QModelIndex &i
         return QSize(200, kQueueRow + queueHeaderHeight(index));
     // Without a fixed grid (an album's songs are open), a hair narrower so
     // the row wraps where the grid did.
-    return grid ? tileSize - QSize(freeLayout ? 4 : 0, 0) : QSize(200, 44);
+    return grid ? tileSize - QSize(freeLayout ? 4 : 0, 0) : QSize(200, 44 + mediaGroupHeader(index));
 }
 
 void EntryDelegate::paintQueueRow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
@@ -644,7 +676,18 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
     p->setRenderHint(QPainter::SmoothPixmapTransform);
 
     if (!grid) {
-        const QRectF r = QRectF(option.rect).adjusted(0, 1, 0, -1);
+        const int band = mediaGroupHeader(index);
+        if (band > 0) {
+            QFont hf = option.font;
+            hf.setPixelSize(14);
+            hf.setWeight(QFont::DemiBold);
+            p->setFont(hf);
+            p->setPen(c.textDim);
+            const QRectF title(option.rect.left() + 12, option.rect.top(), option.rect.width() - 24, band);
+            p->drawText(title, Qt::AlignBottom | Qt::AlignLeft,
+                        kind == EntryKind::Audio ? QObject::tr("Music") : QObject::tr("Videos"));
+        }
+        const QRectF r = QRectF(option.rect).adjusted(0, 1 + band, 0, -1);
         if (hover || selected) {
             p->setPen(Qt::NoPen);
             p->setBrush(selected ? c.selected : c.hover);
@@ -713,8 +756,11 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
         }
         p->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                     QFontMetrics(f).elidedText(name, Qt::ElideRight, int(textRect.width())));
-        if (cols.size() > 1)
-            paintDetails(p, option, index);
+        if (cols.size() > 1) {
+            QStyleOptionViewItem shifted = option;
+            shifted.rect = option.rect.adjusted(0, band, 0, 0);
+            paintDetails(p, shifted, index);
+        }
         p->restore();
         return;
     }
@@ -1644,6 +1690,14 @@ void LibraryView::reload()
     }
     }
 
+    // Home and Recent mix songs and videos: title each run so they don't blur
+    // into one long list, and keep music above videos whatever the sort.
+    const bool grouped = m_loc.section == Section::Home || m_loc.section == Section::Recent;
+    m_delegate->groupMedia = grouped;
+    static_cast<EntryProxy *>(m_proxy)->groupMedia = grouped;
+    m_proxy->invalidate(); // the grouping rule changed: sort again with it
+    // The group titles make rows different heights, which uniform sizes can't do.
+    m_view->setUniformItemSizes(!m_delegate->musicQueue.on && !(grouped && !m_delegate->grid));
     m_proxy->sort(0, m_sortDesc ? Qt::DescendingOrder : Qt::AscendingOrder);
     int realItems = 0;
     for (int i = 0; i < m_model->rowCount(); ++i)
@@ -2739,6 +2793,33 @@ void LibraryView::showNetwork(const QString &path)
     navigate({Section::Network, path});
 }
 
+// Where a video's series lives: the folder it is in, or the folder above a
+// season folder ("Trigun/Season 1/episode.mkv" → "Trigun"). Empty when that is
+// one of the video roots — the list already shows the series folders there.
+static QString seriesFolderFor(const QString &file)
+{
+    if (Library::isUrl(file))
+        return {};
+    const QString here = QDir::cleanPath(QFileInfo(file).absolutePath());
+    const QStringList roots = prefs().list("library/videoFolders");
+    auto isRoot = [&roots](const QString &dir) {
+        for (const QString &root : roots)
+            if (!root.isEmpty() && QDir::cleanPath(root) == dir)
+                return true;
+        return false;
+    };
+    if (isRoot(here))
+        return {};
+    static const QRegularExpression season(
+        QStringLiteral("^(season|series|s|disc)[ ._-]?\\d+$"), QRegularExpression::CaseInsensitiveOption);
+    if (season.match(QFileInfo(here).fileName()).hasMatch()) {
+        const QString above = QDir::cleanPath(QFileInfo(here).absolutePath());
+        if (!isRoot(above))
+            return above;
+    }
+    return here;
+}
+
 void LibraryView::showContextMenu(const QPoint &pos)
 {
     // At the pointer, or under a tile's ⋯ button when that opened it.
@@ -2763,6 +2844,57 @@ void LibraryView::showContextMenu(const QPoint &pos)
     const QModelIndexList sel = selectedRows();
     const bool many = sel.size() > 1 && (inSelection || !fromButton);
     const bool inQueue = m_loc.section == Section::Queue;
+
+    // One song or one video: the things you'd do with just that item, before
+    // the queue actions.
+    if (!many && kind == EntryKind::Audio) {
+        menu.addAction(theme().icon("play", accent), tr("Play song"), this,
+                       [this, path] { emit playRequested({path}, 0); });
+        const MusicIndex::Track *t = musicIndex().track(path);
+        if (t && !t->album.isEmpty()) {
+            // Albums are grouped as MusicIndex groups them: name + album artist.
+            const QString key = t->album + '\n' + t->albumArtist;
+            menu.addAction(theme().icon("album", accent), tr("Go to album"), this,
+                           [this, key] { navigate({Section::Music, {}, {}, "albums", "g:" + key}); });
+        }
+        if (t && !t->artist.isEmpty()) {
+            // The artist's key in the Artists view (as MusicIndex groups them).
+            const QString key = musicField("artists") == MusicIndex::Artist || t->albumArtist.isEmpty()
+                                    ? t->artist
+                                    : t->albumArtist;
+            menu.addAction(theme().icon("artist", accent), tr("Go to artist"), this,
+                           [this, key] { navigate({Section::Music, {}, {}, "artists", "g:" + key}); });
+        }
+        if (t && !t->album.isEmpty()) {
+            const QString key = t->album + '\n' + t->albumArtist;
+            menu.addAction(theme().icon("play", accent), tr("Play album"), this, [this, path, key] {
+                QStringList items;
+                int at = 0;
+                for (const MusicIndex::Track &track : musicIndex().tracksIn(MusicIndex::Album, key)) {
+                    if (track.path == path)
+                        at = int(items.size());
+                    items << track.path;
+                }
+                if (!items.isEmpty())
+                    emit playRequested(items, at);
+            });
+        }
+        menu.addSeparator();
+    } else if (!many && kind == EntryKind::Video) {
+        menu.addAction(theme().icon("play", accent), tr("Play video"), this,
+                       [this, path] { emit playRequested({path}, 0); });
+        const QString series = seriesFolderFor(path);
+        if (!series.isEmpty())
+            menu.addAction(theme().icon("videos", accent), tr("Go to series"), this,
+                           [this, series] { navigate({Section::Videos, series, {}}); });
+        const qint64 resume = library().resumeTime(path);
+        if (resume > 5000 && library().progress(path) < 0.95)
+            menu.addAction(theme().icon("recent", accent), tr("Resume episode"), this,
+                           [this, path, resume] { emit playFromRequested(path, resume); });
+        menu.addAction(theme().icon("play-fill", accent), tr("Play from beginning"), this,
+                       [this, path] { emit playFromRequested(path, 0); });
+        menu.addSeparator();
+    }
 
     // Several entries, or a single media file: queue actions for the selection.
     if ((many || isMediaEntry(index)) && !inQueue) {

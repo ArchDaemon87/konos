@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- **Recent and Home keep music and videos apart.** A “Music” title above the
+  songs and a “Videos” title above the videos, always in that order whatever
+  the sort, so a long recent list no longer runs the two together.
+- **Right-click a song or a video for what you'd do with it.** A song offers
+  Play song, Go to album, Go to artist and Play album; a video offers Play
+  video, Go to series (its folder, or the series folder above a Season
+  folder), Resume episode (when there is a position to resume) and Play from
+  beginning.
 - **Media keys and media widgets work.** Konos exports MPRIS
   (`org.mpris.MediaPlayer2.konos`), so the play/pause, next and previous keys,
   desktop media panels (Omarchy's included) and tools like `playerctl` see it

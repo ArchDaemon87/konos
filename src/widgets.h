@@ -11,6 +11,20 @@
 class QLineEdit;
 class QVBoxLayout;
 
+// The Konos mark: the title bar's small one and About's big one are the same
+// drawing, so they cannot drift apart.
+class LogoWidget : public QWidget {
+public:
+    explicit LogoWidget(QWidget *parent = nullptr, int size = 24);
+    QSize sizeHint() const override { return {m_size, m_size}; }
+
+protected:
+    void paintEvent(QPaintEvent *) override;
+
+private:
+    int m_size;
+};
+
 // Flat icon button; optionally with a text label (expanded navigation items).
 class IconButton : public QAbstractButton {
     Q_OBJECT

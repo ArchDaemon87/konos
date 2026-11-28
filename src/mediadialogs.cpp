@@ -735,25 +735,13 @@ void StreamOverlay::discover()
 // AboutOverlay
 
 namespace {
-class LogoWidget : public QWidget {
-public:
-    LogoWidget() { setFixedSize(88, 88); }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        Theme::paintLogo(&p, QRectF(rect()), theme().accent());
-    }
-};
 } // namespace
 
 AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {560, 470}, window)
 {
     auto *head = new QHBoxLayout;
     head->setSpacing(18);
-    head->addWidget(new LogoWidget);
+    head->addWidget(new LogoWidget(nullptr, 88));
     auto *name = new QLabel(QString("<div style='font-size:22px'>Konos Media Player</div>"
                                     "<div>%1</div>")
                                 .arg(tr("Version %1").arg(QStringLiteral(KONOS_VERSION_LABEL KONOS_EDITION))));

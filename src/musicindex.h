@@ -44,6 +44,11 @@ public:
 
     static MusicIndex &instance();
 
+    // An album's key: its name and album artist, ""\n"" between. Location::group
+    // and Library::Favorite::target carry it with a "g:" prefix, and the artist
+    // pages hold their own albums to it, so the format lives here and nowhere else.
+    static QString albumKey(const QString &album, const QString &albumArtist);
+
     // Loads the saved index and checks the music folders for changes (once).
     void ensureScanned();
     void rescan();

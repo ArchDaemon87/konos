@@ -2,6 +2,7 @@
 #include "player.h"
 #include "musicindex.h"
 #include "library.h"
+#include "collation.h"
 #include "prefs.h"
 
 #include <QCollator>
@@ -22,18 +23,7 @@
 namespace {
 const int kMaxInFlight = 4;
 
-QCollator &collator()
-{
-    static QCollator c = [] {
-        QCollator x;
-        x.setNumericMode(true);
-        x.setCaseSensitivity(Qt::CaseInsensitive);
-        return x;
-    }();
-    return c;
-}
-
-bool before(const QString &a, const QString &b) { return collator().compare(a, b) < 0; }
+bool before(const QString &a, const QString &b) { return textBefore(a, b); }
 
 QString indexFile()
 {
@@ -389,7 +379,7 @@ QList<MusicIndex::Track> MusicIndex::tracks() const
 {
     QList<Track> out = m_tracks.values();
     std::sort(out.begin(), out.end(), [](const Track &a, const Track &b) {
-        const int c = collator().compare(a.displayTitle(), b.displayTitle());
+        const int c = textCollator().compare(a.displayTitle(), b.displayTitle());
         return c ? c < 0 : before(a.path, b.path);
     });
     return out;
@@ -406,10 +396,15 @@ static QString displayFor(const MusicIndex::Track &t, MusicIndex::Field field)
     return {};
 }
 
+QString MusicIndex::albumKey(const QString &album, const QString &albumArtist)
+{
+    return album + '\n' + albumArtist;
+}
+
 QString MusicIndex::groupKey(const Track &t, Field field)
 {
     switch (field) {
-    case Album: return t.album + '\n' + t.albumArtist;
+    case Album: return albumKey(t.album, t.albumArtist);
     case Artist: return t.artist;
     case Genre: return t.genre;
     case AlbumArtist: return !t.albumArtist.isEmpty()        ? t.albumArtist
@@ -450,7 +445,7 @@ QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) c
         const bool ua = a.key.section('\n', 0, 0).isEmpty(), ub = b.key.section('\n', 0, 0).isEmpty();
         if (ua != ub)
             return ub;
-        const int c = collator().compare(a.name, b.name);
+        const int c = textCollator().compare(a.name, b.name);
         return c ? c < 0 : before(a.artist, b.artist);
     });
     return out;
@@ -484,7 +479,7 @@ QList<MusicIndex::Track> MusicIndex::tracksIn(Field field, const QString &key, c
     // An album's year is its earliest track's.
     QHash<QString, int> years;
     for (const Track &t : out) {
-        int &y = years[t.album + '\n' + t.albumArtist];
+        int &y = years[albumKey(t.album, t.albumArtist)];
         if (t.year && (!y || t.year < y))
             y = t.year;
     }
@@ -492,14 +487,14 @@ QList<MusicIndex::Track> MusicIndex::tracksIn(Field field, const QString &key, c
         if (field == Genre && a.artist != b.artist)
             return before(a.displayArtist(), b.displayArtist());
         if (field != Album && a.album != b.album) {
-            const int ya = years.value(a.album + '\n' + a.albumArtist), yb = years.value(b.album + '\n' + b.albumArtist);
+            const int ya = years.value(albumKey(a.album, a.albumArtist)), yb = years.value(albumKey(b.album, b.albumArtist));
             if (ya != yb)
                 return (ya ? ya : INT_MAX) < (yb ? yb : INT_MAX);
             return before(a.displayAlbum(), b.displayAlbum());
         }
         if (a.number != b.number)
             return (a.number ? a.number : INT_MAX) < (b.number ? b.number : INT_MAX);
-        const int c = collator().compare(a.displayTitle(), b.displayTitle());
+        const int c = textCollator().compare(a.displayTitle(), b.displayTitle());
         return c ? c < 0 : before(a.path, b.path);
     });
     return out;

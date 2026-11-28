@@ -1,12 +1,15 @@
 #include <QtTest>
 
+#include "librarylocation.h"
+#include "locations.h"
 #include "subtitleparse.h"
 #include "updatemanifest.h"
 #include "versioncmp.h"
 
 // Unit tests for the parts of Konos that are plain logic: version ordering
-// (which decides whether an update is offered) and subtitle parsing (SRT,
-// WebVTT and SSA/ASS). Neither needs a window, libVLC or a network.
+// (which decides whether an update is offered), subtitle parsing (SRT, WebVTT
+// and SSA/ASS), which files count as what, and where a library request lands.
+// None of it needs a window, libVLC or a network.
 class KonosTests : public QObject
 {
     Q_OBJECT
@@ -22,6 +25,11 @@ private slots:
     void updateManifest();
     void updateManifestRejectsBadData_data();
     void updateManifestRejectsBadData();
+    void fileKinds_data();
+    void fileKinds();
+    void urlsAreToldApartFromPaths();
+    void sectionsHaveANameAndAnIcon();
+    void musicMeansArtists();
 };
 
 void KonosTests::versionOrder_data()
@@ -191,6 +199,96 @@ void KonosTests::updateManifestRejectsBadData()
 
     UpdateManifest m;
     QVERIFY(!parseUpdateManifest(json, m));
+}
+
+// ---------------------------------------------------------------- locations
+
+void KonosTests::fileKinds_data()
+{
+    QTest::addColumn<QString>("path");
+    QTest::addColumn<QString>("what"); // "", "video", "audio", "playlist" or "subtitle"
+
+    QTest::newRow("mkv") << "movie.mkv" << "video";
+    QTest::newRow("suffix case is ignored") << "MOVIE.MKV" << "video";
+    QTest::newRow("flac") << "song.flac" << "audio";
+    QTest::newRow("audiobook") << "book.m4b" << "audio";
+    QTest::newRow("m3u") << "list.m3u" << "playlist";
+    QTest::newRow("m3u8 is a playlist, not audio") << "radio.m3u8" << "playlist";
+    QTest::newRow("vtt") << "cues.vtt" << "subtitle";
+    QTest::newRow("txt counts as a subtitle here") << "notes.txt" << "subtitle";
+    QTest::newRow("no suffix") << "README" << "";
+    QTest::newRow("a dot in a folder name is not a suffix") << "My.Movies" << "";
+    QTest::newRow("a suffix only counts at the end") << "movie.mkv.part" << "";
+}
+
+void KonosTests::fileKinds()
+{
+    QFETCH(QString, path);
+    QFETCH(QString, what);
+
+    QCOMPARE(locations::isVideo(path), what == "video");
+    QCOMPARE(locations::isAudio(path), what == "audio");
+    QCOMPARE(locations::isPlaylist(path), what == "playlist");
+    QCOMPARE(locations::isSubtitle(path), what == "subtitle");
+    // One thing cannot be two kinds at once.
+    const int kinds = (what == "video") + (what == "audio") + (what == "playlist") + (what == "subtitle");
+    QCOMPARE(kinds <= 1, true);
+}
+
+void KonosTests::urlsAreToldApartFromPaths()
+{
+    QVERIFY(locations::isUrl("https://radio.example/live"));
+    QVERIFY(locations::isUrl("rtsp://example/stream"));
+    QVERIFY(!locations::isUrl("file:///home/x/movie.mp4"));
+    QVERIFY(!locations::isUrl("/home/x/movie.mp4"));
+    QVERIFY(!locations::isUrl("C:/media/movie.mp4")); // a drive letter is not a scheme
+
+    QCOMPARE(locations::suffix("A.B.C.FLAC"), QString("flac"));
+
+    // A URL to a song is audio; any other URL is a stream.
+    QCOMPARE(locations::kindFor("https://host/song.mp3"), EntryKind::Audio);
+    QCOMPARE(locations::kindFor("https://host/live"), EntryKind::Stream);
+    QCOMPARE(locations::kindFor("song.flac"), EntryKind::Audio);
+    QCOMPARE(locations::kindFor("movie.mkv"), EntryKind::Video);
+}
+
+// ---------------------------------------------------------------- the library's places
+
+void KonosTests::sectionsHaveANameAndAnIcon()
+{
+    QCOMPARE(sectionName(Section::Home), QString("Home"));
+    QCOMPARE(sectionName(Section::Queue), QString("Play Queue"));
+    QCOMPARE(sectionIcon(Section::Music), QString("music"));
+    QCOMPARE(sectionIcon(Section::Queue), QString("queue"));
+
+    // Every section has both: a blank title or icon is a blank row in the sidebar.
+    for (Section s : {Section::Home, Section::Videos, Section::Music, Section::Network, Section::Playlists,
+                      Section::Recent, Section::Queue}) {
+        QVERIFY(!sectionName(s).isEmpty());
+        QVERIFY(!sectionIcon(s).isEmpty());
+    }
+}
+
+void KonosTests::musicMeansArtists()
+{
+    // Music has no root page: asking for it without a view lands on Artists.
+    Location music(Section::Music);
+    QCOMPARE(normalized(music).music, QString("artists"));
+
+    // A view that was asked for is left alone.
+    Location albums(Section::Music, {}, {}, "albums");
+    QCOMPARE(normalized(albums).music, QString("albums"));
+
+    // A music folder (Home's frequent folders) opens under Folders, path and all.
+    Location folder(Section::Music, "/home/x/Music/Led Zeppelin");
+    const Location opened = normalized(folder);
+    QCOMPARE(opened.music, QString("folders"));
+    QCOMPARE(opened.path, QString("/home/x/Music/Led Zeppelin"));
+
+    // Other sections are not rewritten.
+    const Location videos(Section::Videos, "/home/x/Films");
+    QCOMPARE(normalized(videos).music, QString());
+    QCOMPARE(normalized(videos).section, Section::Videos);
 }
 
 QTEST_APPLESS_MAIN(KonosTests)

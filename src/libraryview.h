@@ -1,5 +1,7 @@
 #pragma once
 
+#include "librarylocation.h"
+
 #include "library.h"
 
 #include <QHash>
@@ -19,11 +21,6 @@ class QSortFilterProxyModel;
 class QStandardItem;
 class QStandardItemModel;
 class QModelIndex;
-
-enum class Section { Home, Videos, Music, Network, Playlists, Recent, Queue };
-
-QString sectionName(Section s);
-QString sectionIcon(Section s);
 
 // Columns of the details view.
 enum class Column { Name, Artist, Album, Year, Duration, Size, Modified, Progress, Songs, Detail };
@@ -135,25 +132,6 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
-    struct Location {
-        Section section = Section::Home;
-        QString path;     // folder within the section root
-        QString playlist; // open playlist name
-        QString music;    // Music view: "songs", "albums", "artists", "genres" or "folders"
-        QString group;    // open album/artist/genre: "g:" + its key
-        QString album;    // an album opened from an artist: "a:" + its key
-        Location(Section s = Section::Home, const QString &p = {}, const QString &pl = {}, const QString &m = {},
-                 const QString &g = {}, const QString &a = {})
-            : section(s), path(p), playlist(pl), music(m), group(g), album(a)
-        {
-        }
-        bool operator==(const Location &o) const
-        {
-            return section == o.section && path == o.path && playlist == o.playlist && music == o.music &&
-                   group == o.group && album == o.album;
-        }
-    };
-
     void navigate(const Location &target, bool record = true);
     void reload();
     void rebuildHeader();

@@ -19,31 +19,12 @@
 #include <QTextStream>
 #include <QUrl>
 
-static const QSet<QString> kVideoExt = {"mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "mpg",
-                                       "mpeg", "ts", "m2ts", "mts", "3gp", "ogv", "vob", "divx", "asf",
-                                       "rm", "rmvb", "f4v", "mxf", "y4m"};
-static const QSet<QString> kAudioExt = {"mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wav", "wma",
-                                       "alac", "aiff", "aif", "ape", "mka", "wv", "mpc", "ac3", "dts",
-                                       "mid", "midi", "spx", "tta", "m4b"};
-static const QSet<QString> kPlaylistExt = {"m3u", "m3u8", "pls", "xspf"};
-static const QSet<QString> kSubtitleExt = {"srt", "ass", "ssa", "sub", "vtt", "idx", "smi", "txt"};
+bool Library::isVideoFile(const QString &path) { return locations::isVideo(path); }
+bool Library::isAudioFile(const QString &path) { return locations::isAudio(path); }
+bool Library::isPlaylistFile(const QString &path) { return locations::isPlaylist(path); }
+bool Library::isSubtitleFile(const QString &path) { return locations::isSubtitle(path); }
 
-static QString ext(const QString &path)
-{
-    const int dot = path.lastIndexOf('.');
-    return dot < 0 ? QString() : path.mid(dot + 1).toLower();
-}
-
-bool Library::isVideoFile(const QString &path) { return kVideoExt.contains(ext(path)); }
-bool Library::isAudioFile(const QString &path) { return kAudioExt.contains(ext(path)); }
-bool Library::isPlaylistFile(const QString &path) { return kPlaylistExt.contains(ext(path)); }
-bool Library::isSubtitleFile(const QString &path) { return kSubtitleExt.contains(ext(path)); }
-
-bool Library::isUrl(const QString &location)
-{
-    const int colon = location.indexOf("://");
-    return colon > 1 && !location.startsWith("file://");
-}
+bool Library::isUrl(const QString &location) { return locations::isUrl(location); }
 
 QString Library::displayName(const QString &location)
 {
@@ -60,11 +41,7 @@ QString Library::displayName(const QString &location)
 
 EntryKind Library::kindFor(const QString &location)
 {
-    if (isUrl(location))
-        return isAudioFile(QUrl(location).path()) ? EntryKind::Audio : EntryKind::Stream;
-    if (isAudioFile(location))
-        return EntryKind::Audio;
-    return EntryKind::Video;
+    return locations::kindFor(location);
 }
 
 Library &Library::instance()
@@ -272,7 +249,7 @@ static QStringList parsePlaylistFile(const QString &path)
         return out;
     const QString base = QFileInfo(path).absolutePath();
     QTextStream in(&f);
-    const QString e = ext(path);
+    const QString e = locations::suffix(path);
     while (!in.atEnd()) {
         QString line = in.readLine().trimmed();
         if (e == "pls") {

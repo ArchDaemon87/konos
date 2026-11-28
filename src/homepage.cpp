@@ -189,6 +189,9 @@ public:
         const int avail = width();
         for (HomeCard *card : std::as_const(cards)) {
             card->setFixedSize(card->sizeHint());
+            // What it is, for a screen reader: the title, with the detail under it.
+            card->setAccessibleName(card->subtitle.isEmpty() ? card->title
+                                                             : card->title + QStringLiteral(", ") + card->subtitle);
             const bool match = filter.isEmpty() || card->title.contains(filter, Qt::CaseInsensitive) ||
                                card->subtitle.contains(filter, Qt::CaseInsensitive);
             const bool fits = x + card->width() <= qMax(avail, card->width());

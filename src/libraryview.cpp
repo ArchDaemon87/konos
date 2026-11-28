@@ -244,6 +244,7 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     m_count->setProperty("role", "dim");
     m_search = new QLineEdit(this);
     m_search->setPlaceholderText(tr("Search"));
+    m_search->setAccessibleName(tr("Search this view"));
     m_search->setProperty("role", "search");
     m_search->setClearButtonEnabled(true);
     m_search->setFocusPolicy(Qt::ClickFocus);
@@ -412,6 +413,7 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
 
     m_view = new QListView(this);
     m_view->setObjectName("entries");
+    m_view->setAccessibleName(tr("Library"));
     m_delegate = new EntryDelegate(m_view);
     m_view->setItemDelegate(m_delegate);
     m_view->setModel(m_proxy);

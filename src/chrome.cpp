@@ -454,6 +454,7 @@ QStringList savedControls(bool left)
 
 ControlBar::ControlBar(Player *player, QWidget *parent) : QWidget(parent), m_player(player)
 {
+    setAccessibleName(tr("Playback controls"));
     setObjectName("Chrome");
     setAttribute(Qt::WA_StyledBackground);
     setFixedHeight(58);
@@ -474,6 +475,7 @@ ControlBar::ControlBar(Player *player, QWidget *parent) : QWidget(parent), m_pla
     m_time->setMinimumWidth(66);
     m_time->setAlignment(Qt::AlignCenter);
     m_seek = new SliderBar(Qt::Horizontal, this);
+    m_seek->setAccessibleName(tr("Seek"));
     m_seek->setThickness(26);
     m_seek->setHandleOvershoot(0);
     m_seek->setRadius(4);
@@ -497,6 +499,7 @@ ControlBar::ControlBar(Player *player, QWidget *parent) : QWidget(parent), m_pla
     m_volIcon = new IconButton("volume", this);
     m_volIcon->setToolTip(tr("Mute (M)"));
     m_volume = new VolumeBar(this);
+    m_volume->setAccessibleName(tr("Volume"));
     m_audio = new IconButton("audio", this);
     m_audio->setToolTip(tr("Audio"));
     m_subs = new IconButton("subtitles", this);

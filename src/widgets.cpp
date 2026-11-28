@@ -43,6 +43,12 @@ IconButton::IconButton(const QString &icon, QWidget *parent) : QAbstractButton(p
     connectTheme(this);
 }
 
+void IconButton::setToolTip(const QString &text)
+{
+    QAbstractButton::setToolTip(text);
+    setAccessibleName(text); // an icon-only button has no other name to give
+}
+
 void IconButton::setIconName(const QString &name)
 {
     m_icon = name;
@@ -166,6 +172,7 @@ SegmentedToggle::SegmentedToggle(const QString &firstIcon, const QString &second
         auto *b = new IconButton(icon, this);
         b->setFixedSize(30, 28);
         b->setIconPixelSize(18);
+        b->setAccessibleName(icon); // replaced by setButtonToolTip when one is set
         h->addWidget(b);
         m_buttons << b;
         const int index = int(m_buttons.size()) - 1;

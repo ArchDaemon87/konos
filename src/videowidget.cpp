@@ -21,6 +21,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAcceptDrops(false); // the main window handles drops
+    setAccessibleName(tr("Player"));
     connect(player, &Player::frameReady, this, qOverload<>(&QWidget::update));
     connect(player, &Player::metaChanged, this, qOverload<>(&QWidget::update));
     connect(player, &Player::mediaChanged, this, qOverload<>(&QWidget::update));

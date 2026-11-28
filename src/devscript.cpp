@@ -661,6 +661,16 @@ void MainWindow::runDevScript()
                 openStream(cmd == "streamcast");
             else if (cmd == "about")
                 (new AboutOverlay(this))->open();
+            else if (cmd == "a11y") { // a11y:path — what a screen reader would find, to a file
+                QString dump;
+                for (QWidget *w : findChildren<QWidget *>())
+                    if (!w->accessibleName().isEmpty())
+                        dump += QStringLiteral("%1 | %2\n").arg(QString::fromLatin1(w->metaObject()->className()),
+                                                               w->accessibleName());
+                QFile f(arg);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Text))
+                    f.write(dump.toUtf8());
+            }
             else if (cmd == "saveplaylist") // saveplaylist:path (.m3u8 or .xspf)
                 qInfo("saveplaylist %d", writePlaylist(arg));
             else if (cmd == "closesettings")

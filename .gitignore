@@ -17,8 +17,3 @@ dist/
 
 # Design reference screenshots from the VLC community redesign (not ours to publish)
 VLC Redesign (Community)/
-
-# Left over from OmaVideo; delete these
-packaging/omavideo.desktop
-packaging/omavideo-omarchy.desktop
-resources/omavideo.svg

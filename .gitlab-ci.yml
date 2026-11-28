@@ -4,6 +4,10 @@
 # that the binary starts. Two configurations are built: CONFIG+=omarchy adds
 # code paths (the Omarchy theme) that a plain build does not compile, so both
 # need to keep building.
+#
+# Both builds go through ccache, with the cache shared per branch: a pipeline
+# that only touches a few files otherwise spends its first two minutes compiling
+# the other forty, twice.
 
 workflow:
   rules:
@@ -22,18 +26,27 @@ default:
   image: archlinux:latest
   interruptible: true
   before_script:
-    - pacman -Syu --noconfirm --needed base-devel qt6-base qt6-svg taglib libvlc
+    - pacman -Syu --noconfirm --needed base-devel qt6-base qt6-svg taglib libvlc ccache
 
 .build:
   stage: build
+  cache:
+    key: ccache-$CI_COMMIT_REF_SLUG
+    paths:
+      - .ccache
+  variables:
+    CCACHE_DIR: $CI_PROJECT_DIR/.ccache
+    CCACHE_MAXSIZE: 500M
+    CCACHE_COMPILERCHECK: content
   script:
     - mkdir -p build
     - cd build
-    - qmake6 ../konos.pro $QMAKE_CONFIG
+    - qmake6 ../konos.pro $QMAKE_CONFIG QMAKE_CC="ccache gcc" QMAKE_CXX="ccache g++"
     - make -j"$(nproc)"
     # A start-up check: --version parses the command line and exits before the
     # window, so it catches a binary that links but cannot load its libraries.
     - QT_QPA_PLATFORM=offscreen ./konos --version
+    - ccache --show-stats | head -5
   artifacts:
     expire_in: 1 week
     paths:

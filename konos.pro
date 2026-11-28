@@ -71,6 +71,7 @@ SOURCES += \
     src/libraryview.cpp \
     src/locations.cpp \
     src/mainwindow.cpp \
+    src/overlay.cpp \
     src/mainwindowui.cpp \
     src/musiceditors.cpp \
     src/mpris.cpp \
@@ -123,6 +124,7 @@ HEADERS += \
     src/libraryview.h \
     src/locations.h \
     src/mainwindow.h \
+    src/overlay.h \
     src/musiceditors.h \
     src/mpris.h \
     src/playerpanel.h \

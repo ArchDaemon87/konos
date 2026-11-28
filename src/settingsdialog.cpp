@@ -204,13 +204,10 @@ QWidget *folderList(const QString &key, QWidget *parent)
 
 } // namespace
 
-SettingsOverlay::SettingsOverlay(Player *player, QWidget *parent) : QWidget(parent), m_player(player)
+SettingsOverlay::SettingsOverlay(Player *player, QWidget *parent)
+    : Overlay(parent, {1180, 900}), m_player(player)
 {
-    hide();
-    setFocusPolicy(Qt::StrongFocus);
-    m_panel = new QWidget(this);
-    m_panel->setObjectName("SettingsPanel");
-    m_panel->setAttribute(Qt::WA_StyledBackground);
+    setAccessibleName(tr("Settings"));
     auto *h = new QHBoxLayout(m_panel);
     h->setContentsMargins(18, 18, 18, 18);
     h->setSpacing(24);
@@ -342,17 +339,7 @@ QWidget *SettingsOverlay::wrap(QWidget *content)
 void SettingsOverlay::open(Page page)
 {
     setPage(page);
-    layoutPanel();
-    show();
-    raise();
-    setFocus();
-}
-
-void SettingsOverlay::dismiss()
-{
-    hide();
-    if (parentWidget())
-        parentWidget()->setFocus();
+    Overlay::open();
 }
 
 void SettingsOverlay::setPage(int page)
@@ -414,44 +401,6 @@ void SettingsOverlay::filter(const QString &text)
     }
     if (first >= 0 && !m_nav[m_stack->currentIndex()]->isVisible())
         setPage(first);
-}
-
-void SettingsOverlay::layoutPanel()
-{
-    if (!parentWidget())
-        return;
-    setGeometry(parentWidget()->rect());
-    const int w = qMin(1180, width() - 60);
-    const int h = qMin(900, height() - 60);
-    m_panel->setGeometry((width() - w) / 2, (height() - h) / 2, w, h);
-}
-
-bool SettingsOverlay::eventFilter(QObject *obj, QEvent *event)
-{
-    if (obj == parentWidget() && event->type() == QEvent::Resize && isVisible())
-        layoutPanel();
-    return QWidget::eventFilter(obj, event);
-}
-
-void SettingsOverlay::paintEvent(QPaintEvent *)
-{
-    QPainter p(this);
-    p.fillRect(rect(), QColor(0, 0, 0, 150));
-}
-
-void SettingsOverlay::mousePressEvent(QMouseEvent *e)
-{
-    if (!m_panel->geometry().contains(e->position().toPoint()))
-        dismiss();
-}
-
-void SettingsOverlay::keyPressEvent(QKeyEvent *e)
-{
-    if (e->key() == Qt::Key_Escape) {
-        dismiss();
-        return;
-    }
-    QWidget::keyPressEvent(e);
 }
 
 // ---------------------------------------------------------------------------

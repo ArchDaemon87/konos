@@ -4,6 +4,8 @@
 #include <QPointer>
 #include <QStringList>
 #include <QWidget>
+
+#include "overlay.h"
 #include <functional>
 
 class Dropdown;
@@ -17,25 +19,17 @@ class QVBoxLayout;
 
 // A panel over the window with a dimmed backdrop, like Settings: title, close
 // button, Esc or a click outside closes it. Deletes itself when closed.
-class PanelOverlay : public QWidget {
+class PanelOverlay : public Overlay {
     Q_OBJECT
 public:
     PanelOverlay(const QString &title, QSize maxSize, QWidget *window);
-    void open();
-    void dismiss(); // not close(): that is QWidget's, and is not virtual
+    void dismiss() override; // close(), so QWidget deletes it on the way out
 
 protected:
     QVBoxLayout *body() const { return m_body; }
-    void paintEvent(QPaintEvent *) override;
-    void mousePressEvent(QMouseEvent *) override;
-    void keyPressEvent(QKeyEvent *) override;
-    bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
-    void layoutPanel();
-    QWidget *m_panel;
     QVBoxLayout *m_body;
-    QSize m_max;
 };
 
 // Music → Artists → right-click → "Choose Artist Image…": pick one of the

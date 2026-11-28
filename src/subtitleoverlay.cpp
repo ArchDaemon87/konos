@@ -131,16 +131,10 @@ protected:
     void leaveEvent(QEvent *) override { update(); }
 };
 
-SubtitleOverlay::SubtitleOverlay(Player *player, QWidget *parent) : QWidget(parent), m_player(player)
+SubtitleOverlay::SubtitleOverlay(Player *player, QWidget *parent)
+    : Overlay(parent, {1180, 760}), m_player(player)
 {
-    hide();
-    setFocusPolicy(Qt::StrongFocus);
-    if (parent)
-        parent->installEventFilter(this);
-
-    m_panel = new QWidget(this);
-    m_panel->setObjectName("SettingsPanel");
-    m_panel->setAttribute(Qt::WA_StyledBackground);
+    setAccessibleName(tr("Add Subtitles"));
     auto *v = new QVBoxLayout(m_panel);
     v->setContentsMargins(18, 14, 18, 18);
     v->setSpacing(14);
@@ -273,19 +267,14 @@ void SubtitleOverlay::open(Source source)
     m_source->setCurrentIndex(source);
     m_opening = false;
     rebuild();
-    layoutPanel();
-    show();
-    raise();
-    setFocus();
+    Overlay::open();
 }
 
 void SubtitleOverlay::dismiss()
 {
     ++m_generation; // ignore replies still on their way
     m_downloading = -1;
-    hide();
-    if (parentWidget())
-        parentWidget()->setFocus();
+    Overlay::dismiss();
 }
 
 QStringList SubtitleOverlay::videosInScope() const
@@ -743,42 +732,4 @@ void SubtitleOverlay::fetchLink()
         updateRow(0);
         updateFooter();
     });
-}
-
-void SubtitleOverlay::layoutPanel()
-{
-    if (!parentWidget())
-        return;
-    setGeometry(parentWidget()->rect());
-    const int w = qMin(1180, width() - 60);
-    const int h = qMin(760, height() - 60);
-    m_panel->setGeometry((width() - w) / 2, (height() - h) / 2, w, h);
-}
-
-bool SubtitleOverlay::eventFilter(QObject *obj, QEvent *event)
-{
-    if (obj == parentWidget() && event->type() == QEvent::Resize && isVisible())
-        layoutPanel();
-    return QWidget::eventFilter(obj, event);
-}
-
-void SubtitleOverlay::paintEvent(QPaintEvent *)
-{
-    QPainter p(this);
-    p.fillRect(rect(), QColor(0, 0, 0, 150));
-}
-
-void SubtitleOverlay::mousePressEvent(QMouseEvent *e)
-{
-    if (!m_panel->geometry().contains(e->position().toPoint()))
-        dismiss();
-}
-
-void SubtitleOverlay::keyPressEvent(QKeyEvent *e)
-{
-    if (e->key() == Qt::Key_Escape) {
-        dismiss();
-        return;
-    }
-    QWidget::keyPressEvent(e);
 }

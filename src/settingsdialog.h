@@ -2,6 +2,8 @@
 
 #include <QWidget>
 
+#include "overlay.h"
+
 class IconButton;
 class Player;
 class QLabel;
@@ -10,7 +12,7 @@ class QStackedWidget;
 
 // Full settings window shown as an overlay over the main window
 // (search + App/Media/System navigation on the left, pages on the right).
-class SettingsOverlay : public QWidget {
+class SettingsOverlay : public Overlay {
     Q_OBJECT
 public:
     enum Page { General, Interface, Privacy, Controls, Playback, Video, Audio, Subtitles, Library,
@@ -18,7 +20,6 @@ public:
 
     SettingsOverlay(Player *player, QWidget *parent);
     void open(Page page = General);
-    void dismiss(); // not close(): that is QWidget's, and is not virtual
 
 signals:
     void openUrlRequested(const QString &url);
@@ -26,16 +27,9 @@ signals:
     void shortcutsRequested();
     void pluginsRequested();
 
-protected:
-    void paintEvent(QPaintEvent *) override;
-    void mousePressEvent(QMouseEvent *) override;
-    void keyPressEvent(QKeyEvent *) override;
-    bool eventFilter(QObject *obj, QEvent *event) override;
-
 private:
     void setPage(int page);
     void filter(const QString &text);
-    void layoutPanel();
     QWidget *wrap(QWidget *content);
 
     QWidget *pageGeneral();
@@ -53,7 +47,6 @@ private:
     QWidget *pageExtensions();
 
     Player *m_player;
-    QWidget *m_panel;
     QLineEdit *m_search;
     QLabel *m_title;
     QStackedWidget *m_stack;

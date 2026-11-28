@@ -380,14 +380,10 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
 // PanelOverlay
 
 PanelOverlay::PanelOverlay(const QString &title, QSize maxSize, QWidget *window)
-    : QWidget(window), m_max(maxSize)
+    : Overlay(window, maxSize)
 {
     setAttribute(Qt::WA_DeleteOnClose);
-    setFocusPolicy(Qt::StrongFocus);
-    window->installEventFilter(this);
-    m_panel = new QWidget(this);
-    m_panel->setObjectName("SettingsPanel");
-    m_panel->setAttribute(Qt::WA_StyledBackground);
+    setAccessibleName(title);
     auto *v = new QVBoxLayout(m_panel);
     v->setContentsMargins(20, 14, 20, 20);
     v->setSpacing(14);
@@ -397,7 +393,7 @@ PanelOverlay::PanelOverlay(const QString &title, QSize maxSize, QWidget *window)
     head->addWidget(label, 1);
     auto *closeButton = new IconButton("close");
     closeButton->setToolTip(tr("Close (Esc)"));
-    connect(closeButton, &IconButton::clicked, this, &PanelOverlay::close);
+    connect(closeButton, &IconButton::clicked, this, &PanelOverlay::dismiss);
     head->addWidget(closeButton);
     v->addLayout(head);
     m_body = new QVBoxLayout;
@@ -406,54 +402,11 @@ PanelOverlay::PanelOverlay(const QString &title, QSize maxSize, QWidget *window)
     hide();
 }
 
-void PanelOverlay::open()
-{
-    layoutPanel();
-    show();
-    raise();
-    setFocus();
-}
-
 void PanelOverlay::dismiss()
 {
     if (parentWidget())
         parentWidget()->setFocus();
     QWidget::close();
-}
-
-void PanelOverlay::layoutPanel()
-{
-    setGeometry(parentWidget()->rect());
-    const int w = qMin(m_max.width(), width() - 60);
-    const int h = qMin(m_max.height(), height() - 60);
-    m_panel->setGeometry((width() - w) / 2, (height() - h) / 2, w, h);
-}
-
-bool PanelOverlay::eventFilter(QObject *obj, QEvent *event)
-{
-    if (obj == parentWidget() && event->type() == QEvent::Resize && isVisible())
-        layoutPanel();
-    return QWidget::eventFilter(obj, event);
-}
-
-void PanelOverlay::paintEvent(QPaintEvent *)
-{
-    QPainter(this).fillRect(rect(), QColor(0, 0, 0, 150));
-}
-
-void PanelOverlay::mousePressEvent(QMouseEvent *e)
-{
-    if (!m_panel->geometry().contains(e->position().toPoint()))
-        dismiss();
-}
-
-void PanelOverlay::keyPressEvent(QKeyEvent *e)
-{
-    if (e->key() == Qt::Key_Escape) {
-        dismiss();
-        return;
-    }
-    QWidget::keyPressEvent(e);
 }
 
 // ---------------------------------------------------------------------------

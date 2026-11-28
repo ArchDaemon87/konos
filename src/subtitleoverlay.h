@@ -3,6 +3,8 @@
 #include "opensubtitles.h"
 
 #include <QWidget>
+
+#include "overlay.h"
 #include <functional>
 
 class Dropdown;
@@ -16,7 +18,7 @@ class QVBoxLayout;
 // queue) with a subtitle from the computer, OpenSubtitles or a link, saves it
 // next to the video as "<video>.<lang>.srt" so it loads automatically next
 // time, and adds it to what's playing now.
-class SubtitleOverlay : public QWidget {
+class SubtitleOverlay : public Overlay {
     Q_OBJECT
 public:
     enum Scope { ThisFile, ThisFolder, ThisPlaylist };
@@ -26,17 +28,11 @@ public:
     // The play queue, for "To This Playlist".
     void setQueueProvider(std::function<QStringList()> provider) { m_queue = std::move(provider); }
     void open(Source source = FromOpenSubtitles);
-    void dismiss(); // not close(): that is QWidget's, and is not virtual
+    void dismiss() override; // also stops a search still in flight
 
 signals:
     void settingsRequested(); // "Add a key in Settings"
     void message(const QString &text);
-
-protected:
-    void paintEvent(QPaintEvent *) override;
-    void mousePressEvent(QMouseEvent *) override;
-    void keyPressEvent(QKeyEvent *) override;
-    bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
     struct Row {
@@ -67,7 +63,6 @@ private:
 
     Player *m_player;
     std::function<QStringList()> m_queue;
-    QWidget *m_panel;
     Dropdown *m_scope, *m_source, *m_language;
     QLineEdit *m_search;
     QWidget *m_list;

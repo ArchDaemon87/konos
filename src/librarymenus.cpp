@@ -1,0 +1,798 @@
+// The right-click menus of the library: what a tile or a selection offers, the
+// Edit submenu that writes into song files, pins and favorites.
+
+#include "libraryview.h"
+#include "collation.h"
+#include "libraryroles.h"
+#include "homepage.h"
+#include "albumpanel.h"
+#include "musicindex.h"
+#include "durations.h"
+#include "artistimages.h"
+#include "musiceditors.h"
+#include "librarydialogs.h"
+#include "filedialogs.h"
+#include "netfeeds.h"
+#include "showpresets.h"
+#include "prefs.h"
+#include "theme.h"
+#include "widgets.h"
+
+#include <QAbstractItemView>
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QCollator>
+#include <QDesktopServices>
+#include <QDir>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QFile>
+#include <QFileInfo>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListView>
+#include <QMenu>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScrollBar>
+#include <QSortFilterProxyModel>
+#include <QStandardItemModel>
+#include <QThread>
+#include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <random>
+
+
+bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
+{
+    // The albums involved, each with the songs of it that are meant: an album
+    // tile's songs; an artist's own songs on each of their albums. The same
+    // album through several artists (A, A feat. B, …) counts once.
+    const bool artists = m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty();
+    struct Album {
+        QString name;
+        QStringList songs;
+    };
+    QList<Album> albums;
+    QHash<QString, int> byKey;
+    auto add = [&](const QString &key, const QString &name, int year, const QStringList &songs) {
+        if (songs.isEmpty())
+            return;
+        if (!byKey.contains(key)) {
+            byKey.insert(key, int(albums.size()));
+            albums.append({year ? QString("%1 (%2)").arg(name).arg(year) : name, {}});
+        }
+        QStringList &all = albums[byKey.value(key)].songs;
+        for (const QString &s : songs)
+            if (!all.contains(s))
+                all << s;
+    };
+    for (const QModelIndex &i : tiles) {
+        const QString path = i.data(PathRole).toString();
+        if (isAlbumTile(i)) {
+            add(path.mid(2), i.data(Qt::DisplayRole).toString(), i.data(YearRole).toInt(), tracksFor(path));
+        } else if (artists && EntryKind(i.data(KindRole).toInt()) == EntryKind::Group) {
+            const MusicIndex::Within whose = within(musicField(m_loc.music), path.mid(2));
+            for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::Album, whose)) {
+                QStringList songs;
+                for (const MusicIndex::Track &t : musicIndex().tracksIn(MusicIndex::Album, g.key, whose))
+                    songs << t.path;
+                add(g.key, g.name, g.year, songs);
+            }
+        } else {
+            return false; // something else is selected too
+        }
+    }
+    if (albums.isEmpty())
+        return false;
+
+    // An artist tile is edited as its artist, not only as the sum of its albums.
+    QString artistKey;
+    if (artists && tiles.size() == 1 && EntryKind(tiles.first().data(KindRole).toInt()) == EntryKind::Group)
+        artistKey = tiles.first().data(PathRole).toString().mid(2);
+
+    // Both editors write into the files, and say so before they do.
+    const QColor accent = theme().accent();
+    QMenu *edit = menu.addMenu(theme().icon("edit", accent), tr("Edit"));
+    QStringList everything;
+    for (const Album &a : albums)
+        everything << a.songs;
+    auto metadata = [this](const QStringList &songs) { (new AlbumEditorOverlay(songs, window()))->open(); };
+    auto art = [this](const QStringList &songs) { (new AlbumArtOverlay(songs, window()))->open(); };
+    auto picture = [this](const QString &artist) {
+        (new ArtistPictureOverlay(artist, window()))->open();
+    };
+    if (albums.size() == 1) {
+        edit->addAction(theme().icon("tune", accent), tr("Edit Metadata…"), this, [metadata, everything] { metadata(everything); });
+        edit->addAction(theme().icon("save-down", accent), tr("Download Album Art…"), this, [art, everything] { art(everything); });
+        if (!artistKey.isEmpty() && artistImages()) {
+            edit->addSeparator();
+            edit->addAction(theme().icon("artist", accent), tr("Choose Artist Image…"), this,
+                            [picture, artistKey] { picture(artistKey); });
+        }
+        return true;
+    }
+    // Several albums: all at once (the fields they share), or one of them.
+    QMenu *meta = edit->addMenu(theme().icon("tune", accent), tr("Edit Metadata"));
+    meta->addAction(tr("All %1 Albums…").arg(albums.size()), this, [metadata, everything] { metadata(everything); });
+    meta->addSeparator();
+    QMenu *cover = edit->addMenu(theme().icon("save-down", accent), tr("Download Album Art"));
+    for (const Album &a : albums) {
+        const QString label = QFontMetrics(meta->font()).elidedText(a.name, Qt::ElideRight, 320) + "…";
+        meta->addAction(label, this, [metadata, songs = a.songs] { metadata(songs); });
+        cover->addAction(label, this, [art, songs = a.songs] { art(songs); });
+    }
+    if (!artistKey.isEmpty() && artistImages()) {
+        edit->addSeparator();
+        edit->addAction(theme().icon("artist", accent), tr("Choose Artist Image…"), this,
+                        [picture, artistKey] { picture(artistKey); });
+    }
+    return true;
+}
+
+bool LibraryView::isAlbumTile(const QModelIndex &index) const
+{
+    if (EntryKind(index.data(KindRole).toInt()) != EntryKind::Group)
+        return false;
+    const QString path = index.data(PathRole).toString();
+    return path.startsWith("a:") || (m_loc.section == Section::Music && m_loc.music == "albums" && m_loc.group.isEmpty());
+}
+
+void LibraryView::openAlbumPanel(const QString &albumPath)
+{
+    closeAlbumPanel(false);
+    // The album's tile, and the last tile in its row: the songs go after that.
+    int row = -1;
+    for (int i = 0; i < m_proxy->rowCount(); ++i)
+        if (m_proxy->index(i, 0).data(PathRole).toString() == albumPath) {
+            row = i;
+            break;
+        }
+    if (row < 0 || !m_delegate->grid) {
+        m_openAlbum.clear();
+        return;
+    }
+    m_openAlbum = albumPath;
+    const QModelIndex tile = m_proxy->index(row, 0);
+    // Tiles laid out by their own size from now on (the songs' row is
+    // taller); then whatever shares the album's row is what the songs follow.
+    m_delegate->freeLayout = true;
+    m_view->setGridSize(QSize());
+    m_view->setUniformItemSizes(false);
+    m_view->doItemsLayout();
+    auto topOf = [this](int r) { return m_view->visualRect(m_proxy->index(r, 0)).top(); };
+    int last = row;
+    while (last + 1 < m_proxy->rowCount() && topOf(last + 1) == topOf(row))
+        ++last;
+    // As wide as a full row, however few albums there are.
+    int cols = 1;
+    while (cols < m_proxy->rowCount() && topOf(cols) == topOf(0))
+        ++cols;
+    cols = qMax(cols, gridColumns() - (cols < m_proxy->rowCount() ? 0 : 1));
+    const int anchor = m_proxy->mapToSource(m_proxy->index(last, 0)).row();
+    const int width = cols * m_delegate->tileSize.width();
+
+    auto *panel = new AlbumTracksPanel(tile.data(Qt::DisplayRole).toString(), tile.data(ArtistRole).toString(),
+                                       tracksFor(albumPath));
+    panel->setNowPlaying(m_nowPlaying);
+    connect(panel, &AlbumTracksPanel::closeRequested, this, [this] { closeAlbumPanel(); });
+    connect(panel, &AlbumTracksPanel::playAllRequested, this, [this](QStringList tracks, bool shuffle) {
+        if (shuffle)
+            std::shuffle(tracks.begin(), tracks.end(), std::mt19937(std::random_device{}()));
+        emit playRequested(tracks, 0);
+    });
+    connect(panel, &AlbumTracksPanel::enqueueRequested, this, [this](const QString &p) { emit enqueueRequested({p}); });
+    connect(panel, &AlbumTracksPanel::playNowRequested, this, [this](const QString &p) { emit enqueueAndPlayRequested({p}); });
+    connect(panel, &AlbumTracksPanel::playAfterRequested, this, [this](const QString &p) { emit playNextRequested({p}); });
+    // The same right-hand gap as the tiles, and some room below.
+    auto *host = new QWidget;
+    auto *lay = new QHBoxLayout(host);
+    lay->setContentsMargins(0, 2, 20, 22);
+    lay->addWidget(panel);
+
+    auto *spacer = new QStandardItem;
+    spacer->setFlags(Qt::ItemIsEnabled); // not selected, dragged or dropped on
+    spacer->setData(int(EntryKind::Action), KindRole);
+    spacer->setData(QStringLiteral("album-panel"), PathRole);
+    spacer->setData(1 << 30, OrderRole);
+    spacer->setData(anchor, AnchorRole);
+    spacer->setData(QSize(width - 8, panel->heightForWidth(width - 28) + 24), Qt::SizeHintRole);
+    m_model->appendRow(spacer);
+    m_albumSpacer = spacer;
+    m_albumHost = host;
+    m_albumPanel = panel;
+    m_albumAnchor = anchor;
+    m_albumWidth = gridColumns() * m_delegate->tileSize.width(); // what updateGrid() compares
+    const QModelIndex at = m_proxy->mapFromSource(spacer->index());
+    m_view->setIndexWidget(at, host);
+    m_view->doItemsLayout();
+    QMetaObject::invokeMethod(this, [this] {
+        if (m_albumSpacer)
+            m_view->scrollTo(m_proxy->mapFromSource(m_albumSpacer->index()));
+    }, Qt::QueuedConnection);
+}
+
+void LibraryView::closeAlbumPanel(bool forget)
+{
+    if (forget)
+        m_openAlbum.clear();
+    if (!m_albumSpacer)
+        return;
+    QStandardItem *spacer = m_albumSpacer;
+    m_albumSpacer = nullptr;
+    if (m_albumHost)
+        m_albumHost->deleteLater();
+    m_model->removeRow(spacer->row());
+    m_albumAnchor = -1;
+    m_albumWidth = 0;
+    m_delegate->freeLayout = false;
+    m_view->setUniformItemSizes(!m_delegate->musicQueue.on);
+    updateGrid(); // the fixed grid size again
+}
+
+QStringList LibraryView::currentPlayable(int *indexOfPath, const QString &path) const
+{
+    QStringList items;
+    for (int i = 0; i < m_proxy->rowCount(); ++i) {
+        const QModelIndex idx = m_proxy->index(i, 0);
+        const auto kind = EntryKind(idx.data(KindRole).toInt());
+        if (kind == EntryKind::Video || kind == EntryKind::Audio || kind == EntryKind::Stream) {
+            const QString p = idx.data(PathRole).toString();
+            if (indexOfPath && p == path)
+                *indexOfPath = int(items.size());
+            items << p;
+        }
+    }
+    return items;
+}
+
+void LibraryView::activate(const QModelIndex &index)
+{
+    if (!index.isValid())
+        return;
+    const auto kind = EntryKind(index.data(KindRole).toInt());
+    const QString path = index.data(PathRole).toString();
+    switch (kind) {
+    case EntryKind::Folder: {
+        Section target = m_loc.section;
+        if (m_loc.section == Section::Home)
+            target = prefs().list("library/musicFolders").contains(path) ? Section::Music : Section::Videos;
+        navigate({target, path, {}});
+        break;
+    }
+    case EntryKind::Playlist:
+        navigate({Section::Playlists, {}, path});
+        break;
+    case EntryKind::Category:
+        if (m_loc.section == Section::Network)
+            navigate({Section::Network, path});
+        else
+            navigate({Section::Music, {}, {}, path});
+        break;
+    case EntryKind::Group:
+        if (m_delegate->grid && isAlbumTile(index)) { // its songs open under it (a second click closes them)
+            if (m_openAlbum == path)
+                closeAlbumPanel();
+            else
+                openAlbumPanel(path);
+            break;
+        }
+        if (path.startsWith("a:")) // an album on an artist's page
+            navigate({Section::Music, {}, {}, m_loc.music, m_loc.group, path});
+        else
+            navigate({Section::Music, {}, {}, m_loc.music, path});
+        break;
+    case EntryKind::Action:
+        if (path == "create-playlist") {
+            (new NewPlaylistOverlay({}, {}, window()))->open();
+        } else if (path == "open-network" || path == "add-podcast") {
+            emit openNetworkRequested();
+        } else if (path == "add-music-folder") {
+            emit addFolderRequested();
+        }
+        break;
+    case EntryKind::Video:
+    case EntryKind::Audio:
+    case EntryKind::Stream: {
+        if (m_loc.section == Section::Queue) {
+            emit queueJumpRequested(index.data(OrderRole).toInt());
+            break;
+        }
+        int at = 0;
+        if (m_loc.section == Section::Network && Library::isUrl(path)) {
+            // Name the station or episode for the queue and the title bar.
+            library().setStreamInfo(path, index.data(Qt::DisplayRole).toString(), index.data(ThumbRole).toString());
+            if (m_loc.path.startsWith("m3u:")) { // channels: next and previous zap through the list
+                const QStringList items = currentPlayable(&at, path);
+                emit playRequested(items, at);
+                break;
+            }
+        }
+        // Videos, streams and anything on Home/Recent play on their own; music
+        // tracks queue the rest of their album/folder/playlist so it plays on.
+        if (kind != EntryKind::Audio || m_loc.section == Section::Home || m_loc.section == Section::Recent
+            || m_loc.section == Section::Network) {
+            emit playRequested({path}, 0);
+        } else {
+            const QStringList items = currentPlayable(&at, path);
+            emit playRequested(items, at);
+        }
+        break;
+    }
+    }
+}
+
+void LibraryView::addPlaylistMenu(QMenu &menu, const QStringList &items, const QString &suggestedName)
+{
+    QMenu *addTo = menu.addMenu(theme().icon("playlist", theme().accent()), tr("Add to Playlist"));
+    for (const QString &name : library().playlistNames())
+        addTo->addAction(name, this, [items, name] { library().addToPlaylist(name, items); });
+    if (!library().playlistNames().isEmpty())
+        addTo->addSeparator();
+    addTo->addAction(tr("New Playlist…"), this, [this, items, suggestedName] {
+        (new NewPlaylistOverlay(items, suggestedName, window()))->open();
+    });
+}
+
+Library::Pin LibraryView::pinFor(const QModelIndex &index) const
+{
+    const auto kind = EntryKind(index.data(KindRole).toInt());
+    const QString path = index.data(PathRole).toString();
+    const QString name = index.data(Qt::DisplayRole).toString();
+    switch (kind) {
+    case EntryKind::Folder: {
+        if (path.startsWith("m3u:"))
+            return {"channels", path.mid(4), name};
+        if (path.startsWith("rss:"))
+            return {"podcast", path.mid(4), name};
+        Section s = m_loc.section;
+        if (s != Section::Videos && s != Section::Music) {
+            s = Section::Videos;
+            for (const QString &root : prefs().list("library/musicFolders"))
+                if (!root.isEmpty() && (path == root || path.startsWith(QDir::cleanPath(root) + "/")))
+                    s = Section::Music;
+        }
+        return {"folder", path, name, int(s)};
+    }
+    case EntryKind::Playlist:
+        return {"playlist", path, name};
+    case EntryKind::Group:
+        if (path.startsWith("a:"))
+            return {"music", m_loc.music + "\n" + m_loc.group.mid(2) + "\n" + path.mid(2), name};
+        return {"music", m_loc.music + "\n" + path.mid(2) + "\n", name};
+    case EntryKind::Video:
+    case EntryKind::Audio:
+    case EntryKind::Stream:
+        return {"file", path, name};
+    case EntryKind::Category:
+        if (m_loc.section == Section::Network)
+            return {"network", path, name};
+        return {"music", path + "\n\n", name};
+    default:
+        return {};
+    }
+}
+
+Library::Pin LibraryView::pinForHere() const
+{
+    const QString title = m_title ? m_title->text() : QString();
+    QString name;
+    for (int i = m_crumbs->count() - 1; i >= 0 && name.isEmpty(); --i) // the last breadcrumb
+        if (auto *l = qobject_cast<QLabel *>(m_crumbs->itemAt(i)->widget()); l && !l->text().isEmpty())
+            name = l->property("fullText").toString();
+    if (name.isEmpty())
+        name = title;
+    switch (m_loc.section) {
+    case Section::Videos:
+    case Section::Music:
+        if (m_loc.section == Section::Music && !m_loc.music.isEmpty() && m_loc.music != "folders")
+            return {"music", m_loc.music + "\n" + m_loc.group.mid(2) + "\n" + m_loc.album.mid(2), name};
+        if (!m_loc.path.isEmpty())
+            return {"folder", m_loc.path, QFileInfo(m_loc.path).fileName(), int(m_loc.section)};
+        return {};
+    case Section::Playlists:
+        return m_loc.playlist.isEmpty() ? Library::Pin{} : Library::Pin{"playlist", m_loc.playlist, m_loc.playlist};
+    case Section::Network:
+        if (m_loc.path.startsWith("m3u:"))
+            return {"channels", m_loc.path.mid(4), name};
+        if (m_loc.path.startsWith("rss:"))
+            return {"podcast", m_loc.path.mid(4), name};
+        if (!m_loc.path.isEmpty())
+            return {"network", m_loc.path, name};
+        return {};
+    default:
+        return {};
+    }
+}
+
+void LibraryView::addPinAction(QMenu &menu, const QModelIndex &index)
+{
+    const Library::Pin pin = pinFor(index);
+    if (pin.kind.isEmpty())
+        return;
+    if (library().isPinned(pin.kind, pin.target))
+        menu.addAction(theme().icon("pin", theme().accent()), tr("Unpin from Sidebar"), this,
+                       [pin] { library().unpin(pin.kind, pin.target); });
+    else
+        menu.addAction(theme().icon("pin", theme().accent()), tr("Pin to Sidebar"), this, [pin] { library().pin(pin); });
+}
+
+void LibraryView::openPin(const Library::Pin &pin)
+{
+    if (pin.kind == "folder") {
+        navigate({Section(pin.section), pin.target, {}});
+    } else if (pin.kind == "playlist") {
+        navigate({Section::Playlists, {}, pin.target});
+    } else if (pin.kind == "music") {
+        const QStringList parts = pin.target.split('\n');
+        const QString group = parts.value(1), album = parts.value(2);
+        navigate({Section::Music, {}, {}, parts.value(0), group.isEmpty() && album.isEmpty() ? QString() : "g:" + group,
+                  album.isEmpty() ? QString() : "a:" + album});
+    } else if (pin.kind == "channels") {
+        navigate({Section::Network, "m3u:" + pin.target});
+    } else if (pin.kind == "podcast") {
+        navigate({Section::Network, "rss:" + pin.target});
+    } else if (pin.kind == "network") {
+        navigate({Section::Network, pin.target});
+    } else if (pin.kind == "file") {
+        emit playRequested({pin.target}, 0);
+    }
+}
+
+void LibraryView::showNetwork(const QString &path)
+{
+    navigate({Section::Network, path});
+}
+
+// Where a video's series lives: the folder it is in, or the folder above a
+// season folder ("Trigun/Season 1/episode.mkv" → "Trigun"). Empty when that is
+// one of the video roots — the list already shows the series folders there.
+static QString seriesFolderFor(const QString &file)
+{
+    if (Library::isUrl(file))
+        return {};
+    const QString here = QDir::cleanPath(QFileInfo(file).absolutePath());
+    const QStringList roots = prefs().list("library/videoFolders");
+    auto isRoot = [&roots](const QString &dir) {
+        for (const QString &root : roots)
+            if (!root.isEmpty() && QDir::cleanPath(root) == dir)
+                return true;
+        return false;
+    };
+    if (isRoot(here))
+        return {};
+    static const QRegularExpression season(
+        QStringLiteral("^(season|series|s|disc)[ ._-]?\\d+$"), QRegularExpression::CaseInsensitiveOption);
+    if (season.match(QFileInfo(here).fileName()).hasMatch()) {
+        const QString above = QDir::cleanPath(QFileInfo(here).absolutePath());
+        if (!isRoot(above))
+            return above;
+    }
+    return here;
+}
+
+void LibraryView::addFavoriteAction(QMenu &menu, const QModelIndex &index, bool isAlbum)
+{
+    const QString path = index.data(PathRole).toString();
+    Library::Favorite fav;
+    if (isAlbum) {
+        fav.kind = "album";
+        fav.target = path.mid(2); // "g:" / "a:" + the album key
+        fav.name = index.data(Qt::DisplayRole).toString();
+        fav.detail = index.data(ArtistRole).toString();
+        fav.art = index.data(ThumbRole).toString();
+    } else if (!path.isEmpty() && !Library::isUrl(path)) {
+        fav.kind = "video";
+        fav.target = path;
+        fav.name = index.data(Qt::DisplayRole).toString();
+        fav.detail = QFileInfo(QFileInfo(path).absolutePath()).fileName();
+    } else {
+        return;
+    }
+    const QColor accent = theme().accent();
+    const bool on = library().isFavorite(fav.kind, fav.target);
+    menu.addAction(theme().icon(on ? "star-fill" : "star", accent),
+                   on ? tr("Remove from Favorites") : tr("Add to Favorites"), this, [fav, on] {
+                       if (on)
+                           library().removeFavorite(fav.kind, fav.target);
+                       else
+                           library().addFavorite(fav);
+                   });
+}
+
+void LibraryView::showContextMenu(const QPoint &pos)
+{
+    // At the pointer, or under a tile's ⋯ button when that opened it.
+    const QPoint menuAt = m_menuAt.isNull() ? m_view->viewport()->mapToGlobal(pos) : m_menuAt;
+    const QModelIndex index = m_view->indexAt(pos);
+    if (!index.isValid() || index.data(AnchorRole).isValid())
+        return;
+    const auto kind = EntryKind(index.data(KindRole).toInt());
+    const QString path = index.data(PathRole).toString();
+    const QColor accent = theme().accent();
+    QMenu menu(this);
+
+    if (kind == EntryKind::Action || kind == EntryKind::Category)
+        return;
+
+    // Right-clicking outside the selection selects just that entry; a tile's
+    // ⋯ button acts on its tile alone and leaves the selection as it is.
+    const bool fromButton = !m_menuAt.isNull();
+    const bool inSelection = m_view->selectionModel()->isSelected(index);
+    if (!inSelection && !fromButton)
+        m_view->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect);
+    const QModelIndexList sel = selectedRows();
+    const bool many = sel.size() > 1 && (inSelection || !fromButton);
+    const bool inQueue = m_loc.section == Section::Queue;
+
+    // One song or one video: the things you'd do with just that item, before
+    // the queue actions.
+    if (!many && kind == EntryKind::Audio) {
+        menu.addAction(theme().icon("play", accent), tr("Play song"), this,
+                       [this, path] { emit playRequested({path}, 0); });
+        const MusicIndex::Track *t = musicIndex().track(path);
+        if (t && !t->album.isEmpty()) {
+            // Albums are grouped as MusicIndex groups them: name + album artist.
+            const QString key = MusicIndex::albumKey(t->album, t->albumArtist);
+            menu.addAction(theme().icon("album", accent), tr("Go to album"), this,
+                           [this, key] { navigate({Section::Music, {}, {}, "albums", "g:" + key}); });
+        }
+        if (t && !t->artist.isEmpty()) {
+            // The artist's key in the Artists view (as MusicIndex groups them).
+            const QString key = musicField("artists") == MusicIndex::Artist || t->albumArtist.isEmpty()
+                                    ? t->artist
+                                    : t->albumArtist;
+            menu.addAction(theme().icon("artist", accent), tr("Go to artist"), this,
+                           [this, key] { navigate({Section::Music, {}, {}, "artists", "g:" + key}); });
+        }
+        if (t && !t->album.isEmpty()) {
+            const QString key = MusicIndex::albumKey(t->album, t->albumArtist);
+            menu.addAction(theme().icon("play", accent), tr("Play album"), this, [this, path, key] {
+                QStringList items;
+                int at = 0;
+                for (const MusicIndex::Track &track : musicIndex().tracksIn(MusicIndex::Album, key)) {
+                    if (track.path == path)
+                        at = int(items.size());
+                    items << track.path;
+                }
+                if (!items.isEmpty())
+                    emit playRequested(items, at);
+            });
+        }
+        menu.addSeparator();
+    } else if (!many && kind == EntryKind::Video) {
+        menu.addAction(theme().icon("play", accent), tr("Play video"), this,
+                       [this, path] { emit playRequested({path}, 0); });
+        const QString series = seriesFolderFor(path);
+        if (!series.isEmpty())
+            menu.addAction(theme().icon("videos", accent), tr("Go to series"), this,
+                           [this, series] { navigate({Section::Videos, series, {}}); });
+        const qint64 resume = library().resumeTime(path);
+        if (resume > 5000 && library().progress(path) < 0.95)
+            menu.addAction(theme().icon("recent", accent), tr("Resume episode"), this,
+                           [this, path, resume] { emit playFromRequested(path, resume); });
+        menu.addAction(theme().icon("play-fill", accent), tr("Play from beginning"), this,
+                       [this, path] { emit playFromRequested(path, 0); });
+        menu.addSeparator();
+        addFavoriteAction(menu, index, false);
+        menu.addSeparator();
+    }
+
+    // Several entries, or a single media file: queue actions for the selection.
+    if ((many || isMediaEntry(index)) && !inQueue) {
+        menu.addAction(theme().icon("play", accent), tr("Replace Queue"), this, [this] { playSelection(true); });
+        menu.addAction(theme().icon("plus", accent), tr("Add to Queue"), this, [this] { playSelection(false); });
+    }
+    if (many) {
+        QStringList files;
+        for (const QModelIndex &i : sel)
+            files << filesFor(i);
+        addPlaylistMenu(menu, files);
+        QList<int> orders; // descending, so earlier removals don't shift later ones
+        QStringList paths;
+        for (const QModelIndex &i : sel) {
+            orders << i.data(OrderRole).toInt();
+            paths << i.data(PathRole).toString();
+        }
+        std::sort(orders.begin(), orders.end(), std::greater<int>());
+        menu.addSeparator();
+        if (inQueue)
+            menu.addAction(theme().icon("trash", accent), tr("Remove %1 from queue").arg(sel.size()), this,
+                           [this, orders] { emit queueRemoveRowsRequested(orders); });
+        if (m_loc.section == Section::Recent || m_loc.section == Section::Home)
+            menu.addAction(theme().icon("trash", accent), tr("Remove %1 from recent").arg(sel.size()), this, [paths] {
+                for (const QString &p : paths)
+                    library().removeRecent(p);
+            });
+        if (m_loc.section == Section::Playlists && !m_loc.playlist.isEmpty())
+            menu.addAction(theme().icon("trash", accent), tr("Remove %1 from playlist").arg(sel.size()), this,
+                           [pl = m_loc.playlist, orders] {
+                               for (int o : orders)
+                                   library().removeFromPlaylist(pl, o);
+                           });
+        addEditMenu(menu, sel); // albums or artists: edit them all at once
+        menu.exec(menuAt);
+        return;
+    }
+
+    if (kind == EntryKind::Group) {
+        const QStringList items = tracksFor(path);
+        const QString name = index.data(Qt::DisplayRole).toString();
+        const bool album = path.startsWith("a:") || m_loc.music == "albums";
+        const bool artist = m_loc.music == "artists" && m_loc.group.isEmpty();
+        addPinAction(menu, index);
+        if (album)
+            addFavoriteAction(menu, index, true);
+        addPlaylistMenu(menu, items, name);
+        menu.addSeparator();
+        const QString quoted = QFontMetrics(menu.font()).elidedText(name, Qt::ElideRight, 260);
+        menu.addAction(theme().icon("play", accent), tr("Play “%1”").arg(quoted), this,
+                       [this, items] { emit playRequested(items, 0); });
+        menu.addAction(theme().icon("shuffle", accent), tr("Shuffle “%1”").arg(quoted), this, [this, items] {
+            QStringList shuffled = items;
+            std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937(std::random_device{}()));
+            emit playRequested(shuffled, 0);
+        });
+        menu.addAction(theme().icon("play-next", accent), tr("Play Next"), this,
+                       [this, items] { emit playNextRequested(items); });
+        menu.addAction(theme().icon("play-later", accent), tr("Play Later"), this,
+                       [this, items] { emit enqueueRequested(items); });
+        if (album || artist)
+            menu.addSeparator();
+        addEditMenu(menu, {index}); // an artist's picture is chosen in there too
+        const MusicIndex::Track *first = items.isEmpty() ? nullptr : musicIndex().track(items.first());
+        const bool goArtist = album && first && m_loc.music != "artists";
+        if (goArtist || first)
+            menu.addSeparator();
+        if (goArtist) {
+            // The artist's key in the Artists view (as MusicIndex groups them).
+            const QString key = musicField("artists") == MusicIndex::Artist || first->albumArtist.isEmpty()
+                                    ? first->artist
+                                    : first->albumArtist;
+            menu.addAction(theme().icon("artist", accent), tr("Go to Artist"), this,
+                           [this, key] { navigate({Section::Music, {}, {}, "artists", "g:" + key}); });
+        }
+        if (album && first)
+            menu.addAction(theme().icon("folder", accent), tr("Show in Folder"), this, [dir = QFileInfo(first->path).absolutePath()] {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+            });
+        menu.exec(menuAt);
+        return;
+    }
+
+    if (kind == EntryKind::Playlist) {
+        addPinAction(menu, index);
+        menu.addSeparator();
+        menu.addAction(theme().icon("play", accent), tr("Play"), this, [this, path] {
+            const QStringList items = library().expand(library().playlist(path));
+            if (!items.isEmpty())
+                emit playRequested(items, 0);
+        });
+        menu.addAction(theme().icon("play-next", accent), tr("Play Next"), this,
+                       [this, path] { emit playNextRequested(library().expand(library().playlist(path))); });
+        menu.addAction(theme().icon("play-later", accent), tr("Play Later"), this,
+                       [this, path] { emit enqueueRequested(library().expand(library().playlist(path))); });
+        menu.addAction(theme().icon("settings", accent), tr("Rename…"), this, [this, path] {
+            bool ok = false;
+            const QString name = QInputDialog::getText(this, tr("Rename playlist"), tr("Name:"), QLineEdit::Normal, path, &ok);
+            if (ok)
+                library().renamePlaylist(path, name);
+        });
+        menu.addAction(theme().icon("trash", accent), tr("Delete playlist"), this,
+                       [path] { library().deletePlaylist(path); });
+        menu.exec(menuAt);
+        return;
+    }
+
+    if (kind == EntryKind::Folder && (path.startsWith("m3u:") || path.startsWith("rss:"))) {
+        const QString url = path.mid(4);
+        const bool podcast = path.startsWith("rss:");
+        menu.addAction(theme().icon("play", accent), podcast ? tr("Play Episodes") : tr("Play Channels"), this,
+                       [this, index] {
+                           const QStringList items = filesFor(index);
+                           if (items.isEmpty())
+                               navigate({Section::Network, index.data(PathRole).toString()}); // load it first
+                           else
+                               emit playRequested(items, 0);
+                       });
+        addPinAction(menu, index);
+        menu.addSeparator();
+        if (podcast && !library().podcasts().contains(url))
+            menu.addAction(theme().icon("plus", accent), tr("Subscribe"), this, [url, index] {
+                library().addPodcast(url, index.data(Qt::DisplayRole).toString());
+                library().setStreamInfo(url, index.data(Qt::DisplayRole).toString(), index.data(ThumbRole).toString());
+            });
+        else if (podcast)
+            menu.addAction(theme().icon("trash", accent), tr("Unsubscribe"), this, [url] {
+                library().removePodcast(url);
+                library().unpin("podcast", url);
+            });
+        else
+            menu.addAction(theme().icon("trash", accent), tr("Forget Channel List"), this, [url] {
+                library().removeChannelList(url);
+                library().unpin("channels", url);
+            });
+        menu.exec(menuAt);
+        return;
+    }
+
+    if (kind == EntryKind::Folder) {
+        addPinAction(menu, index);
+        menu.addSeparator();
+        menu.addAction(theme().icon("play", accent), tr("Play folder"), this, [this, path] {
+            const QStringList items = library().mediaInFolder(path, filterForSection());
+            if (!items.isEmpty())
+                emit playRequested(items, 0);
+        });
+        menu.addAction(theme().icon("plus", accent), tr("Add folder to queue"), this,
+                       [this, path] { emit enqueueRequested(library().mediaInFolder(path, filterForSection())); });
+        menu.addSeparator();
+        if (m_loc.section != Section::Music) {
+            menu.addAction(theme().icon("subtitles", accent), tr("Edit Subtitle Tracks…"), this,
+                           [this, path] { (new FolderTracksOverlay(path, true, window()))->open(); });
+            menu.addAction(theme().icon("audio", accent), tr("Edit Audio Tracks…"), this,
+                           [this, path] { (new FolderTracksOverlay(path, false, window()))->open(); });
+        }
+        menu.addAction(theme().icon("info", accent), tr("Info…"), this, [this, path] { emit infoRequested(path); });
+        menu.addAction(theme().icon("external", accent), tr("Open in file manager"), this,
+                       [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
+        menu.exec(menuAt);
+        return;
+    }
+
+    if (inQueue)
+        menu.addAction(theme().icon("play", accent), tr("Play"), this, [this, index] { activate(index); });
+
+    if (!inQueue) {
+        menu.addAction(theme().icon("play-next", accent), tr("Play Next"), this,
+                       [this, path] { emit playNextRequested({path}); });
+        menu.addSeparator();
+    }
+    addPlaylistMenu(menu, {path});
+    addPinAction(menu, index);
+    if (Library::isUrl(path) && !library().streams().contains(path) && m_loc.section == Section::Network)
+        menu.addAction(theme().icon("plus", accent), tr("Save to Network"), this, [path, index] {
+            library().setStreamInfo(path, index.data(Qt::DisplayRole).toString(), index.data(ThumbRole).toString());
+            library().addStream(path, index.data(Qt::DisplayRole).toString());
+        });
+
+    if (kind == EntryKind::Video) {
+        const bool watched = library().progress(path) >= 0.95;
+        menu.addAction(theme().icon(watched ? "eye-off" : "eye", accent),
+                       watched ? tr("Mark as unwatched") : tr("Mark as watched"), this,
+                       [path, watched] { library().setWatched(path, !watched); });
+    }
+    if (!Library::isUrl(path))
+        menu.addAction(theme().icon("folder", accent), tr("Show in folder"), this, [path] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+        });
+    menu.addAction(theme().icon("info", accent), tr("Info…"), this, [this, path] { emit infoRequested(path); });
+
+    menu.addSeparator();
+    if (m_loc.section == Section::Recent || m_loc.section == Section::Home)
+        menu.addAction(theme().icon("trash", accent), tr("Remove from recent"), this,
+                       [path] { library().removeRecent(path); });
+    if (m_loc.section == Section::Playlists && !m_loc.playlist.isEmpty()) {
+        const int order = index.data(OrderRole).toInt();
+        const QString pl = m_loc.playlist;
+        menu.addAction(theme().icon("trash", accent), tr("Remove from playlist"), this,
+                       [pl, order] { library().removeFromPlaylist(pl, order); });
+    }
+    if (m_loc.section == Section::Queue) {
+        const int order = index.data(OrderRole).toInt();
+        menu.addAction(theme().icon("trash", accent), tr("Remove from queue"), this,
+                       [this, order] { emit queueRemoveRequested(order); });
+    }
+    if (m_loc.section == Section::Network)
+        menu.addAction(theme().icon("trash", accent), tr("Forget stream"), this,
+                       [path] { library().removeStream(path); });
+    menu.exec(menuAt);
+}
+

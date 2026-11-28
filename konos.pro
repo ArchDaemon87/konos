@@ -65,10 +65,13 @@ SOURCES += \
     src/homepage.cpp \
     src/fxpanels.cpp \
     src/library.cpp \
+    src/librarydelegate.cpp \
+    src/librarymenus.cpp \
     src/librarylocation.cpp \
     src/libraryview.cpp \
     src/locations.cpp \
     src/mainwindow.cpp \
+    src/mainwindowui.cpp \
     src/musiceditors.cpp \
     src/mpris.cpp \
     src/playerpanel.cpp \
@@ -114,6 +117,8 @@ HEADERS += \
     src/homepage.h \
     src/fxpanels.h \
     src/library.h \
+    src/librarydetails.h \
+    src/libraryroles.h \
     src/librarylocation.h \
     src/libraryview.h \
     src/locations.h \

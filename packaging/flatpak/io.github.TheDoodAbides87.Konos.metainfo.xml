@@ -58,6 +58,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.8.0" date="2026-11-28" type="development">
+      <description>
+        <p>The interface is readable by screen readers, and the code underneath it is split into the files it always was.</p>
+      </description>
+    </release>
     <release version="0.7.14" date="2026-11-27" type="development">
       <description>
         <p>Media keys via MPRIS, links and a spinning record on the now-playing cover, and recent music and videos kept apart.</p>

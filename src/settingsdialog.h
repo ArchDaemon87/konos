@@ -18,7 +18,7 @@ public:
 
     SettingsOverlay(Player *player, QWidget *parent);
     void open(Page page = General);
-    void close();
+    void dismiss(); // not close(): that is QWidget's, and is not virtual
 
 signals:
     void openUrlRequested(const QString &url);

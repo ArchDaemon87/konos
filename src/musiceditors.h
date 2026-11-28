@@ -22,7 +22,7 @@ class PanelOverlay : public QWidget {
 public:
     PanelOverlay(const QString &title, QSize maxSize, QWidget *window);
     void open();
-    void close();
+    void dismiss(); // not close(): that is QWidget's, and is not virtual
 
 protected:
     QVBoxLayout *body() const { return m_body; }

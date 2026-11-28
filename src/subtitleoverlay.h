@@ -26,7 +26,7 @@ public:
     // The play queue, for "To This Playlist".
     void setQueueProvider(std::function<QStringList()> provider) { m_queue = std::move(provider); }
     void open(Source source = FromOpenSubtitles);
-    void close();
+    void dismiss(); // not close(): that is QWidget's, and is not virtual
 
 signals:
     void settingsRequested(); // "Add a key in Settings"

@@ -664,7 +664,7 @@ void MainWindow::runDevScript()
             else if (cmd == "saveplaylist") // saveplaylist:path (.m3u8 or .xspf)
                 qInfo("saveplaylist %d", writePlaylist(arg));
             else if (cmd == "closesettings")
-                m_settings->close();
+                m_settings->dismiss();
             else if (cmd == "menu" || cmd == "ctxmenu") { // menu: the title bar's; ctxmenu: right-click
                 // Render the menu offscreen (Wayland won't map unsolicited popups).
                 QMenu *menu = cmd == "menu" ? buildMainMenu() : buildContextMenu();

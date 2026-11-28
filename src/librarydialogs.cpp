@@ -251,11 +251,11 @@ void NetworkStreamOverlay::go(bool play)
         if (kind == "channels") {
             library().addChannelList(url);
             self->m_browse(kind, url);
-            self->close();
+            self->dismiss();
         } else if (kind == "podcast") {
             library().addPodcast(url, title);
             self->m_browse(kind, url);
-            self->close();
+            self->dismiss();
         } else {
             finish();
         }

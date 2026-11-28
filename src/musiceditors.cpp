@@ -414,7 +414,7 @@ void PanelOverlay::open()
     setFocus();
 }
 
-void PanelOverlay::close()
+void PanelOverlay::dismiss()
 {
     if (parentWidget())
         parentWidget()->setFocus();
@@ -444,13 +444,13 @@ void PanelOverlay::paintEvent(QPaintEvent *)
 void PanelOverlay::mousePressEvent(QMouseEvent *e)
 {
     if (!m_panel->geometry().contains(e->position().toPoint()))
-        close();
+        dismiss();
 }
 
 void PanelOverlay::keyPressEvent(QKeyEvent *e)
 {
     if (e->key() == Qt::Key_Escape) {
-        close();
+        dismiss();
         return;
     }
     QWidget::keyPressEvent(e);
@@ -492,7 +492,7 @@ ArtistPictureOverlay::ArtistPictureOverlay(const QString &artist, QWidget *windo
         automatic->setToolTip(tr("Forget the picture you chose and find one again"));
         connect(automatic, &QPushButton::clicked, this, [this] {
             ArtistImages::instance().resetChoice(m_artist);
-            close();
+            dismiss();
         });
         foot->addWidget(automatic);
     }
@@ -558,7 +558,7 @@ void ArtistPictureOverlay::use(const QString &urlOrFile)
         if (!self)
             return;
         if (error.isEmpty()) {
-            self->close();
+            self->dismiss();
             return;
         }
         self->m_status->setText(error);
@@ -920,7 +920,7 @@ void AlbumEditorOverlay::save()
     auto finish = [this, failed] {
         musicIndex().rescan(); // the files changed, so they're read again
         if (failed.isEmpty()) {
-            close();
+            dismiss();
             return;
         }
         m_save->setEnabled(true);
@@ -1058,7 +1058,7 @@ void AlbumArtOverlay::apply(const QString &urlOrFile)
             return;
         const QString error = embedAlbumArt(self->m_tracks, image, self->m_folderCopy->isChecked());
         if (error.isEmpty()) {
-            self->close();
+            self->dismiss();
             return;
         }
         self->m_status->setText(error);

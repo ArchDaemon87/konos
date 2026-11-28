@@ -638,11 +638,11 @@ void MainWindow::buildUi()
     });
     connect(m_settings, &SettingsOverlay::recordToggled, this, &MainWindow::toggleRecording);
     connect(m_settings, &SettingsOverlay::pluginsRequested, this, [this] {
-        m_settings->close();
+        m_settings->dismiss();
         (new PluginsOverlay(this))->open();
     });
     connect(m_settings, &SettingsOverlay::shortcutsRequested, this, [this] {
-        m_settings->close();
+        m_settings->dismiss();
         showShortcuts();
     });
 

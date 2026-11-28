@@ -371,6 +371,23 @@ void MainWindow::updateLayout()
     m_navHolder->setVisible(!chromeHidden && (!player || (music && m_sidebar)));
     m_rail->setVisible(player && !music && m_sidebar && !chromeHidden);
     m_side->setVisible(player && m_sidebar && m_sidePanel && !chromeHidden);
+    // The two panels are 392 wide when there is room. When the window is
+    // narrower than nav + both panels + the content's own minimum, they give way
+    // — down to 300 — instead of the right-hand one being pushed off the edge,
+    // where its tabs were cut in half.
+    const int navW = m_navHolder->isVisible() ? m_navHolder->width()
+                     : m_rail->isVisible()    ? m_rail->width()
+                                              : 0;
+    const int panelW = qBound(300, (width() - navW - m_content->minimumSizeHint().width()) / 2, 392);
+    if (m_side->width() != panelW)
+        m_side->setFixedWidth(panelW);
+    if (m_panel->width() != panelW)
+        m_panel->setFixedWidth(panelW);
+    // And the window cannot be made narrower than the layout needs, or the same
+    // clipping comes back the moment you drag the edge.
+    const int least = navW + 2 * 300 + m_content->minimumSizeHint().width();
+    if (minimumWidth() != least)
+        setMinimumWidth(least);
     m_rail->setCurrent(m_side->section(), m_sidePanel);
     // The bar says where its clicks will take you: in the library that is the
     // library's place, beside the player it is the panel's.

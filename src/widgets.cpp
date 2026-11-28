@@ -1234,6 +1234,14 @@ QSize TabButton::sizeHint() const
     return QSize(QFontMetrics(f).horizontalAdvance(text()) + 44, 54);
 }
 
+void TabButton::setIconOnly(bool on)
+{
+    if (m_iconOnly == on)
+        return;
+    m_iconOnly = on;
+    update();
+}
+
 void TabButton::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
@@ -1243,13 +1251,22 @@ void TabButton::paintEvent(QPaintEvent *)
     QFont f = font();
     f.setPixelSize(14);
     p.setFont(f);
-    const int tw = QFontMetrics(f).horizontalAdvance(text());
-    const int total = 20 + 8 + tw;
+    const QFontMetrics fm(f);
+    const int room = width() - 16; // the tab's own padding
+    QString label = text();
+    int tw = fm.horizontalAdvance(label);
+    if (20 + 8 + tw > room) // no room for icon and word: keep the word, elided
+        label = fm.elidedText(label, Qt::ElideRight, qMax(0, room - 20 - 8));
+    tw = fm.horizontalAdvance(label);
+    const bool iconOnly = m_iconOnly || room < 36; // a very narrow panel: the icon says enough
+    const int total = iconOnly ? 20 : 20 + 8 + tw;
     const int x = qMax(0, (width() - total) / 2);
     p.drawPixmap(QPointF(x, (height() - 20) / 2.0 - 1),
                  theme().pixmap(m_icon, on ? theme().accent() : c.textMuted, 20, devicePixelRatioF()));
-    p.setPen(on ? c.text : c.textDim);
-    p.drawText(QRect(x + 28, 0, tw + 4, height() - 2), Qt::AlignVCenter, text());
+    if (!iconOnly) {
+        p.setPen(on ? c.text : c.textDim);
+        p.drawText(QRect(x + 28, 0, tw + 4, height() - 2), Qt::AlignVCenter, label);
+    }
     if (on) {
         p.setPen(Qt::NoPen);
         p.setBrush(theme().accent());

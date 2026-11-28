@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1 (beta) — 2026-11-28
+
+### Fixed
+- **The player's right panel fits a smaller window.** At 1250 pixels across, the
+  Queue / Bookmarks / Chapters tabs were cut off at the window's edge: the panel
+  was a fixed 392 wide and the window's layout simply overflowed it. Both panels
+  now give way — down to 300 — before anything is pushed out, the window cannot
+  be made narrower than its own layout needs, and under 370 pixels the tabs show
+  their icons instead of three half-words.
+
 ## 0.8.0 (beta) — 2026-11-28
 
 ### Added

@@ -661,6 +661,20 @@ void MainWindow::runDevScript()
                 openStream(cmd == "streamcast");
             else if (cmd == "about")
                 (new AboutOverlay(this))->open();
+            else if (cmd == "geoms") { // geoms:path — geometry of the window's parts, to a file
+                QString dump;
+                for (QWidget *w : findChildren<QWidget *>()) {
+                    if (!w->isVisible() || w->objectName().isEmpty())
+                        continue;
+                    const QRect g = w->geometry();
+                    dump += QStringLiteral("%1 | %2 | %3,%4 %5x%6\n")
+                                .arg(w->objectName(), QString::fromLatin1(w->metaObject()->className()))
+                                .arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height());
+                }
+                QFile f(arg);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Text))
+                    f.write(dump.toUtf8());
+            }
             else if (cmd == "a11y") { // a11y:path — what a screen reader would find, to a file
                 QString dump;
                 for (QWidget *w : findChildren<QWidget *>())

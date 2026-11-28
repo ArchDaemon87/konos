@@ -226,6 +226,17 @@ PlayerPanel::PlayerPanel(Player *player, QWidget *parent) : QWidget(parent), m_p
     refreshChapters();
 }
 
+void PlayerPanel::resizeEvent(QResizeEvent *e)
+{
+    QWidget::resizeEvent(e);
+    // 392 is the width the tabs were drawn for. Narrower than that — the window
+    // is small, or the panel gave way to it — they drop their words for icons
+    // rather than all three being cut off mid-word.
+    const bool iconOnly = width() < 370;
+    for (TabButton *t : std::as_const(m_tabs))
+        t->setIconOnly(iconOnly);
+}
+
 void PlayerPanel::setTab(Tab tab)
 {
     m_tab = tab;

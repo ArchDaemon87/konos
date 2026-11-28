@@ -27,7 +27,7 @@ mark without its tile that the app draws in its own window.
 
 Licensed under the [MIT licence](LICENSE).
 
-**Version 0.8.0 (beta).** See [CHANGELOG.md](CHANGELOG.md).
+**Version 0.8.1 (beta).** See [CHANGELOG.md](CHANGELOG.md).
 
 ## What's implemented
 
@@ -184,8 +184,8 @@ The packages are built from the last commit (`git archive HEAD`; with
 packages built from it — `konos`, and `konos-omarchy` (the same player with
 `CONFIG+=omarchy`). `konos-omarchy` provides and conflicts with `konos`, so
 pacman swaps one for the other. The version comes from `src/version.h`; keep
-`pkgver` in the PKGBUILD in step (`0.8.0` + `beta` → `0.8.0beta`, which pacman
-sorts before `0.8.0`).
+`pkgver` in the PKGBUILD in step (`0.8.1` + `beta` → `0.8.1beta`, which pacman
+sorts before `0.8.1`).
 
 Tagging is the release. Push a tag that matches `src/version.h` and the pipeline
 rebuilds the same files and publishes them with GitLab Pages at

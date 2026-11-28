@@ -35,6 +35,9 @@ public:
     QString iconName() const { return m_icon; }
     void setIconPixelSize(int size);
     void setLabel(const QString &label);
+    // A tooltip is what an icon-only button means: pass it on as the accessible
+    // name too, so screen readers say "Hide sidebar (Ctrl+B)" instead of nothing.
+    void setToolTip(const QString &text);
     // "Active" draws the icon in the accent colour (current nav section, toggled feature).
     void setActive(bool active);
     bool isActive() const { return m_active; }

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- **The window has names a screen reader can read.** Every icon-only button
+  reports its tooltip — "Hide sidebar (Ctrl+B)", "Play", "Minimize" — and the
+  rest of the window says what it is: the player, the library list, its search
+  box, the seek and volume sliders, the playback bar, each Home card ("Under the
+  Sign of the Black Mark, Bathory") and every panel, by its title. Before this
+  the whole interface was anonymous to assistive technology.
+
 ### Fixed
 - **The sidebar button in the title bar says whether the sidebar is open.** It
   was always drawn unlit, so beside the player it looked the same either way.

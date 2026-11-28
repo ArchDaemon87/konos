@@ -170,8 +170,7 @@ void TitleBar::setLocation(Section section)
 
 void TitleBar::setSidebarActive(bool active)
 {
-    m_sidebar->setActive(false);
-    m_sidebar->setIconName(active ? "sidebar" : "sidebar");
+    m_sidebar->setActive(active);
     m_sidebar->setToolTip(active ? tr("Hide sidebar (Ctrl+B)") : tr("Show sidebar (Ctrl+B)"));
 }
 

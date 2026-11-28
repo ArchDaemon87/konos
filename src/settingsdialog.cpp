@@ -348,7 +348,7 @@ void SettingsOverlay::open(Page page)
     setFocus();
 }
 
-void SettingsOverlay::close()
+void SettingsOverlay::dismiss()
 {
     hide();
     if (parentWidget())
@@ -442,13 +442,13 @@ void SettingsOverlay::paintEvent(QPaintEvent *)
 void SettingsOverlay::mousePressEvent(QMouseEvent *e)
 {
     if (!m_panel->geometry().contains(e->position().toPoint()))
-        close();
+        dismiss();
 }
 
 void SettingsOverlay::keyPressEvent(QKeyEvent *e)
 {
     if (e->key() == Qt::Key_Escape) {
-        close();
+        dismiss();
         return;
     }
     QWidget::keyPressEvent(e);
@@ -1139,7 +1139,7 @@ QWidget *SettingsOverlay::pageNetwork()
             return;
         emit openUrlRequested(url->text().trimmed());
         url->clear();
-        close();
+        dismiss();
     };
     connect(open, &QPushButton::clicked, this, go);
     connect(url, &QLineEdit::returnPressed, this, go);

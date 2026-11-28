@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **The sidebar button in the title bar says whether the sidebar is open.** It
+  was always drawn unlit, so beside the player it looked the same either way.
+- **Home no longer calls itself an item count.** Its header read “35 items” for a
+  page of rows; the count belongs to lists, and Home has none.
+- **Closing a panel runs its own code again.** The editor, settings and subtitle
+  panels each define what closing means (dropping in-flight downloads, handing
+  focus back), but the name they used was `QWidget::close()`, which cannot be
+  overridden — a call through a plain `QWidget *` skipped it. They now say
+  `dismiss()`, so the compiler cannot quietly pick the base one.
+
 ## 0.7.14 (beta) — 2026-11-27
 
 ### Added

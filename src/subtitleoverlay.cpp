@@ -215,7 +215,7 @@ SubtitleOverlay::SubtitleOverlay(Player *player, QWidget *parent) : QWidget(pare
     m_settingsLink->setProperty("role", "link");
     m_settingsLink->setCursor(Qt::PointingHandCursor);
     connect(m_settingsLink, &QPushButton::clicked, this, [this] {
-        close();
+        dismiss();
         emit settingsRequested();
     });
     m_action = new QPushButton;
@@ -279,7 +279,7 @@ void SubtitleOverlay::open(Source source)
     setFocus();
 }
 
-void SubtitleOverlay::close()
+void SubtitleOverlay::dismiss()
 {
     ++m_generation; // ignore replies still on their way
     m_downloading = -1;
@@ -554,7 +554,7 @@ void SubtitleOverlay::apply()
         for (const Row &r : std::as_const(m_items))
             ready |= r.state == Row::Found;
         if (!ready) { // "Done"
-            close();
+            dismiss();
             break;
         }
         m_downloading = 0;
@@ -580,7 +580,7 @@ void SubtitleOverlay::chooseFiles()
             return;
         if (m_player->addSubtitleFile(file)) {
             emit message(tr("Subtitle added"));
-            close();
+            dismiss();
         } else {
             m_status->setText(tr("libVLC couldn't add that file."));
         }
@@ -771,13 +771,13 @@ void SubtitleOverlay::paintEvent(QPaintEvent *)
 void SubtitleOverlay::mousePressEvent(QMouseEvent *e)
 {
     if (!m_panel->geometry().contains(e->position().toPoint()))
-        close();
+        dismiss();
 }
 
 void SubtitleOverlay::keyPressEvent(QKeyEvent *e)
 {
     if (e->key() == Qt::Key_Escape) {
-        close();
+        dismiss();
         return;
     }
     QWidget::keyPressEvent(e);

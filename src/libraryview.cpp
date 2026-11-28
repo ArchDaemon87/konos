@@ -1603,8 +1603,7 @@ void LibraryView::reload()
     m_wantArtistArt = m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty();
     m_artistArt->setVisible(m_wantArtistArt);
     if (home) {
-        m_home->reload();
-        m_count->setText(m_home->itemCount() == 1 ? tr("1 item") : tr("%1 items").arg(m_home->itemCount()));
+        m_home->reload(); // Home is a page of rows, not a list: it has no count to give
         m_empty->hide();
         m_backBtn->setEnabled(!m_back.isEmpty());
         m_fwdBtn->setEnabled(!m_forward.isEmpty());
@@ -2124,8 +2123,9 @@ void LibraryView::fitCrumbs()
     // The header gives way in this order, so the breadcrumb always has room:
     // the item count, the artist-image choice, then a narrower search field.
     const int w = width();
+    const bool home = m_home && m_loc.section == Section::Home;
     if (m_count)
-        m_count->setVisible(w >= 860);
+        m_count->setVisible(w >= 860 && !home);
     if (m_artistArt)
         m_artistArt->setVisible(m_wantArtistArt && w >= 860);
     if (m_search) {

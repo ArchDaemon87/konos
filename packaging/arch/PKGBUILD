@@ -12,7 +12,7 @@
 
 pkgbase=konos
 pkgname=('konos' 'konos-omarchy')
-pkgver=0.7.14beta
+pkgver=0.8.0beta
 pkgrel=1
 pkgdesc="Konos Media Player: plays videos, music, discs and streams (libVLC)"
 arch=('x86_64')

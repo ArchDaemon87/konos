@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (beta) — 2026-11-28
 
 ### Added
 - **The window has names a screen reader can read.** Every icon-only button
@@ -20,6 +20,23 @@
   focus back), but the name they used was `QWidget::close()`, which cannot be
   overridden — a call through a plain `QWidget *` skipped it. They now say
   `dismiss()`, so the compiler cannot quietly pick the base one.
+
+### Changed
+- **The app is the same; where its code lives is not.** The two files that had
+  grown into everything — the library view at 3,590 lines and the main window at
+  2,351 — are split by what they do: the delegate that paints every row, the
+  menus, the window's own layout and actions. Nothing behaves differently; the
+  next bug is just findable.
+- **One of each thing that existed twice.** A single text collation (numbers sort
+  as numbers, case ignored), a single logo widget, a single place that spells an
+  album's key, and one overlay frame where Settings, Add Subtitles and every
+  editor panel each had their own copy of the same forty lines.
+- **Rules that can be tested without a window.** "Which suffixes are video",
+  "what separates a URL from a path", "Music means Artists" and the sort order
+  now live in units with no widgets, no libVLC and no file system, and the test
+  suite covers them: 39 cases, up from 24.
+- **CI compiles through ccache**, so a pipeline that touches a few files no
+  longer rebuilds all of them twice.
 
 ## 0.7.14 (beta) — 2026-11-27
 

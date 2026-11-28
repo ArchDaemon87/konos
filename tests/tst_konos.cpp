@@ -1,5 +1,6 @@
 #include <QtTest>
 
+#include "collation.h"
 #include "librarylocation.h"
 #include "locations.h"
 #include "subtitleparse.h"
@@ -30,6 +31,7 @@ private slots:
     void urlsAreToldApartFromPaths();
     void sectionsHaveANameAndAnIcon();
     void musicMeansArtists();
+    void textSortsTheWayTheLibraryDoes();
 };
 
 void KonosTests::versionOrder_data()
@@ -289,6 +291,18 @@ void KonosTests::musicMeansArtists()
     const Location videos(Section::Videos, "/home/x/Films");
     QCOMPARE(normalized(videos).music, QString());
     QCOMPARE(normalized(videos).section, Section::Videos);
+}
+
+void KonosTests::textSortsTheWayTheLibraryDoes()
+{
+    // Numbers compare as numbers, so an album's "Part 10" comes after "Part 2".
+    QVERIFY(textBefore("Part 2", "Part 10"));
+    QVERIFY(!textBefore("Part 10", "Part 2"));
+    // Case is ignored: these are the same word.
+    QVERIFY(!textBefore("apple", "Apple"));
+    QVERIFY(!textBefore("Apple", "apple"));
+    QVERIFY(textBefore("album", "Album 2"));
+    QVERIFY(textBefore("Body Census", "Born Again"));
 }
 
 QTEST_APPLESS_MAIN(KonosTests)

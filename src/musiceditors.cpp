@@ -281,7 +281,7 @@ QString editorTitle(const QStringList &tracks)
     QSet<QString> keys;
     for (const QString &p : tracks) {
         const MusicIndex::Track *t = musicIndex().track(p);
-        keys.insert(t ? t->album + '\n' + t->displayAlbumArtist() : p);
+        keys.insert(t ? MusicIndex::albumKey(t->album, t->displayAlbumArtist()) : p);
     }
     return keys.size() > 1 ? QObject::tr("Edit Metadata — %1 albums").arg(keys.size()) : QObject::tr("Edit Metadata");
 }
@@ -585,7 +585,7 @@ AlbumEditorOverlay::AlbumEditorOverlay(const QStringList &tracks, QWidget *windo
         albumArtists << (t ? (t->albumArtist.isEmpty() ? t->impliedAlbumArtist : t->albumArtist) : QString());
         genres << (t ? t->genre : QString());
         years << (t && t->year ? QString::number(t->year) : QString());
-        albumKeys << (t ? t->album + '\n' + t->displayAlbumArtist() : p);
+        albumKeys << (t ? MusicIndex::albumKey(t->album, t->displayAlbumArtist()) : p);
     }
     albumKeys.removeDuplicates();
     m_oneAlbum = albumKeys.size() <= 1;

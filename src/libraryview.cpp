@@ -121,16 +121,6 @@ MusicIndex::Within within(MusicIndex::Field field, const QString &key)
     return {field, key, true};
 }
 
-QCollator &collator()
-{
-    static QCollator c = [] {
-        QCollator x;
-        x.setNumericMode(true);
-        x.setCaseSensitivity(Qt::CaseInsensitive);
-        return x;
-    }();
-    return c;
-}
 
 static bool isMediaEntry(const QModelIndex &idx)
 {
@@ -186,11 +176,11 @@ protected:
             const QString ta = a.data(role).toString(), tb = b.data(role).toString();
             if (ta.isEmpty() != tb.isEmpty()) // untagged last
                 return desc ? ta.isEmpty() : tb.isEmpty();
-            const int c = collator().compare(ta, tb);
+            const int c = textCollator().compare(ta, tb);
             return c ? c < 0 : natural();
         };
         auto byName = [&] {
-            const int c = collator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString());
+            const int c = textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString());
             return c ? (desc ? c > 0 : c < 0) : natural();
         };
         switch (key) {
@@ -225,7 +215,7 @@ protected:
         case SortAlbum:
             return byText(AlbumRole);
         case SortName:
-            return collator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString()) < 0;
+            return textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString()) < 0;
         case 2:
             return a.data(DateRole).toDateTime() < b.data(DateRole).toDateTime();
         case 3:
@@ -1421,7 +1411,7 @@ bool LibraryView::showAlbumOf(const QString &trackPath)
     if (!t || t->album.isEmpty())
         return false;
     // As MusicIndex groups albums: the album's name and album artist.
-    showMusic("albums", t->album + '\n' + t->albumArtist);
+    showMusic("albums", MusicIndex::albumKey(t->album, t->albumArtist));
     return true;
 }
 
@@ -1684,7 +1674,7 @@ void LibraryView::reload()
                 item->setData(t->album, AlbumRole);
             }
             if (order > m_queueCurrent) {
-                nextAlbums << (t ? t->album + '\n' + t->displayAlbumArtist() : QString());
+                nextAlbums << (t ? MusicIndex::albumKey(t->album, t->displayAlbumArtist()) : QString());
                 if (nextCover.isEmpty() && t)
                     nextCover = loc;
             }
@@ -2990,7 +2980,7 @@ void LibraryView::showContextMenu(const QPoint &pos)
         const MusicIndex::Track *t = musicIndex().track(path);
         if (t && !t->album.isEmpty()) {
             // Albums are grouped as MusicIndex groups them: name + album artist.
-            const QString key = t->album + '\n' + t->albumArtist;
+            const QString key = MusicIndex::albumKey(t->album, t->albumArtist);
             menu.addAction(theme().icon("album", accent), tr("Go to album"), this,
                            [this, key] { navigate({Section::Music, {}, {}, "albums", "g:" + key}); });
         }
@@ -3003,7 +2993,7 @@ void LibraryView::showContextMenu(const QPoint &pos)
                            [this, key] { navigate({Section::Music, {}, {}, "artists", "g:" + key}); });
         }
         if (t && !t->album.isEmpty()) {
-            const QString key = t->album + '\n' + t->albumArtist;
+            const QString key = MusicIndex::albumKey(t->album, t->albumArtist);
             menu.addAction(theme().icon("play", accent), tr("Play album"), this, [this, path, key] {
                 QStringList items;
                 int at = 0;

@@ -14,6 +14,7 @@ SOURCES += \
     ../src/versioncmp.cpp \
     ../src/subtitleparse.cpp \
     ../src/locations.cpp \
+    ../src/collation.cpp \
     ../src/librarylocation.cpp
 
 HEADERS += \
@@ -21,4 +22,5 @@ HEADERS += \
     ../src/versioncmp.h \
     ../src/subtitleparse.h \
     ../src/locations.h \
+    ../src/collation.h \
     ../src/librarylocation.h

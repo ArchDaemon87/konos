@@ -1337,3 +1337,17 @@ void ChoiceList::leaveEvent(QEvent *)
     m_hover = -1;
     update();
 }
+
+LogoWidget::LogoWidget(QWidget *parent, int size) : QWidget(parent), m_size(size)
+{
+    setFixedSize(size, size);
+    connect(&theme(), &Theme::changed, this, qOverload<>(&QWidget::update));
+}
+
+void LogoWidget::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    // Inset a couple of pixels: the mark's strokes touch its own edges.
+    Theme::paintLogo(&p, QRectF(rect()).adjusted(2, 2, -2, -2), theme().accent());
+}

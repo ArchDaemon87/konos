@@ -21,21 +21,6 @@
 #include <QWindow>
 
 namespace {
-class LogoWidget : public QWidget {
-public:
-    explicit LogoWidget(QWidget *parent) : QWidget(parent)
-    {
-        setFixedSize(24, 24);
-        connect(&theme(), &Theme::changed, this, qOverload<>(&QWidget::update));
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter p(this);
-        Theme::paintLogo(&p, QRectF(2, 1, 20, 21), theme().accent());
-    }
-};
 } // namespace
 
 // ---------------------------------------------------------------------------

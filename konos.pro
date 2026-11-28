@@ -35,6 +35,7 @@ flatpak: DEFINES += KONOS_APP_ID=\\\"io.github.TheDoodAbides87.Konos\\\"
 
 SOURCES += \
     src/main.cpp \
+    src/collation.cpp \
     src/albumpanel.cpp \
     src/updatecheck.cpp \
     src/updatemanifest.cpp \
@@ -87,6 +88,7 @@ SOURCES += \
     src/widgets.cpp
 
 HEADERS += \
+    src/collation.h \
     src/appstyle.h \
     src/albumpanel.h \
     src/updatecheck.h \

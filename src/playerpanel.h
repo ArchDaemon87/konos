@@ -49,6 +49,7 @@ signals:
 
 protected:
     void showEvent(QShowEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
 
 private:
     QWidget *buildBookmarks();

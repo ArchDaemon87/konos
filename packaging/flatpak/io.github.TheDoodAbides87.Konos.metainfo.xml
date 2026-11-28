@@ -58,6 +58,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.8.1" date="2026-11-28" type="development">
+      <description>
+        <p>The player's right panel now fits a smaller window instead of its tabs being cut off.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-11-28" type="development">
       <description>
         <p>The interface is readable by screen readers, and the code underneath it is split into the files it always was.</p>

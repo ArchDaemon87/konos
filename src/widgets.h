@@ -382,12 +382,16 @@ class TabButton : public QAbstractButton {
 public:
     TabButton(const QString &icon, const QString &text, QWidget *parent = nullptr);
     QSize sizeHint() const override;
+    // Narrow panels keep the icon and drop the word rather than clip it.
+    QSize minimumSizeHint() const override { return {30, 54}; }
+    void setIconOnly(bool on);
 
 protected:
     void paintEvent(QPaintEvent *) override;
 
 private:
     QString m_icon;
+    bool m_iconOnly = false;
 };
 
 // A short list of options with a check mark on the chosen one (audio and

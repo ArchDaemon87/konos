@@ -298,34 +298,6 @@ QString LibraryView::musicLabel(const QString &view)
     return musicViewName(view);
 }
 
-QString sectionName(Section s)
-{
-    switch (s) {
-    case Section::Home: return QObject::tr("Home");
-    case Section::Videos: return QObject::tr("Videos");
-    case Section::Music: return QObject::tr("Music");
-    case Section::Network: return QObject::tr("Network");
-    case Section::Playlists: return QObject::tr("Playlists");
-    case Section::Recent: return QObject::tr("Recent");
-    case Section::Queue: return QObject::tr("Play Queue");
-    }
-    return {};
-}
-
-QString sectionIcon(Section s)
-{
-    switch (s) {
-    case Section::Home: return "home";
-    case Section::Videos: return "videos";
-    case Section::Music: return "music";
-    case Section::Network: return "network";
-    case Section::Playlists: return "playlist";
-    case Section::Recent: return "recent";
-    case Section::Queue: return "queue";
-    }
-    return {};
-}
-
 // ---------------------------------------------------------------------------
 // EntryDelegate
 
@@ -1508,14 +1480,7 @@ void LibraryView::setNowPlaying(const QString &location)
 void LibraryView::navigate(const Location &target, bool record)
 {
     closeAlbumPanel();
-    Location loc = target;
-    // Music has no root page to speak of — the views are in the sidebar — so
-    // Music itself means Artists, its first view.
-    if (loc.section == Section::Music && loc.music.isEmpty())
-        loc.music = "artists";
-    // A music folder (e.g. from Home) opens under Music → Folders.
-    if (loc.section == Section::Music && !loc.path.isEmpty())
-        loc.music = "folders";
+    const Location loc = normalized(target); // Music means Artists, folders mean Folders
     if (record && !(loc == m_loc)) {
         m_back.append(m_loc);
         m_forward.clear();

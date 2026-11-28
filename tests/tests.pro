@@ -12,9 +12,13 @@ SOURCES += \
     tst_konos.cpp \
     ../src/updatemanifest.cpp \
     ../src/versioncmp.cpp \
-    ../src/subtitleparse.cpp
+    ../src/subtitleparse.cpp \
+    ../src/locations.cpp \
+    ../src/librarylocation.cpp
 
 HEADERS += \
     ../src/updatemanifest.h \
     ../src/versioncmp.h \
-    ../src/subtitleparse.h
+    ../src/subtitleparse.h \
+    ../src/locations.h \
+    ../src/librarylocation.h

@@ -10,8 +10,7 @@
 #include <QStringList>
 #include <QTimer>
 
-// Category: a Music view (Songs, Albums…); Group: an album, artist or genre.
-enum class EntryKind { Folder, Video, Audio, Playlist, Stream, Action, Category, Group };
+#include "locations.h"
 
 struct LibraryEntry {
     EntryKind kind = EntryKind::Video;

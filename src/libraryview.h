@@ -129,6 +129,7 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent *) override;
+    void showEvent(QShowEvent *) override;
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
@@ -191,8 +192,13 @@ private:
     QHash<QString, QString> m_sortFor; // non-music lists: "key,desc" per section
 
     QStringList m_queue;
+    QSet<QString> m_queueSet;
     int m_queueCurrent = -1;
     QString m_nowPlaying;
+    QList<QStandardItem *> m_nowPlayingItems;
+    QHash<QString, QList<QStandardItem *>> m_itemsByPath;
+    bool m_dirtyReload = false;
+    bool m_gridUpdatePending = false;
 
     QStandardItemModel *m_model;
     QSortFilterProxyModel *m_proxy;
@@ -202,6 +208,8 @@ private:
     class DetailsHeader *m_detailsHeader = nullptr;
     QString m_remoteQuery;    // Radio / Podcasts: searching online for this
     class QTimer *m_searchTimer = nullptr;
+    class QTimer *m_filterTimer = nullptr;
+    class QTimer *m_queueCountTimer = nullptr;
     class HomePage *m_home = nullptr; // full mode's Home
 
     QWidget *m_header;

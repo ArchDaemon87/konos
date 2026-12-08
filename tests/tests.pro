@@ -10,6 +10,8 @@ INCLUDEPATH += ../src
 
 SOURCES += \
     tst_konos.cpp \
+    ../src/datafile.cpp \
+    ../src/prefs.cpp \
     ../src/updatemanifest.cpp \
     ../src/versioncmp.cpp \
     ../src/subtitleparse.cpp \
@@ -18,6 +20,8 @@ SOURCES += \
     ../src/librarylocation.cpp
 
 HEADERS += \
+    ../src/datafile.h \
+    ../src/prefs.h \
     ../src/updatemanifest.h \
     ../src/versioncmp.h \
     ../src/subtitleparse.h \

@@ -45,6 +45,7 @@ public:
     QStringList recent() const { return m_recent; }
     void addRecent(const QString &location);
     void removeRecent(const QString &location);
+    void removeRecents(const QStringList &locations);
     void clearRecent();
 
     // Resume position (ms) and progress ratio for a location.
@@ -61,6 +62,7 @@ public:
     void deletePlaylist(const QString &name);
     void addToPlaylist(const QString &name, const QStringList &items);
     void removeFromPlaylist(const QString &name, int index);
+    void removeFromPlaylist(const QString &name, const QList<int> &indices);
 
     // Title, artist and cover remembered from playback (for the home page).
     struct Meta {
@@ -131,7 +133,7 @@ private:
     Library();
     void load();
     void pruneMissing(); // positions of deleted files
-    void scheduleSave();
+    void scheduleSave(int delayMs = 800);
     void save() const;
 
     QStringList m_recent;
@@ -185,7 +187,8 @@ private:
     QSet<QString> m_pending;
     QSet<QString> m_failed;
     QSet<QString> m_loading; // being read on a worker thread
-    quint64 m_epoch = 0;     // bumped by forget()/clearCache(): older loads are dropped
+    quint64 m_epoch = 0;     // bumped by clearCache(): older loads are dropped
+    QHash<QString, quint64> m_pathEpoch; // per-path epoch bumped by forget(path)
     int m_running = 0;
     QString m_tool; // "ffmpegthumbnailer", "ffmpeg" or empty
 };

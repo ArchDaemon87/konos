@@ -14,8 +14,11 @@
 #include <vlc/vlc.h>
 
 struct Waveform::Job {
+    Waveform *owner = nullptr;
+    quint64 id = 0;
     QString path;
     std::vector<float> buckets; // loudest sample per 10 ms
+    std::vector<uint8_t> scratch;
     unsigned inBucket = 0;
     float current = 0;
 };
@@ -27,8 +30,14 @@ QSet<QString> &failed()
     return set;
 }
 
-// smem: VLC asks for a buffer, fills it, then hands it back.
-void prerender(void *, uint8_t **buffer, size_t size) { *buffer = static_cast<uint8_t *>(malloc(size)); }
+// smem: VLC asks for a buffer, fills it, then hands it back. Reuse one buffer per job.
+void prerender(void *data, uint8_t **buffer, size_t size)
+{
+    auto *job = static_cast<Waveform::Job *>(data);
+    if (job->scratch.size() < size)
+        job->scratch.resize(size);
+    *buffer = job->scratch.data();
+}
 
 void postrender(void *data, uint8_t *buffer, int channels, int rate, unsigned samples, unsigned bits, size_t,
                 int64_t)
@@ -47,12 +56,12 @@ void postrender(void *data, uint8_t *buffer, int channels, int rate, unsigned sa
             }
         }
     }
-    free(buffer);
 }
 
 void onEnded(const libvlc_event_t *, void *opaque)
 {
-    QMetaObject::invokeMethod(static_cast<Waveform *>(opaque), "jobEnded", Qt::QueuedConnection);
+    auto *job = static_cast<Waveform::Job *>(opaque);
+    QMetaObject::invokeMethod(job->owner, "jobEnded", Qt::QueuedConnection, Q_ARG(quint64, job->id));
 }
 } // namespace
 
@@ -145,6 +154,8 @@ void Waveform::start()
         }
     }
     m_job = new Job;
+    m_job->owner = this;
+    m_job->id = m_nextJobId++;
     m_job->path = m_queue.dequeue();
     libvlc_media_t *media = libvlc_media_new_path(m_vlc, QFile::encodeName(m_job->path).constData());
     if (!media) {
@@ -169,16 +180,16 @@ void Waveform::start()
         return;
     }
     libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-    libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEnded, this);
-    libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEnded, this);
+    libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEnded, m_job);
+    libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEnded, m_job);
     // Videos take longer: the whole file is read for its sound.
     m_timeout.start(Library::isVideoFile(m_job->path) ? 600000 : 60000);
     libvlc_media_player_play(m_mp);
 }
 
-void Waveform::jobEnded()
+void Waveform::jobEnded(quint64 jobId)
 {
-    if (m_job)
+    if (m_job && m_job->id == jobId)
         finish(true);
 }
 
@@ -187,8 +198,8 @@ void Waveform::finish(bool ok)
     m_timeout.stop();
     if (m_mp) {
         libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-        libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEnded, this);
-        libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEnded, this);
+        libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEnded, m_job);
+        libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEnded, m_job);
         libvlc_media_player_stop(m_mp); // joins the decoder, so the job is ours again
         libvlc_media_player_release(m_mp);
         m_mp = nullptr;

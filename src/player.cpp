@@ -17,7 +17,30 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <vlc/vlc.h>
+
+Player::FrameBuffer::~FrameBuffer()
+{
+    if (data)
+        ::operator delete(data, std::align_val_t{32});
+}
+
+void Player::FrameBuffer::allocate(size_t n)
+{
+    if (data && bytes == n)
+        return;
+    if (data) {
+        ::operator delete(data, std::align_val_t{32});
+        data = nullptr;
+        bytes = 0;
+    }
+    if (n > 0) {
+        data = static_cast<uchar *>(::operator new(n, std::align_val_t{32}));
+        std::memset(data, 0, n);
+        bytes = n;
+    }
+}
 #include <vlc/libvlc_dialog.h>
 
 // ---------------------------------------------------------------------------
@@ -170,10 +193,28 @@ QStringList Player::instanceArgs() const
 void Player::createInstance()
 {
     // VLC 3's HTTP access reads the proxy from the environment, like curl.
+    // Avoid touching process environment unless the value actually changed.
+    static const bool hadEnvHttp = qEnvironmentVariableIsSet("http_proxy");
+    static const bool hadEnvHttps = qEnvironmentVariableIsSet("https_proxy");
     static const QByteArray envHttp = qgetenv("http_proxy"), envHttps = qgetenv("https_proxy");
+    static QByteArray appliedProxy = QByteArrayLiteral("\x01"); // sentinel: unset
     const QByteArray proxy = prefs().string("network/proxy").trimmed().toUtf8();
-    qputenv("http_proxy", proxy.isEmpty() ? envHttp : proxy);
-    qputenv("https_proxy", proxy.isEmpty() ? envHttps : proxy);
+    if (proxy != appliedProxy) {
+        appliedProxy = proxy;
+        if (!proxy.isEmpty()) {
+            qputenv("http_proxy", proxy);
+            qputenv("https_proxy", proxy);
+        } else {
+            if (hadEnvHttp)
+                qputenv("http_proxy", envHttp);
+            else
+                qunsetenv("http_proxy");
+            if (hadEnvHttps)
+                qputenv("https_proxy", envHttps);
+            else
+                qunsetenv("https_proxy");
+        }
+    }
     const QStringList args = instanceArgs();
     QList<QByteArray> storage;
     std::vector<const char *> argv;
@@ -233,9 +274,12 @@ void Player::createInstance()
 
 void Player::destroyInstance()
 {
+    m_eventGen.fetch_add(1, std::memory_order_release);
+    bool hadRenderer = false;
     if (m_renderer) { // it belongs to this instance
         libvlc_renderer_item_release(m_renderer);
         m_renderer = nullptr;
+        hadRenderer = !m_rendererName.isEmpty();
         m_rendererName.clear();
     }
     if (m_mp) {
@@ -243,15 +287,21 @@ void Player::destroyInstance()
         libvlc_media_player_release(m_mp);
         m_mp = nullptr;
     }
+    setVmemMedia(nullptr);
     if (m_media) {
+        detachMediaEvents(m_media);
+        libvlc_media_parse_stop(m_media);
         libvlc_media_release(m_media);
         m_media = nullptr;
     }
     if (m_vlc) {
+        libvlc_dialog_set_callbacks(m_vlc, nullptr, nullptr);
         libvlc_log_unset(m_vlc);
         libvlc_release(m_vlc);
         m_vlc = nullptr;
     }
+    if (hadRenderer)
+        emit rendererChanged({});
 }
 
 void Player::reinitialize()
@@ -259,10 +309,15 @@ void Player::reinitialize()
     const QString location = m_location;
     const qint64 at = time();
     const bool paused = m_state == Paused;
+    const int savedAudio = audioTrack();
+    const int savedSub = subtitleTrack();
     destroyInstance();
     createInstance();
-    if (!location.isEmpty())
+    if (!location.isEmpty()) {
+        m_pendingAudioTrack = savedAudio;
+        m_pendingSubTrack = savedSub;
         open(location, at, paused);
+    }
 }
 
 void Player::attachEvents()
@@ -286,15 +341,41 @@ void Player::attachMediaEvents(libvlc_media_t *media)
     libvlc_event_attach(em, libvlc_MediaParsedChanged, handleEvent, this);
 }
 
+void Player::detachMediaEvents(libvlc_media_t *media)
+{
+    if (!media)
+        return;
+    libvlc_event_manager_t *em = libvlc_media_event_manager(media);
+    libvlc_event_detach(em, libvlc_MediaMetaChanged, handleEvent, this);
+    libvlc_event_detach(em, libvlc_MediaParsedChanged, handleEvent, this);
+}
+
+void Player::setVmemMedia(libvlc_media_t *media)
+{
+    libvlc_media_t *old = nullptr;
+    if (media)
+        libvlc_media_retain(media);
+    {
+        QMutexLocker lock(&m_vmemMediaMutex);
+        old = m_vmemMedia;
+        m_vmemMedia = media;
+    }
+    if (old)
+        libvlc_media_release(old);
+}
+
 // Called on libVLC threads. Never call back into libVLC here; hop to the GUI thread.
 void Player::handleEvent(const libvlc_event_t *event, void *opaque)
 {
     auto *self = static_cast<Player *>(opaque);
     const int type = event->type;
+    const quint64 gen = self->m_eventGen.load(std::memory_order_acquire);
     switch (type) {
     case libvlc_MediaPlayerTimeChanged: {
         const qint64 t = event->u.media_player_time_changed.new_time;
-        QMetaObject::invokeMethod(self, [self, t] {
+        QMetaObject::invokeMethod(self, [self, gen, t] {
+            if (gen != self->m_eventGen.load(std::memory_order_acquire))
+                return;
             self->m_lastTime = t;
             emit self->timeChanged(t);
         }, Qt::QueuedConnection);
@@ -302,7 +383,9 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
     }
     case libvlc_MediaPlayerLengthChanged: {
         const qint64 l = event->u.media_player_length_changed.new_length;
-        QMetaObject::invokeMethod(self, [self, l] {
+        QMetaObject::invokeMethod(self, [self, gen, l] {
+            if (gen != self->m_eventGen.load(std::memory_order_acquire))
+                return;
             self->m_length = l;
             emit self->lengthChanged(l);
         }, Qt::QueuedConnection);
@@ -320,7 +403,9 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
         break;
     }
 
-    QMetaObject::invokeMethod(self, [self, type] {
+    QMetaObject::invokeMethod(self, [self, gen, type] {
+        if (gen != self->m_eventGen.load(std::memory_order_acquire))
+            return;
         switch (type) {
         case libvlc_MediaPlayerOpening:
             self->setState(Opening);
@@ -354,6 +439,8 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             break;
         }
         case libvlc_MediaPlayerTitleChanged: {
+            if (!self->m_mp)
+                break;
             // DVD menus are their own "title" flagged as a menu.
             libvlc_title_description_t **titles = nullptr;
             const int n = libvlc_media_player_get_full_title_descriptions(self->m_mp, &titles);
@@ -443,11 +530,36 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
 {
     if (!m_mp)
         return;
+    QString mrl = location;
+    int cdTrack = 0;
+    if (location.startsWith("cdda://") && location.contains('#')) {
+        cdTrack = location.section('#', -1).toInt();
+        mrl = location.section('#', 0, 0);
+    }
+
+    const QUrl url(location);
+    const bool isUrl = url.isValid() && url.scheme().size() > 1;
+    libvlc_media_t *nextMedia = nullptr;
+    if (Disc::isDiscLocation(location))
+        nextMedia = libvlc_media_new_location(m_vlc, mrl.toUtf8().constData());
+    else if (isUrl && url.isLocalFile())
+        nextMedia = libvlc_media_new_path(m_vlc, url.toLocalFile().toUtf8().constData());
+    else if (isUrl)
+        nextMedia = libvlc_media_new_location(m_vlc, location.toUtf8().constData());
+    else
+        nextMedia = libvlc_media_new_path(m_vlc, location.toUtf8().constData());
+    if (!nextMedia) {
+        emit errorOccurred(tr("Could not open “%1”.").arg(location));
+        return;
+    }
+
     const bool newItem = location != m_location;
+    m_eventGen.fetch_add(1, std::memory_order_release);
     m_videoEs.store(-1);
     if (newItem) {
         m_slaves.clear();
         m_subDelay = 0;
+        m_subSpeed = 1.0f;
         m_audioDelay = 0;
         m_pendingAudioTrack = m_pendingSubTrack = -2;
         m_forceSoftware = false;
@@ -459,32 +571,15 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     m_artwork.clear();
     m_length = 0;
     m_lastTime = startMs;
-
-    if (m_media)
-        libvlc_media_release(m_media);
-
     m_inMenu = false;
-    QString mrl = location;
-    int cdTrack = 0;
-    if (location.startsWith("cdda://") && location.contains('#')) {
-        cdTrack = location.section('#', -1).toInt();
-        mrl = location.section('#', 0, 0);
-    }
 
-    const QUrl url(location);
-    const bool isUrl = url.isValid() && url.scheme().size() > 1;
-    if (Disc::isDiscLocation(location))
-        m_media = libvlc_media_new_location(m_vlc, mrl.toUtf8().constData());
-    else if (isUrl && url.isLocalFile())
-        m_media = libvlc_media_new_path(m_vlc, url.toLocalFile().toUtf8().constData());
-    else if (isUrl)
-        m_media = libvlc_media_new_location(m_vlc, location.toUtf8().constData());
-    else
-        m_media = libvlc_media_new_path(m_vlc, location.toUtf8().constData());
-    if (!m_media) {
-        emit errorOccurred(tr("Could not open “%1”.").arg(location));
-        return;
+    if (m_media) {
+        detachMediaEvents(m_media);
+        libvlc_media_parse_stop(m_media);
+        libvlc_media_release(m_media);
     }
+    m_media = nextMedia;
+    setVmemMedia(m_media);
     for (const QString &o : m_mediaOptions.value(location))
         libvlc_media_add_option(m_media, o.toUtf8().constData());
 
@@ -523,8 +618,10 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_recordPath = prefs().string("record/dir") + "/" +
                        QFileInfo(title()).completeBaseName() + " " +
                        QDateTime::currentDateTime().toString("yyyy-MM-dd hh.mm.ss") + ".ts";
-        QString sout = QString(":sout=#duplicate{dst=display,dst=std{access=file,mux=ts,dst='%1'}}")
-                           .arg(QString(m_recordPath).replace("'", "\\'"));
+        QString escaped = m_recordPath;
+        escaped.replace('\\', "\\\\").replace('\'', "\\'").replace('}', "\\}");
+        const QString sout = QString(":sout=#duplicate{dst=display,dst=std{access=file,mux=ts,dst='%1'}}")
+                                 .arg(escaped);
         libvlc_media_add_option(m_media, sout.toUtf8().constData());
         libvlc_media_add_option(m_media, ":sout-keep");
     }
@@ -547,6 +644,8 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
 
 void Player::restoreSessionState()
 {
+    if (!m_mp)
+        return;
     libvlc_audio_set_volume(m_mp, m_volume);
     libvlc_audio_set_mute(m_mp, m_muted);
     libvlc_media_player_set_rate(m_mp, m_rate);
@@ -554,6 +653,8 @@ void Player::restoreSessionState()
         libvlc_audio_set_delay(m_mp, m_audioDelay * 1000);
     if (m_subDelay)
         libvlc_video_set_spu_delay(m_mp, m_subDelay * 1000);
+    if (std::abs(m_subSpeed - 1.0f) > 0.001f)
+        setSubtitleSpeed(m_subSpeed);
     if (m_pendingAudioTrack != -2) {
         libvlc_audio_set_track(m_mp, m_pendingAudioTrack);
         m_pendingAudioTrack = -2;
@@ -648,6 +749,7 @@ void Player::stop()
 {
     if (!m_mp)
         return;
+    m_eventGen.fetch_add(1, std::memory_order_release);
     libvlc_media_player_stop(m_mp);
     setState(Stopped);
 }
@@ -675,13 +777,16 @@ void Player::seek(qint64 ms)
     if (!m_mp)
         return;
     if (m_state == Ended || m_state == Stopped) {
-        open(m_location, ms);
+        if (!m_location.isEmpty())
+            open(m_location, qMax<qint64>(0, ms));
         return;
     }
-    ms = qBound<qint64>(0, ms, m_length > 0 ? m_length - 250 : ms);
+    const qint64 maxMs = m_length > 250 ? m_length - 250 : m_length > 0 ? m_length - 1 : qMax<qint64>(0, ms);
+    ms = qBound<qint64>(0, ms, maxMs);
     libvlc_media_player_set_time(m_mp, ms);
     m_lastTime = ms;
     emit timeChanged(ms);
+    emit seeked(ms);
 }
 
 void Player::seekRelative(qint64 deltaMs)
@@ -1369,7 +1474,7 @@ libvlc_instance_t *Player::parserInstance()
 QList<QPair<QString, QString>> Player::filterModules(bool audio)
 {
     QList<QPair<QString, QString>> out;
-    libvlc_instance_t *vlc = libvlc_new(0, nullptr);
+    libvlc_instance_t *vlc = parserInstance();
     if (!vlc)
         return out;
     libvlc_module_description_t *list = audio ? libvlc_audio_filter_list_get(vlc) : libvlc_video_filter_list_get(vlc);
@@ -1378,7 +1483,6 @@ QList<QPair<QString, QString>> Player::filterModules(bool audio)
                     QString::fromUtf8(m->psz_longname ? m->psz_longname : "")});
     if (list)
         libvlc_module_description_list_release(list);
-    libvlc_release(vlc);
     return out;
 }
 
@@ -1407,8 +1511,18 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
     memcpy(chroma, "I420", 4);
 
     // VLC passes the padded buffer size here; use the track's visible size.
+    // Never call libvlc_media_player_get_media() here: stop() holds the same
+    // player lock while waiting for this vout thread to finish (AB-BA deadlock).
     unsigned w = *width, h = *height, dw = 0, dh = 0;
-    if (libvlc_media_t *media = libvlc_media_player_get_media(self->m_mp)) {
+    libvlc_media_t *media = nullptr;
+    {
+        QMutexLocker lock(&self->m_vmemMediaMutex);
+        if (self->m_vmemMedia) {
+            media = self->m_vmemMedia;
+            libvlc_media_retain(media);
+        }
+    }
+    if (media) {
         libvlc_media_track_t **tracks = nullptr;
         const unsigned n = libvlc_media_tracks_get(media, &tracks);
         const int current = self->m_videoEs.load();
@@ -1434,14 +1548,21 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
             libvlc_media_tracks_release(tracks, n);
         libvlc_media_release(media);
     }
-    w = (w + 1) & ~1u;
-    h = (h + 1) & ~1u;
+    w = qMax(2u, (w + 1) & ~1u);
+    h = qMax(2u, (h + 1) & ~1u);
     if (!dw || !dh) {
         dw = w;
         dh = h;
     }
+    // Report the chosen dimensions back to libVLC so pitches/lines match *width/*height.
+    *width = w;
+    *height = h;
     const unsigned pitchY = (w + 31) & ~31u;
     const unsigned pitchC = (w / 2 + 31) & ~31u;
+    // Keep every plane's byte offset a multiple of 32 for SIMD/libVLC alignment.
+    const size_t yBytes = (size_t(pitchY) * (h + 16) + 31) & ~size_t(31);
+    const size_t cBytes = (size_t(pitchC) * (h / 2 + 16) + 31) & ~size_t(31);
+    const size_t size = yBytes + 2 * cBytes;
     {
         QMutexLocker lock(&self->m_frameMutex);
         self->m_width = w;
@@ -1450,12 +1571,22 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
         self->m_displayHeight = dh;
         self->m_pitchY = pitchY;
         self->m_pitchC = pitchC;
-        // A little slack below the last line: some converters write aligned blocks.
-        const size_t size = size_t(pitchY) * (h + 16) + 2 * size_t(pitchC) * (h / 2 + 16);
-        for (auto &b : self->m_buffers)
-            b.assign(size, 0);
-        self->m_front = 0;
-        self->m_backWritten = false;
+        for (int i = 0; i < kFrameSlots; ++i) {
+            auto buf = std::make_shared<FrameBuffer>();
+            buf->allocate(size);
+            buf->width = w;
+            buf->height = h;
+            buf->displayWidth = dw;
+            buf->displayHeight = dh;
+            buf->pitchY = pitchY;
+            buf->pitchC = pitchC;
+            buf->bt709 = h >= 720;
+            self->m_slots[i] = std::move(buf);
+            self->m_slotLocked[i] = false;
+        }
+        self->m_frontFrame.reset();
+        self->m_lastUnlocked = -1;
+        self->m_nextSlot = 0;
     }
     pitches[0] = pitchY;
     pitches[1] = pitches[2] = pitchC;
@@ -1463,7 +1594,7 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
     lines[1] = lines[2] = h / 2;
     QMetaObject::invokeMethod(self, [self, dw, dh] { emit self->videoSizeChanged(QSize(int(dw), int(dh))); },
                               Qt::QueuedConnection);
-    return 3;
+    return kFrameSlots - 1;
 }
 
 void Player::vmemCleanup(void *opaque)
@@ -1472,9 +1603,12 @@ void Player::vmemCleanup(void *opaque)
     {
         QMutexLocker lock(&self->m_frameMutex);
         self->m_width = self->m_height = self->m_displayWidth = self->m_displayHeight = 0;
-        self->m_serial = 0;
-        for (auto &b : self->m_buffers)
-            std::vector<uchar>().swap(b);
+        self->m_frontFrame.reset();
+        for (int i = 0; i < kFrameSlots; ++i) {
+            self->m_slots[i].reset();
+            self->m_slotLocked[i] = false;
+        }
+        self->m_lastUnlocked = -1;
     }
     QMetaObject::invokeMethod(self, [self] {
         emit self->videoSizeChanged(QSize());
@@ -1486,25 +1620,81 @@ void *Player::vmemLock(void *opaque, void **planes)
 {
     auto *self = static_cast<Player *>(opaque);
     QMutexLocker lock(&self->m_frameMutex);
-    uchar *base = self->m_buffers[1 - self->m_front].data();
+    int pick = -1;
+    // Prefer a slot that is neither locked by VLC, displayed as front, waiting
+    // for display, nor held by an in-flight GL upload / snapshot.
+    for (int step = 0; step < kFrameSlots; ++step) {
+        const int i = (self->m_nextSlot + step) % kFrameSlots;
+        if (!self->m_slotLocked[i] && i != self->m_lastUnlocked && self->m_slots[i] &&
+            self->m_slots[i] != self->m_frontFrame && self->m_slots[i].use_count() == 1) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick < 0) {
+        for (int step = 0; step < kFrameSlots; ++step) {
+            const int i = (self->m_nextSlot + step) % kFrameSlots;
+            if (!self->m_slotLocked[i] && self->m_slots[i] != self->m_frontFrame) {
+                pick = i;
+                break;
+            }
+        }
+    }
+    if (pick < 0)
+        pick = 0;
+    // If the GUI thread still holds a shared_ptr to this slot's buffer, allocate
+    // a fresh buffer so the decoder never writes over a frame being read.
+    auto &slot = self->m_slots[pick];
+    if (!slot || slot.use_count() > 1) {
+        const size_t yBytes = (size_t(self->m_pitchY) * (self->m_height + 16) + 31) & ~size_t(31);
+        const size_t cBytes = (size_t(self->m_pitchC) * (self->m_height / 2 + 16) + 31) & ~size_t(31);
+        auto fresh = std::make_shared<FrameBuffer>();
+        fresh->allocate(yBytes + 2 * cBytes);
+        fresh->width = self->m_width;
+        fresh->height = self->m_height;
+        fresh->displayWidth = self->m_displayWidth;
+        fresh->displayHeight = self->m_displayHeight;
+        fresh->pitchY = self->m_pitchY;
+        fresh->pitchC = self->m_pitchC;
+        fresh->bt709 = self->m_height >= 720;
+        slot = std::move(fresh);
+    }
+    self->m_slotLocked[pick] = true;
+    self->m_nextSlot = (pick + 1) % kFrameSlots;
+
+    const size_t yBytes = (size_t(self->m_pitchY) * (self->m_height + 16) + 31) & ~size_t(31);
+    const size_t cBytes = (size_t(self->m_pitchC) * (self->m_height / 2 + 16) + 31) & ~size_t(31);
+    uchar *base = slot->data;
     planes[0] = base;
-    planes[1] = base + size_t(self->m_pitchY) * (self->m_height + 16);
-    planes[2] = static_cast<uchar *>(planes[1]) + size_t(self->m_pitchC) * (self->m_height / 2 + 16);
-    self->m_backWritten = true;
-    return nullptr;
+    planes[1] = base + yBytes;
+    planes[2] = base + yBytes + cBytes;
+    return reinterpret_cast<void *>(uintptr_t(pick + 1));
 }
 
-void Player::vmemUnlock(void *, void *, void *const *) {}
-
-void Player::vmemDisplay(void *opaque, void *)
+void Player::vmemUnlock(void *opaque, void *picture, void *const *)
 {
     auto *self = static_cast<Player *>(opaque);
+    const uintptr_t tag = reinterpret_cast<uintptr_t>(picture);
+    if (tag == 0 || tag > kFrameSlots)
+        return;
+    const int idx = int(tag - 1);
+    QMutexLocker lock(&self->m_frameMutex);
+    self->m_slotLocked[idx] = false;
+    self->m_lastUnlocked = idx;
+}
+
+void Player::vmemDisplay(void *opaque, void *picture)
+{
+    auto *self = static_cast<Player *>(opaque);
+    const uintptr_t tag = reinterpret_cast<uintptr_t>(picture);
     {
         QMutexLocker lock(&self->m_frameMutex);
-        if (self->m_backWritten) {
-            self->m_front = 1 - self->m_front;
-            self->m_backWritten = false;
-            ++self->m_serial;
+        const int idx = (tag >= 1 && tag <= kFrameSlots) ? int(tag - 1) : self->m_lastUnlocked;
+        if (idx >= 0 && idx < kFrameSlots && self->m_slots[idx]) {
+            self->m_slots[idx]->serial = ++self->m_serial;
+            self->m_frontFrame = self->m_slots[idx];
+            if (self->m_lastUnlocked == idx)
+                self->m_lastUnlocked = -1;
         }
     }
     // Coalesce: only queue a repaint if the previous one has been handled.
@@ -1518,25 +1708,29 @@ void Player::vmemDisplay(void *opaque, void *)
 
 void Player::withFrame(const std::function<void(const Frame &)> &fn) const
 {
-    QMutexLocker lock(&m_frameMutex);
-    if (m_width == 0 || m_height == 0 || m_buffers[m_front].empty() || m_serial == 0)
+    std::shared_ptr<FrameBuffer> buf;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        buf = m_frontFrame;
+    }
+    if (!buf || !buf->data || buf->width == 0 || buf->height == 0 || buf->serial == 0)
         return;
-    const uchar *base = m_buffers[m_front].data();
-    const uchar *u = base + size_t(m_pitchY) * (m_height + 16);
-    const uchar *v = u + size_t(m_pitchC) * (m_height / 2 + 16);
-    const Frame frame{{base, u, v},
-                      {int(m_pitchY), int(m_pitchC), int(m_pitchC)},
-                      QSize(int(m_width), int(m_height)),
-                      QSize(int(m_displayWidth), int(m_displayHeight)),
-                      m_serial,
-                      m_height >= 720};
+    const size_t yBytes = (size_t(buf->pitchY) * (buf->height + 16) + 31) & ~size_t(31);
+    const size_t cBytes = (size_t(buf->pitchC) * (buf->height / 2 + 16) + 31) & ~size_t(31);
+    const uchar *base = buf->data;
+    const Frame frame{{base, base + yBytes, base + yBytes + cBytes},
+                      {int(buf->pitchY), int(buf->pitchC), int(buf->pitchC)},
+                      QSize(int(buf->width), int(buf->height)),
+                      QSize(int(buf->displayWidth), int(buf->displayHeight)),
+                      buf->serial,
+                      buf->bt709};
     fn(frame);
 }
 
 bool Player::hasFrame() const
 {
     QMutexLocker lock(&m_frameMutex);
-    return m_width > 0 && m_serial > 0;
+    return m_frontFrame && m_frontFrame->width > 0 && m_frontFrame->serial > 0;
 }
 
 QSize Player::videoSize() const

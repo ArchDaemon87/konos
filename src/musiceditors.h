@@ -60,7 +60,7 @@ bool confirmOverwrite(QWidget *parent, const QString &title, const QString &what
 // Puts a cover picture into each song file, replacing any cover there, and
 // refreshes the copy Konos shows so it changes at once. folderCopy also saves
 // it as cover.jpg beside the songs. Returns an error to show, or nothing.
-QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy);
+QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy, bool triggerRescan = true);
 
 // Music → album → right-click → Edit → "Edit Metadata…": edit the album's
 // tags, optionally filled in from a MusicBrainz release (and its cover), and

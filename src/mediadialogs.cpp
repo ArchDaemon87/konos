@@ -31,6 +31,7 @@
 #include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <memory>
 #include <vlc/vlc.h>
 
 using Dialog::button;
@@ -220,9 +221,10 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     for (const Device &d : cameras())
         m_camera->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Camera"), m_camera));
+    const QList<Device> sounds = soundInputs();
     m_cameraSound = dropdown();
     m_cameraSound->addItem(tr("No sound"), QString());
-    for (const Device &d : soundInputs())
+    for (const Device &d : sounds)
         m_cameraSound->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Sound from"), m_cameraSound));
     body()->addWidget(m_cameraBox);
@@ -238,7 +240,7 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     m_soundBox = box(lay);
     m_sound = dropdown();
     m_sound->addItem(tr("Default input"), QString());
-    for (const Device &d : soundInputs())
+    for (const Device &d : sounds)
         m_sound->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Input"), m_sound));
     body()->addWidget(m_soundBox);
@@ -638,9 +640,33 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     updateState();
 }
 
+namespace {
+void onRendererAdded(const libvlc_event_t *e, void *self)
+{
+    std::shared_ptr<libvlc_renderer_item_t> guard(
+        libvlc_renderer_item_hold(e->u.renderer_discoverer_item_added.item), libvlc_renderer_item_release);
+    QMetaObject::invokeMethod(static_cast<StreamOverlay *>(self), [self, guard] {
+        auto *me = static_cast<StreamOverlay *>(self);
+        libvlc_renderer_item_t *item = libvlc_renderer_item_hold(guard.get());
+        me->onRendererFound(item);
+    }, Qt::QueuedConnection);
+}
+
+void onRendererDeleted(const libvlc_event_t *e, void *self)
+{
+    libvlc_renderer_item_t *raw = e->u.renderer_discoverer_item_deleted.item;
+    QMetaObject::invokeMethod(static_cast<StreamOverlay *>(self), [self, raw] {
+        static_cast<StreamOverlay *>(self)->onRendererLost(raw);
+    }, Qt::QueuedConnection);
+}
+} // namespace
+
 StreamOverlay::~StreamOverlay()
 {
     if (m_discoverer) {
+        libvlc_event_manager_t *em = libvlc_renderer_discoverer_event_manager(m_discoverer);
+        libvlc_event_detach(em, libvlc_RendererDiscovererItemAdded, onRendererAdded, this);
+        libvlc_event_detach(em, libvlc_RendererDiscovererItemDeleted, onRendererDeleted, this);
         libvlc_renderer_discoverer_stop(m_discoverer);
         libvlc_renderer_discoverer_release(m_discoverer);
     }
@@ -705,29 +731,39 @@ void StreamOverlay::startHttp()
     updateState();
 }
 
+void StreamOverlay::onRendererFound(libvlc_renderer_item_t *item)
+{
+    m_items << item;
+    m_devices->addItem(QString::fromUtf8(libvlc_renderer_item_name(item)));
+    if (m_devices->currentRow() < 0)
+        m_devices->setCurrentRow(0);
+    updateState();
+}
+
+void StreamOverlay::onRendererLost(libvlc_renderer_item_t *raw)
+{
+    const int row = m_items.indexOf(raw);
+    if (row < 0)
+        return;
+    libvlc_renderer_item_release(m_items.takeAt(row));
+    delete m_devices->takeItem(row);
+    updateState();
+}
+
 void StreamOverlay::discover()
 {
     if (m_discoverer || !m_player->instance())
         return;
-    // Discovery reports from VLC's own thread; hand each item over to ours.
+    // Discovery reports from VLC's own thread; hand each item over to ours
+    // wrapped in a shared_ptr so closing the overlay mid-flight never leaks it.
     m_discoverer = libvlc_renderer_discoverer_new(m_player->instance(), "microdns_renderer");
     if (!m_discoverer) {
         m_status->setText(tr("Finding Chromecasts needs VLC's mDNS plugin (vlc-plugin-mdns)."));
         return;
     }
     libvlc_event_manager_t *em = libvlc_renderer_discoverer_event_manager(m_discoverer);
-    auto added = [](const libvlc_event_t *e, void *self) {
-        libvlc_renderer_item_t *item = libvlc_renderer_item_hold(e->u.renderer_discoverer_item_added.item);
-        QMetaObject::invokeMethod(static_cast<StreamOverlay *>(self), [self, item] {
-            auto *me = static_cast<StreamOverlay *>(self);
-            me->m_items << item;
-            me->m_devices->addItem(QString::fromUtf8(libvlc_renderer_item_name(item)));
-            if (me->m_devices->currentRow() < 0)
-                me->m_devices->setCurrentRow(0);
-            me->updateState();
-        });
-    };
-    libvlc_event_attach(em, libvlc_RendererDiscovererItemAdded, added, this);
+    libvlc_event_attach(em, libvlc_RendererDiscovererItemAdded, onRendererAdded, this);
+    libvlc_event_attach(em, libvlc_RendererDiscovererItemDeleted, onRendererDeleted, this);
     libvlc_renderer_discoverer_start(m_discoverer);
 }
 

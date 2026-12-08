@@ -35,7 +35,7 @@ signals:
     void ready(const QString &path);
 
 private slots:
-    void jobEnded(); // libVLC's end/error event, moved to the UI thread
+    void jobEnded(quint64 jobId); // libVLC's end/error event, moved to the UI thread
 
 private:
     Waveform();
@@ -46,6 +46,7 @@ private:
     libvlc_instance_t *m_vlc = nullptr;
     libvlc_media_player_t *m_mp = nullptr;
     Job *m_job = nullptr;
+    quint64 m_nextJobId = 1;
     QQueue<QString> m_queue;
     QCache<QString, QVector<float>> m_memory;
     QString m_detailPath; // the one detailed outline kept in memory

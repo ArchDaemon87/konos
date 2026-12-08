@@ -24,12 +24,24 @@ QString decodeText(const QByteArray &data)
 
 QString cleanLine(QString t)
 {
-    static const QRegularExpression assTags(R"(\{[^}]*\})"), htmlTags(R"(<[^>]*>)");
-    t.replace(assTags, QString());
-    t.replace(htmlTags, QString());
+    if (t.contains('{')) {
+        static const QRegularExpression assTags(R"(\{[^}]*\})");
+        t.replace(assTags, QString());
+    }
+    if (t.contains('<')) {
+        static const QRegularExpression htmlTags(R"(<[^>]*>)");
+        t.replace(htmlTags, QString());
+    }
     t.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ");
     t.replace('\n', ' ');
     return t.simplified();
+}
+
+bool isAssScript(const QString &text)
+{
+    static const QRegularExpression eventsHeader(R"((?:^|\r?\n)\s*\[Events\]\s*(?:\r?\n|$))",
+                                                 QRegularExpression::CaseInsensitiveOption);
+    return eventsHeader.match(text).hasMatch();
 }
 
 } // namespace
@@ -39,17 +51,19 @@ QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
     const QString text = decodeText(data);
     QList<SubtitleCue> out;
 
-    if (text.contains("[Events]")) {
+    if (isAssScript(text)) {
         // SSA/ASS: "Dialogue: layer,0:00:01.23,0:00:03.45,Style,Name,…,Text"
         static const QRegularExpression time(R"((\d+):(\d\d):(\d\d)[.:](\d\d))");
-        auto ms = [](const QString &s) -> qint64 {
-            const auto m = time.match(s);
+        auto ms = [](QStringView s) -> qint64 {
+            const auto m = time.matchView(s);
             if (!m.hasMatch())
                 return -1;
-            return ((m.captured(1).toLongLong() * 60 + m.captured(2).toInt()) * 60 + m.captured(3).toInt()) * 1000 +
-                   m.captured(4).toInt() * 10;
+            return ((m.capturedView(1).toLongLong() * 60 + m.capturedView(2).toInt()) * 60 +
+                    m.capturedView(3).toInt()) *
+                       1000 +
+                   m.capturedView(4).toInt() * 10;
         };
-        int textField = 9;
+        int startField = 1, endField = 2, textField = 9;
         bool inEvents = false;
         for (const QString &raw : text.split('\n')) {
             const QString line = raw.trimmed();
@@ -61,20 +75,40 @@ QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
                 continue;
             if (line.startsWith("Format:", Qt::CaseInsensitive)) {
                 const QStringList fields = line.mid(7).split(',');
-                for (int i = 0; i < fields.size(); ++i)
-                    if (fields[i].trimmed().compare("Text", Qt::CaseInsensitive) == 0)
+                for (int i = 0; i < fields.size(); ++i) {
+                    const QString f = fields[i].trimmed();
+                    if (f.compare("Start", Qt::CaseInsensitive) == 0)
+                        startField = i;
+                    else if (f.compare("End", Qt::CaseInsensitive) == 0)
+                        endField = i;
+                    else if (f.compare("Text", Qt::CaseInsensitive) == 0)
                         textField = i;
+                }
                 continue;
             }
             if (!line.startsWith("Dialogue:", Qt::CaseInsensitive))
                 continue;
-            const QStringList parts = line.mid(9).split(',');
-            if (parts.size() <= textField)
+            // Split only up to textField commas so dialogue text stays intact.
+            const QString body = line.mid(9);
+            QList<QStringView> parts;
+            parts.reserve(textField + 1);
+            qsizetype pos = 0;
+            for (int f = 0; f < textField; ++f) {
+                const qsizetype comma = body.indexOf(',', pos);
+                if (comma < 0)
+                    break;
+                parts.append(QStringView(body).sliced(pos, comma - pos));
+                pos = comma + 1;
+            }
+            if (parts.size() < textField)
                 continue;
-            const qint64 a = ms(parts[1]), b = ms(parts[2]);
+            parts.append(QStringView(body).sliced(pos));
+            if (startField >= parts.size() || endField >= parts.size() || textField >= parts.size())
+                continue;
+            const qint64 a = ms(parts[startField]), b = ms(parts[endField]);
             if (a < 0 || b <= a)
                 continue;
-            const QString t = cleanLine(parts.mid(textField).join(','));
+            const QString t = cleanLine(parts[textField].toString());
             if (!t.isEmpty())
                 out.append({a, b, t});
         }
@@ -107,6 +141,6 @@ QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
             i = j - 1;
         }
     }
-    std::sort(out.begin(), out.end(), [](const SubtitleCue &a, const SubtitleCue &b) { return a.start < b.start; });
+    std::stable_sort(out.begin(), out.end(), [](const SubtitleCue &a, const SubtitleCue &b) { return a.start < b.start; });
     return out;
 }

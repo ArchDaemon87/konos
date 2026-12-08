@@ -1,15 +1,18 @@
 #include "datafile.h"
 #include "artistimages.h"
 #include "artsources.h"
+#include "netfeeds.h"
 #include "version.h"
 #include "library.h"
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -100,9 +103,7 @@ QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
 
 QNetworkAccessManager *ArtistImages::network()
 {
-    if (!m_net)
-        m_net = new QNetworkAccessManager(this);
-    return m_net;
+    return NetFeeds::network();
 }
 
 bool ArtistImages::hasChoice(const QString &name) const
@@ -112,7 +113,9 @@ bool ArtistImages::hasChoice(const QString &name) const
 
 void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::function<void(const QString &)> done)
 {
-    if (!urlOrFile.startsWith("http")) {
+    const QUrl parsed(urlOrFile);
+    const QString scheme = parsed.scheme().toLower();
+    if (!(parsed.isValid() && (scheme == "http" || scheme == "https") && !parsed.host().isEmpty())) {
         QFile f(urlOrFile);
         if (!f.open(QIODevice::ReadOnly)) {
             done(tr("Couldn't read “%1”.").arg(QFileInfo(urlOrFile).fileName()));
@@ -121,9 +124,20 @@ void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::fu
         store(name, f.readAll(), done);
         return;
     }
-    QNetworkReply *reply = network()->get(request(QUrl(urlOrFile)));
+    QNetworkReply *reply = network()->get(request(parsed));
+    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+        constexpr qint64 kMaxArt = 16 << 20;
+        if (got > kMaxArt || total > kMaxArt) {
+            reply->setProperty("tooBig", true);
+            reply->abort();
+        }
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply, name, done] {
         reply->deleteLater();
+        if (reply->property("tooBig").toBool()) {
+            done(tr("That picture is too large."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             done(tr("Couldn't download the picture (%1).").arg(reply->errorString()));
             return;
@@ -142,8 +156,11 @@ void ArtistImages::store(const QString &name, const QByteArray &data, std::funct
     }
     if (image.width() > 1000 || image.height() > 1000)
         image = image.scaled(1000, 1000, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QByteArray encoded;
+    QBuffer buf(&encoded);
+    buf.open(QIODevice::WriteOnly);
     const QString file = cacheBase(name) + ".user.jpg";
-    if (!image.save(file, "JPG", 90)) {
+    if (!image.save(&buf, "JPG", 90) || !DataFile::write(file, encoded)) {
         done(tr("Couldn't save the picture."));
         return;
     }
@@ -167,15 +184,21 @@ void ArtistImages::next()
 {
     if (m_busy || m_queue.isEmpty())
         return;
-    network();
     m_busy = true;
     const QString name = m_queue.dequeue();
     QUrl url("https://api.deezer.com/search/artist");
     url.setQuery(QUrlQuery{{"q", name}, {"limit", "5"}});
-    QNetworkReply *reply = m_net->get(request(url));
+    QNetworkReply *reply = network()->get(request(url));
+    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+        constexpr qint64 kMaxJson = 2 << 20;
+        if (got > kMaxJson || total > kMaxJson) {
+            reply->setProperty("tooBig", true);
+            reply->abort();
+        }
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply, name] {
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
+        if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
             // Offline or refused: try again next time the list is shown.
             m_queued.remove(name);
             m_busy = false;
@@ -229,10 +252,24 @@ void ArtistImages::fallback(const QString &name, QStringList sources, bool faile
 
 void ArtistImages::fetch(const QString &name, const QString &url)
 {
-    QNetworkReply *img = m_net->get(request(QUrl(url)));
+    const QUrl parsed(url);
+    const QString scheme = parsed.scheme().toLower();
+    if (!(parsed.isValid() && (scheme == "http" || scheme == "https") && !parsed.host().isEmpty())) {
+        done(name, {});
+        return;
+    }
+    QNetworkReply *img = network()->get(request(parsed));
+    connect(img, &QNetworkReply::downloadProgress, img, [img](qint64 got, qint64 total) {
+        constexpr qint64 kMaxArt = 16 << 20;
+        if (got > kMaxArt || total > kMaxArt) {
+            img->setProperty("tooBig", true);
+            img->abort();
+        }
+    });
     connect(img, &QNetworkReply::finished, this, [this, img, name] {
         img->deleteLater();
-        done(name, img->error() == QNetworkReply::NoError ? img->readAll() : QByteArray());
+        const bool ok = !img->property("tooBig").toBool() && img->error() == QNetworkReply::NoError;
+        done(name, ok ? img->readAll() : QByteArray());
     });
 }
 
@@ -240,7 +277,10 @@ void ArtistImages::done(const QString &name, const QByteArray &data)
 {
     const QString base = cacheBase(name);
     QString file;
-    if (!data.isEmpty()) {
+    QByteArray bytes = data;
+    QBuffer probeBuf(&bytes);
+    const bool validImage = !data.isEmpty() && !QImageReader(&probeBuf).format().isEmpty();
+    if (validImage) {
         if (DataFile::write(base + ".jpg", data))
             file = base + ".jpg";
     } else {

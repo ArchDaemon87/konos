@@ -23,7 +23,12 @@ public:
     // Keys: a subtitle file's path, or embeddedKey() for a track inside a video.
     static QString embeddedKey(const QString &video, int index); // index among the video's subtitle streams
     State state(const QString &key);  // starts loading when Unknown
-    QList<Cue> cues(const QString &key) const { return m_cues.value(key); }
+    const QList<Cue> &cues(const QString &key) const
+    {
+        static const QList<Cue> empty;
+        const auto it = m_cues.constFind(key);
+        return it != m_cues.constEnd() ? *it : empty;
+    }
     QString failure(const QString &key) const { return m_failures.value(key); }
 
     static QList<Cue> parse(const QByteArray &data); // SRT, WebVTT or SSA/ASS

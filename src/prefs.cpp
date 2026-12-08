@@ -118,15 +118,24 @@ Prefs &Prefs::instance()
 
 QVariant Prefs::get(const QString &key) const
 {
-    QSettings s;
-    return s.value(key, defaults().value(key));
+    if (const auto it = m_cache.constFind(key); it != m_cache.cend())
+        return *it;
+    const QVariant v = m_settings.value(key, defaults().value(key));
+    m_cache.insert(key, v);
+    return v;
 }
 
 void Prefs::set(const QString &key, const QVariant &value)
 {
-    QSettings s;
-    if (s.value(key, defaults().value(key)) == value)
+    if (get(key) == value)
         return;
-    s.setValue(key, value);
+    m_cache.insert(key, value);
+    m_settings.setValue(key, value);
     emit changed(key);
+}
+
+void Prefs::reload()
+{
+    m_settings.sync();
+    m_cache.clear();
 }

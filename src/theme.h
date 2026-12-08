@@ -85,8 +85,12 @@ private:
     Theme();
     bool omarchyActive() const;
     void loadOmarchy();
+    void updateAccentCache();
     int m_accent = 0;
     Mode m_mode = Dark;
+    QColor m_cachedAccent;
+    QColor m_cachedAccentFill;
+    QColor m_cachedOnAccent;
     Palette m_dark;
     Palette m_light;
 

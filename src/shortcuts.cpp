@@ -83,27 +83,46 @@ const Shortcuts::Def *Shortcuts::def(const QString &id) const
     return nullptr;
 }
 
+void Shortcuts::ensureLoaded() const
+{
+    if (m_loaded)
+        return;
+    m_loaded = true;
+    m_cache.clear();
+    QSettings s;
+    for (const Def &d : m_defs) {
+        const QString key = "keys/" + d.id;
+        if (!s.contains(key)) {
+            m_cache.insert(d.id, d.defaults);
+            continue;
+        }
+        QList<QKeySequence> out;
+        for (const QString &k : s.value(key).toStringList())
+            if (!k.isEmpty())
+                out << QKeySequence::fromString(k, QKeySequence::PortableText);
+        m_cache.insert(d.id, out);
+    }
+}
+
+void Shortcuts::reload()
+{
+    m_loaded = false;
+    m_cache.clear();
+}
+
 QList<QKeySequence> Shortcuts::keys(const QString &id) const
 {
-    QSettings s;
-    const QString key = "keys/" + id;
-    if (!s.contains(key)) {
-        const Def *d = def(id);
-        return d ? d->defaults : QList<QKeySequence>{};
-    }
-    QList<QKeySequence> out;
-    for (const QString &k : s.value(key).toStringList())
-        if (!k.isEmpty())
-            out << QKeySequence::fromString(k, QKeySequence::PortableText);
-    return out;
+    ensureLoaded();
+    if (const auto it = m_cache.constFind(id); it != m_cache.cend())
+        return *it;
+    const Def *d = def(id);
+    return d ? d->defaults : QList<QKeySequence>{};
 }
 
 Shortcuts::KeyMap Shortcuts::all() const
 {
-    KeyMap m;
-    for (const Def &d : m_defs)
-        m.insert(d.id, keys(d.id));
-    return m;
+    ensureLoaded();
+    return m_cache;
 }
 
 Shortcuts::KeyMap Shortcuts::defaults() const
@@ -129,6 +148,7 @@ void Shortcuts::setAll(const KeyMap &keys)
             text << seq.toString(QKeySequence::PortableText);
         s.setValue("keys/" + d.id, text.isEmpty() ? QStringList{QString()} : text);
     }
+    reload();
     emit changed();
 }
 

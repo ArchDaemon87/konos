@@ -5,6 +5,7 @@
 #include "theme.h"
 #include "widgets.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -50,8 +51,12 @@ void Profiles::setNames(const QStringList &names)
 
 QString Profiles::fileFor(const QString &name) const
 {
+    static const QRegularExpression unsafe("[^\\w\\- ]");
     QString safe = name;
-    safe.replace(QRegularExpression("[^\\w\\- ]"), "_");
+    safe.replace(unsafe, "_");
+    // Avoid collisions between names that sanitize identically (e.g. "Rock/Pop" vs "Rock:Pop").
+    if (safe != name)
+        safe += '-' + QString::fromLatin1(QCryptographicHash::hash(name.toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
     return QFileInfo(QSettings().fileName()).path() + "/profiles/" + safe + ".conf";
 }
 
@@ -95,6 +100,8 @@ void Profiles::switchTo(const QString &name)
     // A profile used for the first time starts as a copy of the settings in use.
     main.setValue("profiles/current", name);
     main.sync();
+    prefs().reload();
+    Shortcuts::instance().reload();
 
     // Tell everything that reads these settings.
     for (const QString &key : changedKeys)

@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QObject>
+#include <QTimer>
 #include <QVector>
 
 // Every audio/video effect parameter the UI exposes. Shared between the quick
@@ -112,8 +113,9 @@ signals:
     void changed(Effects::Group group, bool live = true);
 
 private:
-    Effects() = default;
+    Effects();
     EffectsData m_data;
+    QTimer m_saveTimer;
 };
 
 inline Effects &fx() { return Effects::instance(); }

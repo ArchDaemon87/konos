@@ -562,17 +562,18 @@ void MainWindow::runDevScript()
             else if (cmd == "player")
                 showPlayer();
             else if (cmd == "quick")
-                m_quick->openAt(m_controls->settingsButton(), QuickSettings::Tab(arg.toInt()));
+                quick()->openAt(m_controls->settingsButton(), QuickSettings::Tab(arg.toInt()));
             else if (cmd == "quickscroll") { // quickscroll:px (the open quick-settings page)
-                for (auto *area : m_quick->findChildren<QScrollArea *>())
+                for (auto *area : quick()->findChildren<QScrollArea *>())
                     if (area->isVisible())
                         area->verticalScrollBar()->setValue(arg.toInt());
-            } else if (cmd == "closequick")
-                m_quick->hide();
-            else if (cmd == "settings")
-                m_settings->open(SettingsOverlay::Page(arg.toInt()));
+            } else if (cmd == "closequick") {
+                if (m_quick)
+                    m_quick->hide();
+            } else if (cmd == "settings")
+                settings()->open(SettingsOverlay::Page(arg.toInt()));
             else if (cmd == "pageshot") { // pageshot:path (the whole settings page showing, not just what fits)
-                for (QScrollArea *sa : m_settings->findChildren<QScrollArea *>())
+                for (QScrollArea *sa : settings()->findChildren<QScrollArea *>())
                     if (sa->isVisible() && sa->widget())
                         sa->widget()->grab().save(arg);
             }
@@ -687,8 +688,10 @@ void MainWindow::runDevScript()
             }
             else if (cmd == "saveplaylist") // saveplaylist:path (.m3u8 or .xspf)
                 qInfo("saveplaylist %d", writePlaylist(arg));
-            else if (cmd == "closesettings")
-                m_settings->dismiss();
+            else if (cmd == "closesettings") {
+                if (m_settings)
+                    m_settings->dismiss();
+            }
             else if (cmd == "menu" || cmd == "ctxmenu") { // menu: the title bar's; ctxmenu: right-click
                 // Render the menu offscreen (Wayland won't map unsolicited popups).
                 QMenu *menu = cmd == "menu" ? buildMainMenu() : buildContextMenu();
@@ -713,16 +716,16 @@ void MainWindow::runDevScript()
                     qInfo("ossignin: %s", error.isEmpty() ? "ok" : qPrintable(error));
                 });
             else if (cmd == "subs")
-                m_subtitles->open(SubtitleOverlay::Source(arg.toInt())); // subs:1 OpenSubtitles
+                subtitles()->open(SubtitleOverlay::Source(arg.toInt())); // subs:1 OpenSubtitles
             else if (cmd == "subsapply") {
-                for (auto *b : m_subtitles->findChildren<QPushButton *>())
+                for (auto *b : subtitles()->findChildren<QPushButton *>())
                     if (b->property("role") == "accent")
                         b->click();
             } else if (cmd == "subshot") {
-                m_subtitles->grab().save(arg);
+                subtitles()->grab().save(arg);
             }
             else if (cmd == "subscope") {
-                if (auto *d = m_subtitles->findChildren<Dropdown *>().value(0))
+                if (auto *d = subtitles()->findChildren<Dropdown *>().value(0))
                     d->setCurrentIndex(arg.toInt());
             }
             else if (cmd == "open")
@@ -836,7 +839,7 @@ void MainWindow::runDevScript()
                             painter.drawPixmap(child->mapTo(this, QPoint(0, 0)), child->grab());
                     for (QWidget *side : {static_cast<QWidget *>(m_side), static_cast<QWidget *>(m_panel),
                                           static_cast<QWidget *>(m_quick)})
-                        if (side->isVisible())
+                        if (side && side->isVisible())
                             painter.drawPixmap(side->mapTo(this, QPoint(0, 0)), side->grab());
                 }
                 pm.save(arg);

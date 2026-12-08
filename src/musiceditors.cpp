@@ -10,6 +10,7 @@
 #include "version.h"
 #include "widgets.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QDateTime>
 #include <QDebug>
@@ -30,7 +31,8 @@
 #include <QImage>
 #include <QSet>
 #include <QSharedPointer>
-#include <QNetworkAccessManager>
+#include <QStandardPaths>
+#include <QThreadPool>
 #include <QNetworkReply>
 #include <QPainter>
 #include <QPushButton>
@@ -319,17 +321,26 @@ bool confirmOverwrite(QWidget *parent, const QString &title, const QString &what
     return box.clickedButton() == go;
 }
 
-QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy)
+QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy, bool triggerRescan)
 {
     QImage picture;
     if (!picture.loadFromData(image))
         return QObject::tr("That isn't a picture Konos can read.");
-    // JPEG and PNG go in as they are; anything else becomes a JPEG.
-    QByteArray data = image, mime = "image/jpeg";
-    if (image.startsWith("\x89PNG")) {
+    // Cap embedded artwork at 1200x1200 so multi-megapixel art doesn't bloat every track.
+    constexpr int kMaxCoverDim = 1200;
+    bool rescaled = false;
+    if (picture.width() > kMaxCoverDim || picture.height() > kMaxCoverDim) {
+        picture = picture.scaled(kMaxCoverDim, kMaxCoverDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        rescaled = true;
+    }
+    // JPEG and PNG go in as they are unless rescaled; anything else becomes a JPEG.
+    QByteArray data, mime = "image/jpeg";
+    if (!rescaled && image.startsWith("\x89PNG")) {
+        data = image;
         mime = "image/png";
-    } else if (!image.startsWith("\xFF\xD8")) {
-        data.clear();
+    } else if (!rescaled && image.startsWith("\xFF\xD8")) {
+        data = image;
+    } else {
         QBuffer buffer(&data);
         buffer.open(QIODevice::WriteOnly);
         picture.save(&buffer, "JPEG", 92);
@@ -342,6 +353,8 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
         picture.save(&buffer, "JPEG", 92);
     }
 
+    const QString vlcCacheRoot =
+        QDir::cleanPath(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/vlc/art") + "/";
     QStringList failed;
     QSet<QString> copies, folders;
     for (const QString &path : tracks) {
@@ -354,10 +367,10 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
         if (file.isNull() || !file.setComplexProperties("PICTURE", {cover}) || !file.save())
             failed << QFileInfo(path).fileName();
         // What Konos shows is VLC's copy of the cover (in its cache), which
-        // VLC wouldn't read again: replace that too.
+        // VLC wouldn't read again: replace that too (strictly inside VLC's cache dir).
         for (const QString &art : {library().meta(path).art,
                                    musicIndex().track(path) ? musicIndex().track(path)->art : QString()})
-            if (art.contains("/vlc/art/"))
+            if (!art.isEmpty() && QDir::cleanPath(art).startsWith(vlcCacheRoot))
                 copies.insert(art);
         folders.insert(QFileInfo(path).absolutePath());
     }
@@ -370,7 +383,8 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
         Thumbnailer::instance().forget(p);
     for (const QString &dir : folders)
         Thumbnailer::instance().forget(dir);
-    musicIndex().rescan();
+    if (triggerRescan)
+        musicIndex().rescan();
     if (failed.isEmpty())
         return {};
     return QObject::tr("Couldn't write the cover into %1. Check the files aren't read-only.").arg(failed.join(", "));
@@ -834,69 +848,98 @@ void AlbumEditorOverlay::save()
                           int(m_tracks.size())))
         return;
     m_save->setEnabled(false);
-    QStringList failed;
+    m_status->setText(tr("Writing tags…"));
+
+    // Snapshot all edited rows so TagLib file I/O runs off the UI thread.
+    struct TrackEdit {
+        QString path, trackNo, title, artist;
+    };
+    QList<TrackEdit> edits;
     const int rows = m_table->topLevelItemCount();
+    edits.reserve(rows);
     for (int i = 0; i < rows; ++i) {
         const QTreeWidgetItem *item = m_table->topLevelItem(i);
-        const QString path = item->data(3, Qt::UserRole).toString(); // the file now in this place
-        TagLib::FileRef file(QFile::encodeName(path).constData());
-        if (file.isNull() || !file.tag()) {
-            failed << QFileInfo(path).fileName();
-            continue;
-        }
-        TagLib::PropertyMap props = file.properties();
-        auto put = [&props](const char *key, const QString &value) {
-            if (value.trimmed().isEmpty())
-                props.erase(key);
-            else
-                props.replace(key, TagLib::StringList(tl(value.trimmed())));
-        };
-        put("TITLE", item->text(1));
-        put("ARTIST", item->text(2));
-        put("TRACKNUMBER", item->text(0));
-        // A field the songs differ on stays as each song has it, unless filled in.
-        auto putShared = [&](const char *key, QLineEdit *f) {
-            if (!m_mixed.contains(f) || !f->text().trimmed().isEmpty())
-                put(key, f->text());
-        };
-        putShared("ALBUM", m_album);
-        putShared("ALBUMARTIST", m_albumArtist);
-        putShared("DATE", m_year);
-        putShared("GENRE", m_genre);
-        if (!m_releaseId.isEmpty())
-            put("MUSICBRAINZ_ALBUMID", m_releaseId);
-        file.setProperties(props);
-        if (!file.save())
-            failed << QFileInfo(path).fileName();
+        edits.append({item->data(3, Qt::UserRole).toString(), item->text(0), item->text(1), item->text(2)});
     }
-
-    auto finish = [this, failed] {
-        musicIndex().rescan(); // the files changed, so they're read again
-        if (failed.isEmpty()) {
-            dismiss();
-            return;
-        }
-        m_save->setEnabled(true);
-        m_status->setText(tr("Couldn't write to %1. Check the files aren't read-only.").arg(failed.join(", ")));
+    struct SharedField {
+        const char *key;
+        QString value;
+        bool apply;
     };
-    if (!m_embedCover->isChecked() || m_releaseId.isEmpty()) {
-        finish();
-        return;
-    }
-    m_status->setText(tr("Downloading the cover…"));
+    const QList<SharedField> shared = {
+        {"ALBUM", m_album->text(), !m_mixed.contains(m_album) || !m_album->text().trimmed().isEmpty()},
+        {"ALBUMARTIST", m_albumArtist->text(), !m_mixed.contains(m_albumArtist) || !m_albumArtist->text().trimmed().isEmpty()},
+        {"DATE", m_year->text(), !m_mixed.contains(m_year) || !m_year->text().trimmed().isEmpty()},
+        {"GENRE", m_genre->text(), !m_mixed.contains(m_genre) || !m_genre->text().trimmed().isEmpty()},
+    };
+    const QString releaseId = m_releaseId;
+    const bool wantCover = m_embedCover->isChecked() && !releaseId.isEmpty();
+    const QStringList tracks = m_tracks;
     QPointer<AlbumEditorOverlay> self(this);
-    ArtSources::download(this, "https://coverartarchive.org/release/" + m_releaseId + "/front",
-                  [self, finish, tracks = m_tracks](const QByteArray &image, QString error) mutable {
-        if (!self)
-            return;
-        if (error.isEmpty())
-            error = embedAlbumArt(tracks, image, false);
-        if (!error.isEmpty()) {
-            self->m_save->setEnabled(true);
-            self->m_status->setText(error);
-            return;
+
+    QThreadPool::globalInstance()->start([self, edits, shared, releaseId, wantCover, tracks] {
+        QStringList failed;
+        for (const TrackEdit &e : edits) {
+            TagLib::FileRef file(QFile::encodeName(e.path).constData());
+            if (file.isNull() || !file.tag()) {
+                failed << QFileInfo(e.path).fileName();
+                continue;
+            }
+            TagLib::PropertyMap props = file.properties();
+            auto put = [&props](const char *key, const QString &value) {
+                if (value.trimmed().isEmpty())
+                    props.erase(key);
+                else
+                    props.replace(key, TagLib::StringList(tl(value.trimmed())));
+            };
+            put("TITLE", e.title);
+            put("ARTIST", e.artist);
+            put("TRACKNUMBER", e.trackNo);
+            for (const SharedField &sf : shared)
+                if (sf.apply)
+                    put(sf.key, sf.value);
+            if (!releaseId.isEmpty())
+                put("MUSICBRAINZ_ALBUMID", releaseId);
+            file.setProperties(props);
+            if (!file.save())
+                failed << QFileInfo(e.path).fileName();
         }
-        finish();
+        QMetaObject::invokeMethod(qApp, [self, failed, wantCover, releaseId, tracks] {
+            if (!self) {
+                musicIndex().rescan();
+                return;
+            }
+            auto finish = [self, failed] {
+                musicIndex().rescan(); // the files changed, so they're read again
+                if (!self)
+                    return;
+                if (failed.isEmpty()) {
+                    self->dismiss();
+                    return;
+                }
+                self->m_save->setEnabled(true);
+                self->m_status->setText(
+                    tr("Couldn't write to %1. Check the files aren't read-only.").arg(failed.join(", ")));
+            };
+            if (!wantCover) {
+                finish();
+                return;
+            }
+            self->m_status->setText(tr("Downloading the cover…"));
+            ArtSources::download(self, "https://coverartarchive.org/release/" + releaseId + "/front",
+                                 [self, finish, tracks](const QByteArray &image, QString error) mutable {
+                if (!self)
+                    return;
+                if (error.isEmpty())
+                    error = embedAlbumArt(tracks, image, false, false);
+                if (!error.isEmpty()) {
+                    self->m_save->setEnabled(true);
+                    self->m_status->setText(error);
+                    return;
+                }
+                finish();
+            });
+        }, Qt::QueuedConnection);
     });
 }
 

@@ -26,6 +26,7 @@ protected:
     void hideEvent(QHideEvent *) override;
 
 private:
+    void updateTick();
     qint64 now() const; // playback time, smoothed between player updates
     QRectF lane() const;
     QRectF resetRect() const;
@@ -33,6 +34,7 @@ private:
     Player *m_player;
     QString m_key;    // SubtitleCues key of the selected track, empty for none
     QString m_status; // shown when there are no cues to draw
+    QVector<float> m_wave; // cached detailed waveform for current media
     qint64 m_span = 20000; // ms across the strip
     qint64 m_time = 0;
     QElapsedTimer m_since; // since m_time was reported

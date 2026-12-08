@@ -7,6 +7,8 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QTimer>
+#include <memory>
 
 SubtitleCues &SubtitleCues::instance()
 {
@@ -75,9 +77,11 @@ QString SubtitleCues::plainFile(const QString &key)
             .arg(ms / 1000 % 60, 2, 10, QChar('0'))
             .arg(ms % 1000, 3, 10, QChar('0'));
     };
+    const QList<Cue> cues = m_cues.value(key);
     QString out;
+    out.reserve(cues.size() * 64);
     int n = 0;
-    for (const Cue &c : m_cues.value(key))
+    for (const Cue &c : cues)
         out += QString("%1\n%2 --> %3\n%4\n\n").arg(++n).arg(stamp(c.start), stamp(c.end), c.text);
     return DataFile::write(path, out.toUtf8()) ? path : QString();
 }
@@ -112,21 +116,50 @@ void SubtitleCues::extract(const QString &key)
     m_loading.insert(key);
     auto *proc = new QProcess(this);
     proc->setProgram(ffmpeg);
-    proc->setArguments({"-nostdin", "-v", "error", "-i", video, "-map", QString("0:s:%1").arg(index), "-f", "srt",
-                        "-"});
-    connect(proc, &QProcess::finished, this, [this, proc, key, cached] {
+    proc->setArguments({"-nostdin", "-v", "error", "-i", "file:" + video, "-map", QString("0:s:%1").arg(index), "-f",
+                        "srt", "-"});
+    auto done = std::make_shared<bool>(false);
+    auto buffer = std::make_shared<QByteArray>();
+    auto *timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    timeout->setInterval(60000);
+    auto settle = [this, proc, key, cached, done, timeout, buffer](bool ok) {
+        if (*done)
+            return;
+        *done = true;
+        timeout->stop();
         m_loading.remove(key);
-        const QByteArray out = proc->readAllStandardOutput();
-        const QList<Cue> cues = proc->exitStatus() == QProcess::NormalExit ? parse(out) : QList<Cue>();
+        const QList<Cue> cues = ok ? parse(*buffer) : QList<Cue>();
         if (cues.isEmpty()) {
             m_failures.insert(key, tr("No timing available for this track (it may be picture-based)."));
         } else {
             m_cues.insert(key, cues);
             QDir().mkpath(QFileInfo(cached).absolutePath());
-            DataFile::write(cached, out);
+            DataFile::write(cached, *buffer);
         }
         proc->deleteLater();
         emit ready(key);
+    };
+    connect(proc, &QProcess::readyReadStandardOutput, proc, [proc, buffer, settle] {
+        constexpr qsizetype kMaxBytes = 20 * 1024 * 1024;
+        buffer->append(proc->readAllStandardOutput());
+        if (buffer->size() > kMaxBytes) {
+            proc->kill();
+            settle(false);
+        }
     });
+    connect(timeout, &QTimer::timeout, proc, [proc, settle] {
+        proc->kill();
+        settle(false);
+    });
+    connect(proc, &QProcess::errorOccurred, this, [settle](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            settle(false);
+    });
+    connect(proc, &QProcess::finished, this, [proc, buffer, settle](int code, QProcess::ExitStatus status) {
+        buffer->append(proc->readAllStandardOutput());
+        settle(code == 0 && status == QProcess::NormalExit);
+    });
+    timeout->start();
     proc->start();
 }

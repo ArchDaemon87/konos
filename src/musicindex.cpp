@@ -6,6 +6,7 @@
 #include "prefs.h"
 
 #include <QCollator>
+#include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -143,6 +144,14 @@ MusicIndex::MusicIndex()
     m_save.setSingleShot(true);
     m_save.setInterval(2000);
     connect(&m_save, &QTimer::timeout, this, &MusicIndex::save);
+    if (QCoreApplication::instance()) {
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            if (m_save.isActive()) {
+                m_save.stop();
+                save();
+            }
+        });
+    }
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         if (key == "library/musicFolders" && m_loaded)
             rescan();
@@ -231,15 +240,36 @@ void MusicIndex::rescan()
     m_scanning = true;
     m_notify.start();
     // Walking a big collection takes a moment; do it off the UI thread.
+    // Track visited canonical directories so symlink loops can never hang or OOM.
     const QStringList roots = musicRoots();
     QThread *walker = QThread::create([this, roots] {
         QHash<QString, qint64> files;
+        QSet<QString> visitedDirs;
+        QQueue<QString> pendingDirs;
         for (const QString &root : roots) {
-            QDirIterator it(root, QDir::Files | QDir::Readable, QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
-            while (it.hasNext()) {
-                const QString p = it.next();
-                if (Library::isAudioFile(p) && !files.contains(p))
-                    files.insert(p, it.fileInfo().lastModified().toSecsSinceEpoch());
+            const QString canon = QFileInfo(root).canonicalFilePath();
+            if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
+                visitedDirs.insert(canon);
+                pendingDirs.enqueue(root);
+            }
+        }
+        while (!pendingDirs.isEmpty()) {
+            const QString dirPath = pendingDirs.dequeue();
+            QDir dir(dirPath);
+            const QFileInfoList entries =
+                dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable);
+            for (const QFileInfo &fi : entries) {
+                if (fi.isDir()) {
+                    const QString canon = fi.canonicalFilePath();
+                    if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
+                        visitedDirs.insert(canon);
+                        pendingDirs.enqueue(fi.absoluteFilePath());
+                    }
+                } else {
+                    const QString p = fi.absoluteFilePath();
+                    if (Library::isAudioFile(p) && !files.contains(p))
+                        files.insert(p, fi.lastModified().toSecsSinceEpoch());
+                }
             }
         }
         QMetaObject::invokeMethod(this, [this, files] { scanned(files); }, Qt::QueuedConnection);
@@ -283,6 +313,7 @@ static void onParsed(const libvlc_event_t *event, void *opaque)
         return;
     auto *self = static_cast<MusicIndex *>(opaque);
     auto *media = static_cast<libvlc_media_t *>(event->p_obj);
+    libvlc_media_retain(media);
     QMetaObject::invokeMethod(self, "onParsedQueued", Qt::QueuedConnection, Q_ARG(void *, media));
 }
 
@@ -322,8 +353,10 @@ void MusicIndex::onParsedQueued(void *media)
 
 void MusicIndex::parsed(libvlc_media_t *media)
 {
-    if (!m_parsing.contains(media))
+    if (!m_parsing.contains(media)) {
+        libvlc_media_release(media); // release the retain from onParsed
         return;
+    }
     const auto job = m_parsing.take(media);
     --m_inFlight;
     auto meta = [media](libvlc_meta_t m) {
@@ -355,7 +388,8 @@ void MusicIndex::parsed(libvlc_media_t *media)
     const libvlc_time_t d = libvlc_media_get_duration(media);
     t.duration = d > 0 ? d : 0;
     libvlc_event_detach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-    libvlc_media_release(media);
+    libvlc_media_release(media); // table ref
+    libvlc_media_release(media); // retain from onParsed
 
     const Track old = m_tracks.value(t.path);
     m_tracks.insert(t.path, t);

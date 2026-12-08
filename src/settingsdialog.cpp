@@ -287,7 +287,7 @@ SettingsOverlay::SettingsOverlay(Player *player, QWidget *parent)
     auto *close = new IconButton("close");
     close->setIconPixelSize(22);
     close->setToolTip(tr("Close (Esc)"));
-    connect(close, &IconButton::clicked, this, &SettingsOverlay::close);
+    connect(close, &IconButton::clicked, this, &Overlay::dismiss);
     header->addWidget(m_title);
     header->addStretch();
     header->addWidget(close);
@@ -316,8 +316,6 @@ SettingsOverlay::SettingsOverlay(Player *player, QWidget *parent)
         m_stack->addWidget(wrap(content));
     }
     connect(m_search, &QLineEdit::textChanged, this, &SettingsOverlay::filter);
-    if (parent)
-        parent->installEventFilter(this);
     setPage(General);
 }
 

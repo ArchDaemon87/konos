@@ -75,6 +75,7 @@ private:
     BoolFn m_canGoNext;
     BoolFn m_canGoPrevious;
     bool m_registered = false;
+    QString m_serviceName;
     QString m_trackId;
     quint64 m_trackNumber = 0;
 };
@@ -152,7 +153,7 @@ public:
     bool canControl() const { return true; }
 
     // Emits the interface's Seeked signal; the server calls this after a seek.
-    void seeked();
+    void seeked(qint64 positionUs);
 
 public slots:
     void Next();

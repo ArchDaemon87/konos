@@ -1,6 +1,7 @@
 #include "theme.h"
 #include "prefs.h"
 
+#include <QCache>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -246,8 +247,10 @@ Theme::Theme()
     m_light.knobOff = QColor(0xb0, 0xb0, 0xb0);
 
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
-        if (m_mode == System)
+        if (m_mode == System) {
+            updateAccentCache();
             emit changed();
+        }
     });
 
 #ifdef KONOS_OMARCHY
@@ -260,6 +263,7 @@ Theme::Theme()
     connect(m_omReload, &QTimer::timeout, this, [this] {
         const bool affected = m_mode == Omarchy || m_accent == kStockAccents;
         loadOmarchy();
+        updateAccentCache();
         if (affected)
             emit changed();
     });
@@ -268,6 +272,7 @@ Theme::Theme()
     connect(m_omWatcher, &QFileSystemWatcher::fileChanged, this, schedule);
     loadOmarchy();
 #endif
+    updateAccentCache();
 }
 
 // Like mixColor, but t may fall outside 0..1 (shades beyond the background).
@@ -363,24 +368,41 @@ QColor Theme::tone(const QColor &stock) const
     return c;
 }
 
+void Theme::updateAccentCache()
+{
+    static const QColor kStock[kStockAccents] = {
+        QColor(0xE8, 0x83, 0x1C), QColor(0xD0, 0x4E, 0x34), QColor(0xB8, 0x9B, 0x2A),
+        QColor(0x2A, 0xA1, 0x45), QColor(0x1F, 0x9D, 0xB8), QColor(0x33, 0x66, 0xD6),
+        QColor(0x8F, 0x45, 0xF2), QColor(0xEC, 0x50, 0xA8), QColor(0xA0, 0xA0, 0xA0)};
+    if (m_accent >= 0 && m_accent < kStockAccents)
+        m_cachedAccent = kStock[m_accent];
+#ifdef KONOS_OMARCHY
+    else if (m_accent == kStockAccents && m_omLoaded)
+        m_cachedAccent = m_omAccent;
+#endif
+    else
+        m_cachedAccent = kStock[0];
+
+    m_cachedAccentFill = isDark() ? mixColor(tone(QColor(0x0b, 0x0b, 0x0b)), m_cachedAccent, 0.28)
+                                  : mixColor(tone(QColor(0xff, 0xff, 0xff)), m_cachedAccent, 0.35);
+    m_cachedOnAccent = (m_accent == kStockAccents && qGray(m_cachedAccent.rgb()) < 110)
+                           ? QColor(0xf5, 0xf5, 0xf5)
+                           : QColor(0x16, 0x16, 0x16);
+}
+
 QColor Theme::accent() const
 {
-    const auto choices = accentChoices();
-    return choices.value(m_accent, choices.first());
+    return m_cachedAccent;
 }
 
 QColor Theme::accentFill() const
 {
-    return isDark() ? mixColor(tone(QColor(0x0b, 0x0b, 0x0b)), accent(), 0.28)
-                    : mixColor(tone(QColor(0xff, 0xff, 0xff)), accent(), 0.35);
+    return m_cachedAccentFill;
 }
 
 QColor Theme::onAccent() const
 {
-    // Some Omarchy themes have dark accents; keep text on them readable.
-    if (m_accent == kStockAccents && qGray(accent().rgb()) < 110)
-        return QColor(0xf5, 0xf5, 0xf5);
-    return QColor(0x16, 0x16, 0x16);
+    return m_cachedOnAccent;
 }
 
 QColor Theme::volumeColor() const
@@ -393,6 +415,7 @@ void Theme::setAccentIndex(int index)
     if (index < 0 || index >= accentChoices().size() || index == m_accent)
         return;
     m_accent = index;
+    updateAccentCache();
     emit changed();
 }
 
@@ -401,6 +424,7 @@ void Theme::setMode(Mode mode)
     if (mode == m_mode || mode < Dark || mode >= modeNames().size())
         return;
     m_mode = mode;
+    updateAccentCache();
     emit changed();
 }
 
@@ -416,13 +440,11 @@ bool Theme::isDark() const
 QPixmap Theme::pixmap(const QString &name, const QColor &color, int size, qreal dpr) const
 {
     // Painted from paint events (buttons, list rows, menus), so render each
-    // icon/colour/size combination once. Icons are tiny; the cap is a backstop.
-    static QHash<QString, QPixmap> cache;
+    // icon/colour/size combination once and evict LRU when full.
+    static QCache<QString, QPixmap> cache(1024);
     const QString key = QStringLiteral("%1|%2|%3|%4").arg(name).arg(color.rgba()).arg(size).arg(dpr);
-    if (const auto it = cache.constFind(key); it != cache.cend())
-        return *it;
-    if (cache.size() > 1024)
-        cache.clear();
+    if (QPixmap *hit = cache.object(key))
+        return *hit;
 
     const QString body = iconSources().value(name);
     QString svg = QStringLiteral("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
@@ -439,7 +461,7 @@ QPixmap Theme::pixmap(const QString &name, const QColor &color, int size, qreal 
     renderer.render(&p);
     p.end();
     pm.setDevicePixelRatio(dpr);
-    cache.insert(key, pm);
+    cache.insert(key, new QPixmap(pm));
     return pm;
 }
 
@@ -447,7 +469,7 @@ QIcon Theme::icon(const QString &name, const QColor &color) const
 {
     const QColor c = color.isValid() ? color : pal().textDim;
     QIcon icon;
-    for (int s : {16, 20, 24, 32})
+    for (int s : {16, 24})
         icon.addPixmap(pixmap(name, c, s, 2.0));
     return icon;
 }

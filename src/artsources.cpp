@@ -4,6 +4,7 @@
 #include "version.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocale>
@@ -51,13 +52,39 @@ QUrl withQuery(QString base, const QList<QPair<QString, QString>> &items)
     return url;
 }
 
+QNetworkRequest fanartRequest(const QUrl &url)
+{
+    QNetworkRequest req = request(url);
+    req.setRawHeader("api-key", fanartKey().toUtf8());
+    return req;
+}
+
+void capReply(QNetworkReply *reply, qint64 maxBytes)
+{
+    QObject::connect(reply, &QNetworkReply::downloadProgress, reply, [reply, maxBytes](qint64 got, qint64 total) {
+        if (got > maxBytes || total > maxBytes) {
+            reply->setProperty("tooBig", true);
+            reply->abort();
+        }
+    });
+}
+
+void bindReplyLifetime(QNetworkReply *reply, QObject *context)
+{
+    QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    if (context) {
+        QObject::connect(context, &QObject::destroyed, reply, [reply] { reply->abort(); });
+    }
+}
+
 // GETs JSON from a source and hands over the document, or an error naming it.
 void getJson(QObject *context, const QString &source, QNetworkRequest req,
              std::function<void(const QJsonDocument &, const QString &error)> done)
 {
     QNetworkReply *reply = ArtistImages::instance().network()->get(req);
+    capReply(reply, 8 << 20);
+    bindReplyLifetime(reply, context);
     QObject::connect(reply, &QNetworkReply::finished, context, [reply, source, done] {
-        reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status == 401 || status == 403) {
             done({}, QObject::tr("%1 didn't accept the key. Check it in Settings → Library.").arg(label(source)));
@@ -67,7 +94,7 @@ void getJson(QObject *context, const QString &source, QNetworkRequest req,
             done({}, QString());
             return;
         }
-        if (reply->error() != QNetworkReply::NoError) {
+        if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
             done({}, QObject::tr("Couldn't reach %1 (%2).").arg(label(source), reply->errorString()));
             return;
         }
@@ -188,8 +215,7 @@ void fanartArtists(QObject *context, const QString &query, Done done)
             const QString name = artist.value("name").toString();
             const QString about = joined({artist.value("disambiguation").toString(), artist.value("country").toString()});
             getJson(self, Fanart,
-                    request(withQuery("https://webservice.fanart.tv/v3/music/" + artist.value("id").toString(),
-                                      {{"api_key", fanartKey()}})),
+                    fanartRequest(QUrl("https://webservice.fanart.tv/v3/music/" + artist.value("id").toString())),
                     [done, results, errors, pending, name, about](const QJsonDocument &doc, const QString &error) {
                 if (!error.isEmpty())
                     *errors = error;
@@ -384,8 +410,7 @@ void musicBrainzAlbums(QObject *context, const QString &query, const QString &al
         for (const QJsonObject &g : groups) {
             const QString id = g.value("id").toString();
             const QString title = g.value("title").toString(), about = info(g);
-            getJson(self, Fanart,
-                    request(withQuery("https://webservice.fanart.tv/v3/music/albums/" + id, {{"api_key", fanartKey()}})),
+            getJson(self, Fanart, fanartRequest(QUrl("https://webservice.fanart.tv/v3/music/albums/" + id)),
                     [done, results, errors, pending, id, title, about](const QJsonDocument &doc, const QString &error) {
                 if (!error.isEmpty())
                     *errors = error;
@@ -527,11 +552,19 @@ void download(QObject *context, const QString &url, std::function<void(const QBy
     *attempt = [self, tries, done, attempt](int step) {
         if (!self)
             return;
+        const QUrl u(tries[step]);
+        const QString scheme = u.scheme().toLower();
+        if (!u.isValid() || (scheme != "http" && scheme != "https") || u.host().isEmpty()) {
+            done({}, QObject::tr("Invalid picture address."));
+            *attempt = nullptr;
+            return;
+        }
         QNetworkReply *reply = get(tries[step]);
+        capReply(reply, 16 << 20);
+        bindReplyLifetime(reply, self);
         QObject::connect(reply, &QNetworkReply::finished, self, [reply, tries, done, attempt, step] {
-            reply->deleteLater();
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (reply->error() == QNetworkReply::NoError) {
+            if (!reply->property("tooBig").toBool() && reply->error() == QNetworkReply::NoError) {
                 done(reply->readAll(), {});
                 *attempt = nullptr; // break the cycle
             } else if (status == 404 && step + 1 < tries.size()) {
@@ -548,11 +581,16 @@ void download(QObject *context, const QString &url, std::function<void(const QBy
 void musicBrainz(QObject *context, const QString &path, const QList<QPair<QString, QString>> &query,
                  std::function<void(const QJsonObject &reply, const QString &error)> done, int attempt)
 {
+    static QElapsedTimer clock = [] {
+        QElapsedTimer t;
+        t.start();
+        return t;
+    }();
     static qint64 nextRequest = 0;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = clock.elapsed();
     // When it's busy (503, its rate limit), wait longer and ask again.
     const qint64 wait = qMax<qint64>(0, nextRequest - now) + attempt * 1500;
-    nextRequest = qMax(now, nextRequest) + 1100 + attempt * 1500;
+    nextRequest = qMax(now, nextRequest) + 1100;
     QPointer<QObject> self(context);
     QTimer::singleShot(int(wait), context, [self, path, query, done, attempt] {
         if (!self)
@@ -561,14 +599,15 @@ void musicBrainz(QObject *context, const QString &path, const QList<QPair<QStrin
         items << qMakePair(QString("fmt"), QString("json"));
         QNetworkReply *reply = ArtistImages::instance().network()->get(
             request(withQuery("https://musicbrainz.org/ws/2/" + path, items)));
+        capReply(reply, 8 << 20);
+        bindReplyLifetime(reply, self);
         QObject::connect(reply, &QNetworkReply::finished, self, [self, reply, path, query, done, attempt] {
-            reply->deleteLater();
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             if (status == 503 && attempt < 3)
                 musicBrainz(self, path, query, done, attempt + 1);
             else if (status == 503)
                 done({}, QObject::tr("MusicBrainz is busy; try again in a moment."));
-            else if (reply->error() != QNetworkReply::NoError)
+            else if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError)
                 done({}, QObject::tr("Couldn't reach MusicBrainz (%1).").arg(reply->errorString()));
             else
                 done(QJsonDocument::fromJson(reply->readAll()).object(), QString());

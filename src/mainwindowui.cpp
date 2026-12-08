@@ -136,7 +136,11 @@ void MainWindow::buildUi()
                                       UpdateCheck::updatedByPacman()
                                           ? tr("Konos %1 is out. Update with: sudo pacman -Syu").arg(version)
                                           : tr("Konos %1 is out.").arg(version),
-                                      tr("What's New"), [page] { QDesktopServices::openUrl(QUrl(page)); }, 15000);
+                                      tr("What's New"), [page] {
+                                          const QUrl u(page);
+                                          if (u.isValid() && (u.scheme() == "https" || u.scheme() == "http"))
+                                              QDesktopServices::openUrl(u);
+                                      }, 15000);
             });
     connect(&UpdateCheck::instance(), &UpdateCheck::progress, this, [this](int percent) {
         m_updateToast->showAt(Toast::Bottom, tr("Downloading the update… %1%").arg(percent), {}, {}, 600000);
@@ -182,10 +186,7 @@ void MainWindow::buildUi()
     m_controls = new ControlBar(m_player, root);
     m_rootLayout->addWidget(m_controls);
 
-    m_quick = new QuickSettings(m_player, m_video, root);
-    m_settings = new SettingsOverlay(m_player, root);
-    m_subtitles = new SubtitleOverlay(m_player, root);
-    m_subtitles->setQueueProvider([this] { return m_queue; });
+    // QuickSettings, SettingsOverlay and SubtitleOverlay are built lazily on first open.
 
     // --- wiring ---
     connect(m_title, &TitleBar::menuRequested, this, [this](const QPoint &pos) {
@@ -411,11 +412,11 @@ void MainWindow::buildUi()
     connect(m_controls, &ControlBar::previousClicked, this, &MainWindow::previous);
     connect(m_controls, &ControlBar::nextClicked, this, [this] { next(true); });
     connect(m_controls, &ControlBar::audioClicked, this,
-            [this] { m_quick->openAt(m_controls->audioButton(), QuickSettings::AudioTab); });
+            [this] { quick()->openAt(m_controls->audioButton(), QuickSettings::AudioTab); });
     connect(m_controls, &ControlBar::subtitlesClicked, this,
-            [this] { m_quick->openAt(m_controls->subtitleButton(), QuickSettings::SubtitlesTab); });
+            [this] { quick()->openAt(m_controls->subtitleButton(), QuickSettings::SubtitlesTab); });
     connect(m_controls, &ControlBar::settingsClicked, this,
-            [this] { m_quick->openAt(m_controls->settingsButton(), QuickSettings::PlaybackTab); });
+            [this] { quick()->openAt(m_controls->settingsButton(), QuickSettings::PlaybackTab); });
     connect(m_controls, &ControlBar::actionRequested, this, &MainWindow::controlAction);
     auto updateFavorite = [this] {
         m_controls->setFavorite(!m_current.isEmpty() && library().isPinned("file", m_current));
@@ -435,32 +436,6 @@ void MainWindow::buildUi()
     connect(m_panel, &PlayerPanel::tabChanged, this, [this](PlayerPanel::Tab tab) {
         prefs().set("ui/rightTab", int(tab));
         updateLayout();
-    });
-
-    connect(m_quick, &QuickSettings::advancedSettingsRequested, this, [this](int tab) {
-        static const SettingsOverlay::Page pages[] = {SettingsOverlay::Playback, SettingsOverlay::Video,
-                                                      SettingsOverlay::Audio, SettingsOverlay::Subtitles};
-        m_settings->open(pages[qBound(0, tab, 3)]);
-    });
-    connect(m_quick, &QuickSettings::snapshotRequested, this, &MainWindow::takeSnapshot);
-    connect(m_quick, &QuickSettings::sleepTimerRequested, this, &MainWindow::setSleepTimer);
-    connect(m_quick, &QuickSettings::loadSubtitleRequested, this, &MainWindow::openSubtitle);
-    connect(m_quick, &QuickSettings::findSubtitlesRequested, this, [this] { m_subtitles->open(); });
-    connect(m_subtitles, &SubtitleOverlay::settingsRequested, this,
-            [this] { m_settings->open(SettingsOverlay::Subtitles); });
-    connect(m_subtitles, &SubtitleOverlay::message, this, [this](const QString &text) { m_toast->show(text, {}, {}, 1600); });
-    connect(m_settings, &SettingsOverlay::openUrlRequested, this, [this](const QString &url) {
-        library().addStream(url);
-        playItems({url}, 0);
-    });
-    connect(m_settings, &SettingsOverlay::recordToggled, this, &MainWindow::toggleRecording);
-    connect(m_settings, &SettingsOverlay::pluginsRequested, this, [this] {
-        m_settings->dismiss();
-        (new PluginsOverlay(this))->open();
-    });
-    connect(m_settings, &SettingsOverlay::shortcutsRequested, this, [this] {
-        m_settings->dismiss();
-        showShortcuts();
     });
 
     connect(m_video, &VideoWidget::doubleClicked, this, [this] {
@@ -498,7 +473,6 @@ void MainWindow::buildUi()
     connect(m_video, &VideoWidget::mouseMoved, this, [this](const QPoint &pos) {
         if (m_view != View::Player)
             return;
-        overlayHover(m_video->mapTo(m_videoArea, pos));
         if (m_player->inDiscMenu())
             if (const auto p = m_video->framePoint(pos))
                 m_player->pointerOnVideo(*p, false);
@@ -562,7 +536,7 @@ void MainWindow::createActions()
     m_actStream = make("upload", tr("Stream…"), "stream", [this] { openStream(); });
     m_actShortcuts = make("keyboard", tr("Keyboard Shortcuts"), "shortcuts", [this] { showShortcuts(); });
     m_actAbout = make("info", tr("About Konos"), "about", [this] { (new AboutOverlay(this))->open(); });
-    m_actSettings = make("settings", tr("Settings"), "settings", [this] { m_settings->open(); });
+    m_actSettings = make("settings", tr("Settings"), "settings", [this] { settings()->open(); });
     m_actSidebar = make("sidebar", tr("Toggle Sidebar"), "sidebar", [this] {
         if (m_view == View::Player)
             toggleSidebar();
@@ -589,7 +563,7 @@ void MainWindow::createActions()
         m_toast->show(tr("Bookmark added"), {}, {}, 1500);
     });
     key("escape", [this] {
-        if (m_quick->isVisible())
+        if (m_quick && m_quick->isVisible())
             m_quick->hide();
         else if (m_fullscreen)
             setFullscreen(false);
@@ -654,5 +628,57 @@ void MainWindow::createActions()
     key("faster", [this] { m_player->setRate(m_player->rate() + 0.1f); m_toast->show(tr("Speed %1×").arg(m_player->rate(), 0, 'f', 2), {}, {}, 1200); });
     key("slower", [this] { m_player->setRate(m_player->rate() - 0.1f); m_toast->show(tr("Speed %1×").arg(m_player->rate(), 0, 'f', 2), {}, {}, 1200); });
     key("normalSpeed", [this] { m_player->setRate(1.0f); m_toast->show(tr("Normal speed"), {}, {}, 1200); });
+}
+
+QuickSettings *MainWindow::quick()
+{
+    if (!m_quick) {
+        m_quick = new QuickSettings(m_player, m_video, centralWidget());
+        m_quick->setSleepMinutes(m_sleepAtEnd ? -1 : m_sleepMinutes);
+        connect(m_quick, &QuickSettings::advancedSettingsRequested, this, [this](int tab) {
+            static const SettingsOverlay::Page pages[] = {SettingsOverlay::Playback, SettingsOverlay::Video,
+                                                          SettingsOverlay::Audio, SettingsOverlay::Subtitles};
+            settings()->open(pages[qBound(0, tab, 3)]);
+        });
+        connect(m_quick, &QuickSettings::snapshotRequested, this, &MainWindow::takeSnapshot);
+        connect(m_quick, &QuickSettings::sleepTimerRequested, this, &MainWindow::setSleepTimer);
+        connect(m_quick, &QuickSettings::loadSubtitleRequested, this, &MainWindow::openSubtitle);
+        connect(m_quick, &QuickSettings::findSubtitlesRequested, this, [this] { subtitles()->open(); });
+    }
+    return m_quick;
+}
+
+SettingsOverlay *MainWindow::settings()
+{
+    if (!m_settings) {
+        m_settings = new SettingsOverlay(m_player, centralWidget());
+        connect(m_settings, &SettingsOverlay::openUrlRequested, this, [this](const QString &url) {
+            library().addStream(url);
+            playItems({url}, 0);
+        });
+        connect(m_settings, &SettingsOverlay::recordToggled, this, &MainWindow::toggleRecording);
+        connect(m_settings, &SettingsOverlay::pluginsRequested, this, [this] {
+            m_settings->dismiss();
+            (new PluginsOverlay(this))->open();
+        });
+        connect(m_settings, &SettingsOverlay::shortcutsRequested, this, [this] {
+            m_settings->dismiss();
+            showShortcuts();
+        });
+    }
+    return m_settings;
+}
+
+SubtitleOverlay *MainWindow::subtitles()
+{
+    if (!m_subtitles) {
+        m_subtitles = new SubtitleOverlay(m_player, centralWidget());
+        m_subtitles->setQueueProvider([this] { return m_queue; });
+        connect(m_subtitles, &SubtitleOverlay::settingsRequested, this,
+                [this] { settings()->open(SettingsOverlay::Subtitles); });
+        connect(m_subtitles, &SubtitleOverlay::message, this,
+                [this](const QString &text) { m_toast->show(text, {}, {}, 1600); });
+    }
+    return m_subtitles;
 }
 

@@ -55,6 +55,7 @@ public:
     void download(qint64 fileId, DownloadDone done);
     void signIn(const QString &user, const QString &password, std::function<void(const QString &error)> done);
     void signOut();
+    void cancelQueued(); // drops pending rate-limited requests (e.g. overlay closed)
 
     // OSDb hash: file size plus the 64-bit little-endian sums of the first and
     // last 64 KiB, as 16 hex digits. Empty for files under 128 KiB.

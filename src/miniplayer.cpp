@@ -57,14 +57,25 @@ MiniPlayer::MiniPlayer(Player *player, QWidget *parent) : QWidget(parent), m_pla
 
     connect(m_expand, &IconButton::clicked, this, &MiniPlayer::expandRequested);
     connect(m_close, &IconButton::clicked, this, &MiniPlayer::closeRequested);
-    connect(m_player, &Player::metaChanged, this, &MiniPlayer::updateText);
-    connect(m_player, &Player::mediaChanged, this, &MiniPlayer::updateText);
+    connect(m_player, &Player::metaChanged, this, [this] {
+        if (isVisible())
+            updateText();
+    });
+    connect(m_player, &Player::mediaChanged, this, [this] {
+        if (isVisible())
+            updateText();
+    });
     connect(&theme(), &Theme::changed, this, qOverload<>(&QWidget::update));
     parent->installEventFilter(this);
     setFixedWidth(kWidth);
     adjustSize();
-    updateText();
     hide();
+}
+
+void MiniPlayer::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    updateText();
 }
 
 void MiniPlayer::updateText()

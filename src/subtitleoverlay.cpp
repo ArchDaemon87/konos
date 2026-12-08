@@ -2,6 +2,7 @@
 #include "subtitleoverlay.h"
 #include "filedialogs.h"
 #include "library.h"
+#include "netfeeds.h"
 #include "player.h"
 #include "prefs.h"
 #include "theme.h"
@@ -274,6 +275,9 @@ void SubtitleOverlay::dismiss()
 {
     ++m_generation; // ignore replies still on their way
     m_downloading = -1;
+    OpenSubtitles::instance().cancelQueued();
+    if (m_linkReply)
+        m_linkReply->abort();
     Overlay::dismiss();
 }
 
@@ -401,6 +405,7 @@ void SubtitleOverlay::searchAll()
 {
     const int generation = ++m_generation;
     m_downloading = -1;
+    OpenSubtitles::instance().cancelQueued();
     if (!OpenSubtitles::instance().hasKey()) {
         updateFooter();
         return;
@@ -628,8 +633,10 @@ bool SubtitleOverlay::save(Row &row, const QByteArray &data, const QString &file
         ext = "srt";
     const QString video = localPath(row.video);
     const QString lang = m_source->currentIndex() == FromOpenSubtitles ? language() : QString();
-    const QString base = video.isEmpty() ? QFileInfo(QUrl(row.video).path()).completeBaseName()
-                                         : QFileInfo(video).completeBaseName();
+    QString base = video.isEmpty() ? QFileInfo(QUrl(row.video).path()).completeBaseName()
+                                   : QFileInfo(video).completeBaseName();
+    if (base.isEmpty())
+        base = QStringLiteral("subtitle");
     const QString name = base + (lang.isEmpty() ? QString() : "." + lang) + "." + ext;
     QString dir = video.isEmpty() ? QString() : QFileInfo(video).absolutePath();
     if (dir.isEmpty() || !QFileInfo(dir).isWritable()) {
@@ -701,7 +708,7 @@ void SubtitleOverlay::fetchLink()
         m_status->setText(tr("Paste an http(s) link to a subtitle file."));
         return;
     }
-    static QNetworkAccessManager *net = new QNetworkAccessManager(qApp);
+    QNetworkAccessManager *net = NetFeeds::network();
     QNetworkRequest req(url);
     req.setRawHeader("User-Agent", "Konos");
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -711,21 +718,37 @@ void SubtitleOverlay::fetchLink()
     updateRow(0);
     updateFooter();
     const int generation = m_generation;
+    if (m_linkReply)
+        m_linkReply->abort();
     QNetworkReply *reply = net->get(req);
+    m_linkReply = reply;
+    // Own reply lifetime on reply itself so closing the overlay never leaks it.
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+        constexpr qint64 kMaxSub = 20 << 20;
+        if (got > kMaxSub || total > kMaxSub) {
+            reply->setProperty("tooBig", true);
+            reply->abort();
+        }
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply, url, generation] {
-        reply->deleteLater();
+        if (m_linkReply == reply)
+            m_linkReply = nullptr;
         if (generation != m_generation || m_items.isEmpty())
             return;
         m_downloading = -1;
         Row &r = m_items[0];
-        const QByteArray data = reply->readAll();
+        const QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
         // A subtitle is text; refuse pages and archives.
         const QByteArray head = data.left(512);
         const bool binary = head.contains('\0') || head.startsWith("PK") || head.trimmed().startsWith("<");
-        if (reply->error() != QNetworkReply::NoError || data.isEmpty() || data.size() > 20 * 1024 * 1024 || binary) {
+        if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError || data.isEmpty() ||
+            data.size() > 20 * 1024 * 1024 || binary) {
             r.state = Row::Failed;
-            r.note = reply->error() != QNetworkReply::NoError ? reply->errorString()
-                                                              : tr("That link isn't a subtitle file");
+            r.note = reply->property("tooBig").toBool()
+                         ? tr("That subtitle file is too large")
+                         : reply->error() != QNetworkReply::NoError ? reply->errorString()
+                                                                    : tr("That link isn't a subtitle file");
         } else {
             save(r, data, url.fileName());
         }

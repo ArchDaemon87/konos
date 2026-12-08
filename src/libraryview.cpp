@@ -84,7 +84,7 @@ protected:
             };
             const int ma = mediaRank(ka), mb = mediaRank(kb);
             if (ma >= 0 && mb >= 0 && ma != mb)
-                return ma < mb;
+                return desc ? ma > mb : ma < mb;
         }
         if (rank(ka) == 0) // the Music menu keeps its order
             return desc ? a.data(OrderRole).toInt() > b.data(OrderRole).toInt()
@@ -406,6 +406,8 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     m_model = new QStandardItemModel(this);
     auto *proxy = new EntryProxy(this);
     m_proxy = proxy;
+    // Disable live sorting so bulk appendRow() loops stay O(N) instead of O(N^2).
+    m_proxy->setDynamicSortFilter(false);
     m_proxy->setSourceModel(m_model);
     m_proxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
     m_proxy->setSortRole(Qt::DisplayRole);
@@ -444,9 +446,13 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         m_dropLine->hide();
         connect(m_view->selectionModel(), &QItemSelectionModel::selectionChanged, this,
                 [this] { m_removeBtn->setEnabled(m_view->selectionModel()->hasSelection()); });
+        m_queueCountTimer = new QTimer(this);
+        m_queueCountTimer->setSingleShot(true);
+        m_queueCountTimer->setInterval(50);
+        connect(m_queueCountTimer, &QTimer::timeout, this, &LibraryView::updateQueueCount);
         connect(&Durations::instance(), &Durations::ready, this, [this](const QString &path) {
-            if (m_queue.contains(path))
-                updateQueueCount();
+            if (m_queueSet.contains(path) && !m_queueCountTimer->isActive())
+                m_queueCountTimer->start();
         });
     }
     if (mode == Full) {
@@ -531,6 +537,13 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     m_searchTimer->setSingleShot(true);
     m_searchTimer->setInterval(600);
     connect(m_searchTimer, &QTimer::timeout, this, [this] { reload(); });
+    m_filterTimer = new QTimer(this);
+    m_filterTimer->setSingleShot(true);
+    m_filterTimer->setInterval(120);
+    connect(m_filterTimer, &QTimer::timeout, this, [this] {
+        m_proxy->setFilterFixedString(m_search->text());
+        m_count->setText(itemCount(m_proxy->rowCount()));
+    });
     connect(m_search, &QLineEdit::textChanged, this, [this](const QString &t) {
         if (m_home && m_home->isVisible()) {
             m_home->setFilter(t);
@@ -545,8 +558,13 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
             }
             return;
         }
-        m_proxy->setFilterFixedString(t);
-        m_count->setText(itemCount(m_proxy->rowCount()));
+        if (m_model->rowCount() > 500) {
+            m_filterTimer->start();
+        } else {
+            m_filterTimer->stop();
+            m_proxy->setFilterFixedString(t);
+            m_count->setText(itemCount(m_proxy->rowCount()));
+        }
     });
 
     auto repaint = [this] { m_view->viewport()->update(); };
@@ -586,10 +604,15 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     connect(&musicIndex(), &MusicIndex::changed, this, [this] {
         if (m_loc.section != Section::Music || m_loc.music.isEmpty() || m_loc.music == "folders")
             return;
+        if (!isVisible()) {
+            m_dirtyReload = true;
+            return;
+        }
         const int scroll = m_view->verticalScrollBar()->value();
         const QString filter = m_search->text();
         reload();
-        m_proxy->setFilterFixedString(filter);
+        if (!filter.isEmpty())
+            m_proxy->setFilterFixedString(filter);
         m_view->verticalScrollBar()->setValue(scroll);
     });
     connect(&library(), &Library::playlistsChanged, this, [this] {
@@ -681,9 +704,14 @@ bool LibraryView::isMusicQueue() const
 void LibraryView::setQueue(const QStringList &items, int current)
 {
     m_queue = items;
+    m_queueSet = QSet<QString>(items.cbegin(), items.cend());
     m_queueCurrent = current;
-    if (m_loc.section == Section::Queue)
-        reload();
+    if (m_loc.section == Section::Queue) {
+        if (isVisible())
+            reload();
+        else
+            m_dirtyReload = true;
+    }
 }
 
 void LibraryView::setNowPlaying(const QString &location)
@@ -691,11 +719,21 @@ void LibraryView::setNowPlaying(const QString &location)
     m_nowPlaying = location;
     if (m_albumPanel)
         m_albumPanel->setNowPlaying(location);
-    for (int i = 0; i < m_model->rowCount(); ++i) {
-        QStandardItem *it = m_model->item(i);
-        const bool cur = m_loc.section == Section::Queue ? it->data(OrderRole).toInt() == m_queueCurrent
-                                                         : it->data(PathRole).toString() == location;
-        it->setData(cur, Qt::UserRole + 50);
+    for (QStandardItem *old : std::as_const(m_nowPlayingItems))
+        old->setData(false, Qt::UserRole + 50);
+    m_nowPlayingItems.clear();
+    if (m_loc.section == Section::Queue) {
+        if (m_queueCurrent >= 0 && m_queueCurrent < m_model->rowCount()) {
+            if (QStandardItem *it = m_model->item(m_queueCurrent)) {
+                it->setData(true, Qt::UserRole + 50);
+                m_nowPlayingItems << it;
+            }
+        }
+    } else if (!location.isEmpty()) {
+        for (QStandardItem *it : m_itemsByPath.value(location)) {
+            it->setData(true, Qt::UserRole + 50);
+            m_nowPlayingItems << it;
+        }
     }
 }
 
@@ -751,6 +789,10 @@ QStandardItem *LibraryView::addEntry(const LibraryEntry &e, int order)
     item->setData(e.modified, DateRole);
     const bool cur = m_loc.section == Section::Queue ? order == m_queueCurrent : e.path == m_nowPlaying;
     item->setData(cur, Qt::UserRole + 50);
+    if (cur)
+        m_nowPlayingItems << item;
+    if (!e.path.isEmpty())
+        m_itemsByPath[e.path] << item;
     if (e.kind != EntryKind::Category && e.kind != EntryKind::Group && e.kind != EntryKind::Action)
         item->setToolTip(e.path);
     m_model->appendRow(item);
@@ -759,7 +801,13 @@ QStandardItem *LibraryView::addEntry(const LibraryEntry &e, int order)
 
 void LibraryView::reload()
 {
+    m_dirtyReload = false;
     closeAlbumPanel(false); // opened again below, if the album is still here
+    // Detach the proxy during bulk population so appendRow() doesn't trigger
+    // per-item filter/sort work.
+    m_proxy->setSourceModel(nullptr);
+    m_nowPlayingItems.clear();
+    m_itemsByPath.clear();
     m_model->clear();
     {
         EntryDelegate::MusicQueue mq;
@@ -790,6 +838,7 @@ void LibraryView::reload()
     m_wantArtistArt = m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty();
     m_artistArt->setVisible(m_wantArtistArt);
     if (home) {
+        m_proxy->setSourceModel(m_model);
         m_home->reload(); // Home is a page of rows, not a list: it has no count to give
         m_empty->hide();
         m_backBtn->setEnabled(!m_back.isEmpty());
@@ -927,7 +976,7 @@ void LibraryView::reload()
     const bool grouped = m_loc.section == Section::Home || m_loc.section == Section::Recent;
     m_delegate->groupMedia = grouped;
     static_cast<EntryProxy *>(m_proxy)->groupMedia = grouped;
-    m_proxy->invalidate(); // the grouping rule changed: sort again with it
+    m_proxy->setSourceModel(m_model);
     // The group titles make rows different heights, which uniform sizes can't do.
     m_view->setUniformItemSizes(!m_delegate->musicQueue.on && !(grouped && !m_delegate->grid));
     m_proxy->sort(0, m_sortDesc ? Qt::DescendingOrder : Qt::AscendingOrder);
@@ -1080,9 +1129,7 @@ void LibraryView::reloadMusic(int &order, QString &empty)
         e.kind = EntryKind::Audio;
         e.path = t.path;
         e.name = t.label();
-        const QFileInfo fi(t.path);
-        e.size = fi.size();
-        e.modified = fi.lastModified();
+        e.modified = t.mtime > 0 ? QDateTime::fromSecsSinceEpoch(t.mtime) : QDateTime();
         QStandardItem *item = addEntry(e, order++);
         item->setData(t.year, YearRole);
         item->setData(t.artist, ArtistRole);
@@ -1581,15 +1628,30 @@ bool LibraryView::eventFilter(QObject *obj, QEvent *event)
             return true;
         }
     }
-    if (obj == m_view && event->type() == QEvent::Resize)
-        QMetaObject::invokeMethod(this, [this] { updateGrid(); }, Qt::QueuedConnection);
+    if (obj == m_view && event->type() == QEvent::Resize && !m_gridUpdatePending) {
+        m_gridUpdatePending = true;
+        QMetaObject::invokeMethod(this, [this] {
+            m_gridUpdatePending = false;
+            updateGrid();
+        }, Qt::QueuedConnection);
+    }
     return QWidget::eventFilter(obj, event);
+}
+
+void LibraryView::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    if (m_dirtyReload) {
+        const QString filter = m_search->text();
+        reload();
+        if (!filter.isEmpty())
+            m_proxy->setFilterFixedString(filter);
+    }
 }
 
 void LibraryView::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
-    updateGrid();
     fitCrumbs();
 }
 
@@ -1682,6 +1744,8 @@ void LibraryView::setGridView(bool grid, bool remember)
 
 void LibraryView::updateGrid()
 {
+    if (!m_view->isVisible())
+        return;
     m_empty->setGeometry(m_view->rect().adjusted(20, 0, -20, -m_view->height() / 4));
     if (!m_delegate->grid) {
         m_view->doItemsLayout();
@@ -1694,8 +1758,15 @@ void LibraryView::updateGrid()
     const int size = qBound(0, prefs().integer("ui/thumbSize"), 2);
     const int minW = square ? squareWidths[size] : minWidths[size];
     const int gap = 20;
+    // Before m_view's first layout pass (e.g. transitioning from Home), its viewport
+    // still reports Qt's default ~100 px width; fall back to LibraryView's width to
+    // avoid flashing tiny tiles until the queued Resize event refines it.
+    const int vpW = m_view->viewport()->width();
+    const QMargins m = layout() ? layout()->contentsMargins() : QMargins();
+    const int fallbackW = width() - m.left() - m.right();
+    const int viewW = (vpW <= 120 && fallbackW > vpW) ? fallbackW : vpW;
     // Each cell includes a gap on its right; the last column's gap is the right margin.
-    const int avail = m_view->viewport()->width() - m_view->verticalScrollBar()->sizeHint().width() - 4;
+    const int avail = viewW - m_view->verticalScrollBar()->sizeHint().width() - 4;
     const int cols = qMax(1, avail / (minW + gap));
     const int tileW = avail / cols;
     const int thumbH = square ? tileW - gap : int((tileW - gap) * 9.0 / 16.0);

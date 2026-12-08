@@ -108,6 +108,8 @@ public:
     ~StreamOverlay() override;
     static SoutJob *httpJob(); // keeps running after the dialog closes
     static QStringList addresses(int port);
+    void onRendererFound(libvlc_renderer_item_t *item);
+    void onRendererLost(libvlc_renderer_item_t *raw);
 
 private:
     void updateState();

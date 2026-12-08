@@ -197,6 +197,8 @@ void ShowPresets::applyTiming(const QJsonObject &o)
 void ShowPresets::beforeOpen(const QString &location)
 {
     const QString name = presetFor(location);
+    const QString prevActive = m_active;
+    const QJsonObject prevBase = m_base;
     if (!name.isEmpty()) {
         if (m_active.isEmpty())
             m_base = capture(false); // what to return to after this show
@@ -209,8 +211,10 @@ void ShowPresets::beforeOpen(const QString &location)
         }
         m_base = capture(false);
     }
-    save();
-    emit changed();
+    if (m_active != prevActive || m_base != prevBase) {
+        save();
+        emit changed();
+    }
 }
 
 void ShowPresets::afterOpen()

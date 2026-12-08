@@ -28,6 +28,7 @@ public:
     KeyMap all() const;
     KeyMap defaults() const;
     void setAll(const KeyMap &keys);
+    void reload(); // drops cached keys after a profile switch
     // The action's shortcuts follow the user's choice from now on.
     void bind(QAction *action, const QString &id);
     // "Ctrl + Shift + O", "→", "Space".
@@ -39,7 +40,10 @@ signals:
 
 private:
     Shortcuts();
+    void ensureLoaded() const;
     QList<Def> m_defs;
+    mutable KeyMap m_cache;
+    mutable bool m_loaded = false;
 };
 
 class KeyField;

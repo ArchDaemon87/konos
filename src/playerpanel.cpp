@@ -215,15 +215,21 @@ PlayerPanel::PlayerPanel(Player *player, QWidget *parent) : QWidget(parent), m_p
     v->addWidget(m_stack, 1);
 
     connect(m_player, &Player::mediaChanged, this, [this] {
+        if (!isVisible())
+            return;
         refreshBookmarks();
         refreshChapters();
     });
-    connect(m_player, &Player::chaptersChanged, this, &PlayerPanel::refreshChapters);
-    connect(m_player, &Player::lengthChanged, this, &PlayerPanel::refreshChapters);
+    connect(m_player, &Player::chaptersChanged, this, [this] {
+        if (isVisible())
+            refreshChapters();
+    });
+    connect(m_player, &Player::lengthChanged, this, [this] {
+        if (isVisible())
+            refreshChapters();
+    });
     connect(m_player, &Player::stateChanged, this, [this] { m_markAdd->setEnabled(m_player->hasMedia()); });
     setTab(QueueTab);
-    refreshBookmarks();
-    refreshChapters();
 }
 
 void PlayerPanel::resizeEvent(QResizeEvent *e)

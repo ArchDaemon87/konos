@@ -30,8 +30,12 @@ default:
 
 .build:
   stage: build
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
   cache:
-    key: ccache-$CI_COMMIT_REF_SLUG
+    key: ccache-$CI_JOB_NAME-$CI_COMMIT_REF_SLUG
     paths:
       - .ccache
   variables:
@@ -79,6 +83,7 @@ test:
 # must stay public (Settings -> Pages) or downloads need a GitLab login.
 pages:
   stage: deploy
+  dependencies: []
   rules:
     - if: $CI_COMMIT_TAG
   before_script:
@@ -106,6 +111,7 @@ pages:
 # A human-readable release page pointing at the files the pages job publishes.
 release:
   stage: deploy
+  needs: [pages]
   image: registry.gitlab.com/gitlab-org/release-cli:latest
   rules:
     - if: $CI_COMMIT_TAG

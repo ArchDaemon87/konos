@@ -3,6 +3,8 @@
 #include <QAbstractButton>
 #include <QComboBox>
 #include <QLabel>
+#include <QLinearGradient>
+#include <QPainterPath>
 #include <QRadioButton>
 #include <QVector>
 #include <QWidget>
@@ -132,7 +134,7 @@ public:
     void setHoverTracking(bool on) { m_hoverTracking = on; setMouseTracking(on); }
     bool isDragging() const { return m_dragging; }
     // Draw the track as a waveform (bars of these 0..1 peaks) instead of a bar.
-    void setWaveform(const QVector<float> &peaks) { m_wave = peaks; update(); }
+    void setWaveform(const QVector<float> &peaks) { m_wave = peaks; m_binnedWidth = -1; update(); }
 
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
@@ -169,6 +171,8 @@ private:
     bool m_dragging = false;
     bool m_hoverTracking = false;
     QVector<float> m_wave;
+    mutable QVector<float> m_binned;
+    mutable int m_binnedWidth = -1;
     qreal m_hoverX = -1;
 };
 
@@ -196,6 +200,9 @@ private:
     int m_value = 80;
     int m_max = 125;
     bool m_muted = false;
+    QPainterPath m_wedge;
+    QLinearGradient m_gradNormal;
+    QLinearGradient m_gradMuted;
 };
 
 // OFF [■]  /  ON [■] toggle.

@@ -2,11 +2,14 @@
 #include "theme.h"
 
 #include <QFileInfo>
+#include <QMutex>
 #include <QPainter>
 #include <QPainterPath>
 #include <QThreadPool>
 #include <QUrl>
 #include <atomic>
+#include <cstring>
+#include <new>
 #include <vlc/vlc.h>
 
 // One hidden player for one file. Lives until stopped in the background;
@@ -16,30 +19,61 @@ struct SeekPreviewer::Session {
     int id = 0;
     QString location;
     QSize size;
-    QByteArray buffer;
+    unsigned pitch = 0;
+    QMutex bufMutex;
+    uchar *buffers[2]{nullptr, nullptr};
+    int lockedIdx = -1;
+    int readyIdx = 0;
     libvlc_media_player_t *mp = nullptr;
-    std::atomic<bool> wanted{false};
+    std::atomic<int> wantedRequest{0}; // >0: deliver next decoded frame for this request id
+
+    ~Session()
+    {
+        for (uchar *p : buffers)
+            if (p)
+                ::operator delete(p, std::align_val_t{32});
+    }
 };
 
 static void *previewLock(void *opaque, void **planes)
 {
     auto *s = static_cast<SeekPreviewer::Session *>(opaque);
-    planes[0] = s->buffer.data();
-    return nullptr;
+    QMutexLocker lock(&s->bufMutex);
+    const int idx = 1 - s->readyIdx;
+    s->lockedIdx = idx;
+    planes[0] = s->buffers[idx];
+    return reinterpret_cast<void *>(uintptr_t(idx + 1));
 }
 
-static void previewDisplay(void *opaque, void *)
+static void previewUnlock(void *opaque, void *picture, void *const *)
 {
-    // Called on libVLC's video thread; only the first picture after a request
-    // is wanted. The next lock() comes from this same thread, so the buffer is
-    // stable while it's copied.
     auto *s = static_cast<SeekPreviewer::Session *>(opaque);
-    if (!s->wanted.exchange(false))
+    const int idx = int(reinterpret_cast<uintptr_t>(picture)) - 1;
+    QMutexLocker lock(&s->bufMutex);
+    if (idx == 0 || idx == 1)
+        s->readyIdx = idx;
+    s->lockedIdx = -1;
+}
+
+static void previewDisplay(void *opaque, void *picture)
+{
+    auto *s = static_cast<SeekPreviewer::Session *>(opaque);
+    const int reqId = s->wantedRequest.exchange(0);
+    if (reqId <= 0)
         return;
-    const QImage image = QImage(reinterpret_cast<const uchar *>(s->buffer.constData()), s->size.width(),
-                                s->size.height(), s->size.width() * 4, QImage::Format_RGB32)
-                             .copy();
-    QMetaObject::invokeMethod(s->owner, [owner = s->owner, id = s->id, image] { owner->onFrame(id, image); },
+    const int idx = int(reinterpret_cast<uintptr_t>(picture)) - 1;
+    QImage image;
+    {
+        QMutexLocker lock(&s->bufMutex);
+        const int src = (idx == 0 || idx == 1) ? idx : s->readyIdx;
+        if (s->buffers[src])
+            image = QImage(s->buffers[src], s->size.width(), s->size.height(), int(s->pitch), QImage::Format_RGB32)
+                        .copy();
+    }
+    if (image.isNull())
+        return;
+    QMetaObject::invokeMethod(s->owner,
+                              [owner = s->owner, id = s->id, reqId, image] { owner->onFrame(id, reqId, image); },
                               Qt::QueuedConnection);
 }
 
@@ -47,7 +81,10 @@ SeekPreviewer::SeekPreviewer(QObject *parent) : QObject(parent)
 {
     m_idle.setSingleShot(true);
     m_idle.setInterval(15000);
-    connect(&m_idle, &QTimer::timeout, this, &SeekPreviewer::endSession);
+    connect(&m_idle, &QTimer::timeout, this, [this] {
+        endSession();
+        m_cache.clear();
+    });
     m_stuck.setSingleShot(true);
     connect(&m_stuck, &QTimer::timeout, this, [this] {
         // No picture: past the last frame (the player has ended) or a broken
@@ -87,12 +124,13 @@ void SeekPreviewer::request(const QString &location, qint64 timeMs, const QSize 
         m_cache.clear();
         m_cacheFor = location;
     }
-    if (const auto it = m_cache.constFind(key); it != m_cache.cend()) {
-        emit frameReady(key, *it);
+    if (QImage *hit = m_cache.object(key)) {
+        emit frameReady(key, *hit);
         return;
     }
     // Even dimensions keep libVLC's scaler happy.
-    const QSize size(width & ~1, qMax(2, int(qRound(double(width) * aspect.height() / aspect.width())) & ~1));
+    const int w = qMax(2, width & ~1);
+    const QSize size(w, qMax(2, int(qRound(double(w) * aspect.height() / aspect.width())) & ~1));
     if (!m_session || m_session->location != location || m_session->size != size) {
         startSession(location, size, key);
         return;
@@ -135,20 +173,25 @@ void SeekPreviewer::startSession(const QString &location, const QSize &size, qin
     s->id = m_nextId++;
     s->location = location;
     s->size = size;
-    s->buffer.resize(size.width() * size.height() * 4 + 64);
+    s->pitch = (unsigned(size.width()) * 4 + 31) & ~31u;
+    const size_t bytes = size_t(s->pitch) * size_t(size.height() + 4);
+    for (uchar *&buf : s->buffers) {
+        buf = static_cast<uchar *>(::operator new(bytes, std::align_val_t{32}));
+        std::memset(buf, 0, bytes);
+    }
     s->mp = libvlc_media_player_new_from_media(media);
     libvlc_media_release(media);
     if (!s->mp) {
         delete s;
         return;
     }
-    libvlc_video_set_callbacks(s->mp, previewLock, nullptr, previewDisplay, s);
-    libvlc_video_set_format(s->mp, "RV32", unsigned(size.width()), unsigned(size.height()), unsigned(size.width() * 4));
+    libvlc_video_set_callbacks(s->mp, previewLock, previewUnlock, previewDisplay, s);
+    libvlc_video_set_format(s->mp, "RV32", unsigned(size.width()), unsigned(size.height()), s->pitch);
     m_session = s;
     m_inflight = key;
     m_pending = -1;
     m_busy = true;
-    s->wanted = true;
+    s->wantedRequest.store(m_nextId++);
     libvlc_media_player_play(s->mp);
     m_stuck.start(5000); // opening takes longer than a seek
 }
@@ -177,20 +220,24 @@ void SeekPreviewer::issue()
         return;
     m_inflight = std::exchange(m_pending, -1);
     m_busy = true;
-    m_session->wanted = true;
+    // Pause before seeking and arm wantedRequest *after* set_time so an
+    // already-queued frame from the previous timestamp can't poison the cache.
+    m_session->wantedRequest.store(0);
+    libvlc_media_player_set_pause(m_session->mp, 1);
     libvlc_media_player_set_time(m_session->mp, m_inflight);
+    m_session->wantedRequest.store(m_nextId++);
+    libvlc_media_player_set_pause(m_session->mp, 0);
     m_stuck.start(2500);
 }
 
-void SeekPreviewer::onFrame(int id, const QImage &image)
+void SeekPreviewer::onFrame(int id, int /*requestId*/, const QImage &image)
 {
     if (!m_session || id != m_session->id)
         return;
     m_stuck.stop();
     m_busy = false;
-    if (m_cache.size() > 600)
-        m_cache.clear();
-    m_cache.insert(m_inflight, image);
+    const qsizetype kb = qMax<qsizetype>(1, image.sizeInBytes() / 1024);
+    m_cache.insert(m_inflight, new QImage(image), int(kb));
     emit frameReady(m_inflight, image);
     if (m_pending >= 0 && m_pending != m_inflight) {
         issue();
@@ -216,7 +263,10 @@ void SeekPreviewPopup::showAt(const QPoint &anchor, const QString &time, const Q
     const int pad = 8, timeH = 30;
     QSize s;
     if (aspect.isEmpty()) {
-        s = QSize(QFontMetrics(font()).horizontalAdvance(time) + 28, 32);
+        QFont f = font();
+        f.setPixelSize(13);
+        f.setFeature(QFont::Tag("tnum"), 1);
+        s = QSize(QFontMetrics(f).horizontalAdvance(time) + 28, 32);
     } else {
         const QSize t = thumbSize(aspect);
         s = QSize(qMax(t.width(), 110) + 2 * pad, t.height() + pad + timeH);

@@ -205,6 +205,7 @@ void LibraryView::openAlbumPanel(const QString &albumPath)
     spacer->setData(anchor, AnchorRole);
     spacer->setData(QSize(width - 8, panel->heightForWidth(width - 28) + 24), Qt::SizeHintRole);
     m_model->appendRow(spacer);
+    m_proxy->sort(0, m_sortDesc ? Qt::DescendingOrder : Qt::AscendingOrder);
     m_albumSpacer = spacer;
     m_albumHost = host;
     m_albumPanel = panel;
@@ -364,9 +365,10 @@ Library::Pin LibraryView::pinFor(const QModelIndex &index) const
     case EntryKind::Playlist:
         return {"playlist", path, name};
     case EntryKind::Group:
+        // Use ASCII Unit Separator (\x1f) because MusicIndex::albumKey() uses '\n'.
         if (path.startsWith("a:"))
-            return {"music", m_loc.music + "\n" + m_loc.group.mid(2) + "\n" + path.mid(2), name};
-        return {"music", m_loc.music + "\n" + path.mid(2) + "\n", name};
+            return {"music", m_loc.music + "\x1f" + m_loc.group.mid(2) + "\x1f" + path.mid(2), name};
+        return {"music", m_loc.music + "\x1f" + path.mid(2) + "\x1f", name};
     case EntryKind::Video:
     case EntryKind::Audio:
     case EntryKind::Stream:
@@ -374,7 +376,7 @@ Library::Pin LibraryView::pinFor(const QModelIndex &index) const
     case EntryKind::Category:
         if (m_loc.section == Section::Network)
             return {"network", path, name};
-        return {"music", path + "\n\n", name};
+        return {"music", path + "\x1f\x1f", name};
     default:
         return {};
     }
@@ -393,7 +395,7 @@ Library::Pin LibraryView::pinForHere() const
     case Section::Videos:
     case Section::Music:
         if (m_loc.section == Section::Music && !m_loc.music.isEmpty() && m_loc.music != "folders")
-            return {"music", m_loc.music + "\n" + m_loc.group.mid(2) + "\n" + m_loc.album.mid(2), name};
+            return {"music", m_loc.music + "\x1f" + m_loc.group.mid(2) + "\x1f" + m_loc.album.mid(2), name};
         if (!m_loc.path.isEmpty())
             return {"folder", m_loc.path, QFileInfo(m_loc.path).fileName(), int(m_loc.section)};
         return {};
@@ -431,9 +433,24 @@ void LibraryView::openPin(const Library::Pin &pin)
     } else if (pin.kind == "playlist") {
         navigate({Section::Playlists, {}, pin.target});
     } else if (pin.kind == "music") {
-        const QStringList parts = pin.target.split('\n');
-        const QString group = parts.value(1), album = parts.value(2);
-        navigate({Section::Music, {}, {}, parts.value(0), group.isEmpty() && album.isEmpty() ? QString() : "g:" + group,
+        QString view, group, album;
+        if (pin.target.contains(QLatin1Char('\x1f'))) {
+            const QStringList parts = pin.target.split(QLatin1Char('\x1f'));
+            view = parts.value(0);
+            group = parts.value(1);
+            album = parts.value(2);
+        } else {
+            // Legacy '\n'-delimited pins: recover albumKey ("album\nalbumArtist") where possible.
+            const QStringList parts = pin.target.split(QLatin1Char('\n'));
+            view = parts.value(0);
+            if (view == "albums" && parts.size() >= 3) {
+                group = parts.value(1) + '\n' + parts.value(2);
+            } else {
+                group = parts.value(1);
+                album = parts.size() > 3 ? parts.mid(2).join(QLatin1Char('\n')) : parts.value(2);
+            }
+        }
+        navigate({Section::Music, {}, {}, view, group.isEmpty() && album.isEmpty() ? QString() : "g:" + group,
                   album.isEmpty() ? QString() : "a:" + album});
     } else if (pin.kind == "channels") {
         navigate({Section::Network, "m3u:" + pin.target});
@@ -607,16 +624,11 @@ void LibraryView::showContextMenu(const QPoint &pos)
             menu.addAction(theme().icon("trash", accent), tr("Remove %1 from queue").arg(sel.size()), this,
                            [this, orders] { emit queueRemoveRowsRequested(orders); });
         if (m_loc.section == Section::Recent || m_loc.section == Section::Home)
-            menu.addAction(theme().icon("trash", accent), tr("Remove %1 from recent").arg(sel.size()), this, [paths] {
-                for (const QString &p : paths)
-                    library().removeRecent(p);
-            });
+            menu.addAction(theme().icon("trash", accent), tr("Remove %1 from recent").arg(sel.size()), this,
+                           [paths] { library().removeRecents(paths); });
         if (m_loc.section == Section::Playlists && !m_loc.playlist.isEmpty())
             menu.addAction(theme().icon("trash", accent), tr("Remove %1 from playlist").arg(sel.size()), this,
-                           [pl = m_loc.playlist, orders] {
-                               for (int o : orders)
-                                   library().removeFromPlaylist(pl, o);
-                           });
+                           [pl = m_loc.playlist, orders] { library().removeFromPlaylist(pl, orders); });
         addEditMenu(menu, sel); // albums or artists: edit them all at once
         menu.exec(menuAt);
         return;

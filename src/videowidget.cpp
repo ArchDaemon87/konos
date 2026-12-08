@@ -107,9 +107,15 @@ void VideoWidget::loadArtwork()
 
 VideoWidget::~VideoWidget()
 {
-    makeCurrent();
-    releaseGL();
-    doneCurrent();
+    // Disconnect before ~QOpenGLWidget destroys its context: otherwise the
+    // aboutToBeDestroyed lambda fires after VideoWidget's members (including
+    // m_vbo) have already been destroyed, crashing in QOpenGLBuffer::destroy().
+    disconnect(m_glDestroyConn);
+    if (context() && context()->isValid()) {
+        makeCurrent();
+        releaseGL();
+        doneCurrent();
+    }
 }
 
 static const char *vertexShader = R"(
@@ -201,20 +207,23 @@ void VideoWidget::initializeGL()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     m_uploaded = 0;
-    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
-        makeCurrent();
-        releaseGL();
-        doneCurrent();
+    disconnect(m_glDestroyConn);
+    m_glDestroyConn = connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
+        if (context() && context()->isValid()) {
+            makeCurrent();
+            releaseGL();
+            doneCurrent();
+        }
     }, Qt::DirectConnection);
 }
 
 void VideoWidget::releaseGL()
 {
-    if (m_textures[0] || m_textures[1] || m_textures[2]) {
+    const bool hasCtx = QOpenGLContext::currentContext() != nullptr;
+    if (hasCtx && (m_textures[0] || m_textures[1] || m_textures[2]))
         glDeleteTextures(3, m_textures);
-        m_textures[0] = m_textures[1] = m_textures[2] = 0;
-    }
-    if (m_vbo.isCreated())
+    m_textures[0] = m_textures[1] = m_textures[2] = 0;
+    if (hasCtx && m_vbo.isCreated())
         m_vbo.destroy();
     delete m_program;
     m_program = nullptr;

@@ -19,6 +19,7 @@
 #include "librarylocation.h"
 #include "locations.h"
 #include "mainwindow.h"
+#include "player.h"
 #include "portalfilepicker.h"
 #include "prefs.h"
 #include "shortcuts.h"
@@ -232,6 +233,7 @@ private slots:
     void catalogsMatchTheEnglishOne();
     void portalFiltersParseQtFormat();
     void fileDialogsDelegateToInjectedPicker();
+    void playerOpenPausedDoesNotStartPlayback();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -864,6 +866,39 @@ void KonosTests::fileDialogsDelegateToInjectedPicker()
     QVERIFY(fake.lastRequest.save);
     QCOMPARE(fake.lastRequest.currentFolder, QString("/tmp"));
     QCOMPARE(fake.lastRequest.currentName, QString("out.m3u8"));
+}
+
+void KonosTests::playerOpenPausedDoesNotStartPlayback()
+{
+    QTemporaryDir dir;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    prefs().set("audio/output", "dummy");
+
+    const QString dummyTrack = dir.filePath("sample.mp3");
+    QVERIFY(writeBytes(dummyTrack, QByteArray(128, '\0')));
+
+    Player player;
+    QVERIFY(player.isValid());
+    QSignalSpy states(&player, &Player::stateChanged);
+
+    player.open(dummyTrack, 42000, true);
+    QTest::qWait(150);
+
+    QCOMPARE(player.state(), Player::Paused);
+    QCOMPARE(player.time(), 42000);
+    for (const QList<QVariant> &args : states) {
+        const auto s = args.first().value<Player::State>();
+        QVERIFY(s != Player::Playing && s != Player::Opening);
+    }
+
+    player.seek(60000);
+    QCOMPARE(player.state(), Player::Paused);
+    QCOMPARE(player.time(), 60000);
+
+    player.stop();
+    QCOMPARE(player.state(), Player::Stopped);
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

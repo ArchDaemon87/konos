@@ -699,11 +699,10 @@ QIcon Theme::icon(const QString &name, const QColor &color) const
 
 void Theme::paintLogo(QPainter *p, const QRectF &r, const QColor &accent)
 {
-    // The Konos mark in its own colours (so accent goes unused): the app icon
-    // without its tile, made by packaging/make-icon.py. Kept scaled per size,
-    // since it's drawn small in the title bar and large on the empty player.
+    // Renders the Omarchy-styled Konos SVG icon, cached per pixel size so it
+    // stays razor sharp in both the title bar and the empty player view.
     Q_UNUSED(accent);
-    static const QImage mark(":/konos-mark.png");
+    static QSvgRenderer renderer(QStringLiteral(":/konos.svg"));
     static QHash<int, QPixmap> scaled;
     const qreal side = qMin(r.width(), r.height());
     const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 1.0;
@@ -711,7 +710,12 @@ void Theme::paintLogo(QPainter *p, const QRectF &r, const QColor &accent)
     if (!scaled.contains(px)) {
         if (scaled.size() > 16)
             scaled.clear();
-        QPixmap pm = QPixmap::fromImage(mark.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter rp(&pm);
+        rp.setRenderHint(QPainter::Antialiasing);
+        renderer.render(&rp, QRectF(0, 0, px, px));
+        rp.end();
         pm.setDevicePixelRatio(dpr);
         scaled.insert(px, pm);
     }

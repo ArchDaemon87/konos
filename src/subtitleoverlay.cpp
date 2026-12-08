@@ -31,19 +31,40 @@
 namespace {
 
 // Languages offered for downloads, as OpenSubtitles codes.
-const QList<QPair<QString, QString>> &languages()
+QList<QPair<QString, QString>> languages()
 {
-    static const QList<QPair<QString, QString>> l = {
-        {"en", "English"},     {"es", "Spanish"},     {"fr", "French"},     {"de", "German"},
-        {"it", "Italian"},     {"pt-pt", "Portuguese"}, {"pt-br", "Portuguese (Brazil)"},
-        {"nl", "Dutch"},       {"pl", "Polish"},      {"ru", "Russian"},    {"uk", "Ukrainian"},
-        {"sv", "Swedish"},     {"da", "Danish"},      {"no", "Norwegian"},  {"fi", "Finnish"},
-        {"cs", "Czech"},       {"hu", "Hungarian"},   {"ro", "Romanian"},   {"el", "Greek"},
-        {"tr", "Turkish"},     {"ar", "Arabic"},      {"he", "Hebrew"},     {"hi", "Hindi"},
-        {"id", "Indonesian"},  {"vi", "Vietnamese"},  {"th", "Thai"},       {"ja", "Japanese"},
-        {"ko", "Korean"},      {"zh-cn", "Chinese (Simplified)"},           {"zh-tw", "Chinese (Traditional)"},
+    return {
+        {"en", QObject::tr("English")},
+        {"es", QObject::tr("Spanish")},
+        {"fr", QObject::tr("French")},
+        {"de", QObject::tr("German")},
+        {"it", QObject::tr("Italian")},
+        {"pt-pt", QObject::tr("Portuguese")},
+        {"pt-br", QObject::tr("Portuguese (Brazil)")},
+        {"nl", QObject::tr("Dutch")},
+        {"pl", QObject::tr("Polish")},
+        {"ru", QObject::tr("Russian")},
+        {"uk", QObject::tr("Ukrainian")},
+        {"sv", QObject::tr("Swedish")},
+        {"da", QObject::tr("Danish")},
+        {"no", QObject::tr("Norwegian")},
+        {"fi", QObject::tr("Finnish")},
+        {"cs", QObject::tr("Czech")},
+        {"hu", QObject::tr("Hungarian")},
+        {"ro", QObject::tr("Romanian")},
+        {"el", QObject::tr("Greek")},
+        {"tr", QObject::tr("Turkish")},
+        {"ar", QObject::tr("Arabic")},
+        {"he", QObject::tr("Hebrew")},
+        {"hi", QObject::tr("Hindi")},
+        {"id", QObject::tr("Indonesian")},
+        {"vi", QObject::tr("Vietnamese")},
+        {"th", QObject::tr("Thai")},
+        {"ja", QObject::tr("Japanese")},
+        {"ko", QObject::tr("Korean")},
+        {"zh-cn", QObject::tr("Chinese (Simplified)")},
+        {"zh-tw", QObject::tr("Chinese (Traditional)")},
     };
-    return l;
 }
 
 QString localPath(const QString &location)
@@ -173,7 +194,7 @@ SubtitleOverlay::SubtitleOverlay(Player *player, QWidget *parent)
     connect(&theme(), &Theme::changed, icon, refreshIcon);
     m_language = new Dropdown;
     for (const auto &[code, name] : languages())
-        m_language->addItem(tr(name.toUtf8().constData()), code);
+        m_language->addItem(name, code);
     m_language->setMinimumWidth(130);
     m_language->setMaximumWidth(220);
     m_search->setMinimumWidth(220);

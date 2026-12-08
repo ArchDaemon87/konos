@@ -5,11 +5,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHash>
+#include <QObject>
 #include <QStorageInfo>
 
 namespace Disc {
-
-static QString tr(const char *text) { return QCoreApplication::translate("Disc", text); }
 
 // udev stores device properties as "E:KEY=value" lines in /run/udev/data/b<major>:<minor>.
 static QHash<QString, QString> udevProperties(const QString &blockName)
@@ -119,11 +118,11 @@ QString Drive::name() const
         return label;
     const QString drive = model.isEmpty() ? device : model;
     switch (type) {
-    case Type::Dvd: return tr("DVD in %1").arg(drive);
-    case Type::BluRay: return tr("Blu-ray in %1").arg(drive);
-    case Type::AudioCd: return tr("Audio CD in %1").arg(drive);
-    case Type::VideoCd: return tr("Video CD in %1").arg(drive);
-    case Type::Data: return tr("Disc in %1").arg(drive);
+    case Type::Dvd: return QObject::tr("DVD in %1").arg(drive);
+    case Type::BluRay: return QObject::tr("Blu-ray in %1").arg(drive);
+    case Type::AudioCd: return QObject::tr("Audio CD in %1").arg(drive);
+    case Type::VideoCd: return QObject::tr("Video CD in %1").arg(drive);
+    case Type::Data: return QObject::tr("Disc in %1").arg(drive);
     case Type::Empty: break;
     }
     return drive;
@@ -148,7 +147,7 @@ QString displayName(const QString &location)
         path.truncate(hash);
     }
     if (scheme == "cdda")
-        return track.isEmpty() ? tr("Audio CD") : tr("Audio CD — Track %1").arg(track);
+        return track.isEmpty() ? QObject::tr("Audio CD") : QObject::tr("Audio CD — Track %1").arg(track);
 
     // Views ask for this on every repaint; don't rescan the drives each time.
     static QList<Drive> cache;
@@ -162,10 +161,10 @@ QString displayName(const QString &location)
             return d.label;
     }
     if (scheme == "bluray")
-        return tr("Blu-ray");
+        return QObject::tr("Blu-ray");
     if (scheme == "vcd")
-        return tr("Video CD");
-    return tr("DVD");
+        return QObject::tr("Video CD");
+    return QObject::tr("DVD");
 }
 
 QString copyProtection(const QString &location)
@@ -190,7 +189,7 @@ QString copyProtection(const QString &location)
     const bool aacs = disc.exists("AACS") || disc.exists("aacs");
     const bool bdplus = disc.exists("BDSVM") || disc.exists("bdsvm");
     if (aacs && bdplus)
-        return tr("AACS and BD+");
+        return QObject::tr("AACS and BD+");
     if (aacs)
         return QStringLiteral("AACS");
     if (bdplus)
@@ -200,7 +199,7 @@ QString copyProtection(const QString &location)
 
 QString copyProtectionMessage(const QString &location)
 {
-    return tr("This Blu-ray is copy-protected (%1), so Konos can't play it.\n\n"
+    return QObject::tr("This Blu-ray is copy-protected (%1), so Konos can't play it.\n\n"
               "This is a legal limit, not a technical one: playing it would mean getting past its copy "
               "protection, which the law in many countries doesn't allow, so Konos (like VLC) doesn't "
               "include a way to.\n\n"

@@ -4,20 +4,26 @@
 #include "musicindex.h"
 #include "prefs.h"
 #include "theme.h"
+#include "translator.h"
 #include "version.h"
 
+#include <QAction>
 #include <QApplication>
-#include <QTimer>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QDirIterator>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QKeyEvent>
+#include <QKeySequence>
 #include <QNetworkProxy>
 #include <QSettings>
+#include <QShortcut>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 
 static void applyAppProxy()
@@ -75,6 +81,18 @@ int main(int argc, char *argv[])
     QApplication::setDesktopFileName(KONOS_APP_ID);
     QApplication app(argc, argv);
 
+    // Installed before anything is translated; follows ~/.config/omarchy/language
+    // live and sets default QLocale and layout direction (including RTL).
+    Translator translator;
+    app.installTranslator(&translator);
+    QObject::connect(&translator, &Translator::changed, &app, [] {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            w->setLayoutDirection(QGuiApplication::layoutDirection());
+            QEvent ev(QEvent::LanguageChange);
+            QCoreApplication::sendEvent(w, &ev);
+        }
+    });
+
     QCommandLineParser parser;
     parser.setApplicationDescription("Konos Media Player: a media player built on libVLC");
     parser.addHelpOption();
@@ -86,7 +104,8 @@ int main(int argc, char *argv[])
 
     migrateOldNames();
     // Before anything is saved: no settings at all means Konos's first run (onboarding).
-    app.setProperty("konosFirstRun", QSettings().allKeys().isEmpty());
+    const QString lookShot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT");
+    app.setProperty("konosFirstRun", lookShot.isEmpty() && QSettings().allKeys().isEmpty());
     {
         // 0.6: "Load matching subtitle files" (on/off) became a choice of how
         // closely the names must match; off stays off.
@@ -104,7 +123,7 @@ int main(int argc, char *argv[])
     font.setPixelSize(13);
     font.setHintingPreference(QFont::PreferNoHinting);
     app.setFont(font);
-    app.setWindowIcon(QIcon(":/konos.png"));
+    app.setWindowIcon(QIcon::fromTheme("konos", QIcon(":/konos.svg")));
     app.setStyle(new AppStyle);
 
     applyAppProxy();
@@ -121,8 +140,56 @@ int main(int argc, char *argv[])
     MainWindow window;
     window.show();
     // Read new or changed music tags in the background once the window is up.
-    QTimer::singleShot(2000, &window, [] { musicIndex().ensureScanned(); });
+    if (lookShot.isEmpty())
+        QTimer::singleShot(2000, &window, [] { musicIndex().ensureScanned(); });
     if (!parser.positionalArguments().isEmpty())
         window.openLocations(parser.positionalArguments(), parser.isSet(enqueue));
+
+    // `omarchy agent look app` runs the app offscreen with these set, to see
+    // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
+    // trigger the keys in OMARCHY_LOOK_KEYS through the window's actions and
+    // shortcuts, save the rendered window once it has settled, and quit.
+    if (!lookShot.isEmpty()) {
+        const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
+        if (size.size() == 2 && size[0].toInt() > 0 && size[1].toInt() > 0)
+            window.resize(size[0].toInt(), size[1].toInt());
+        const QStringList keys = qEnvironmentVariable("OMARCHY_LOOK_KEYS").split(' ', Qt::SkipEmptyParts);
+        for (int i = 0; i < keys.size(); ++i) {
+            QTimer::singleShot(800 + i * 300, &window, [&window, key = QKeySequence(keys[i])] {
+                bool handled = false;
+                for (QAction *action : window.findChildren<QAction *>()) {
+                    if (action->isEnabled() && action->shortcuts().contains(key)) {
+                        action->trigger();
+                        handled = true;
+                        break;
+                    }
+                }
+                if (!handled) {
+                    for (QShortcut *shortcut : window.findChildren<QShortcut *>()) {
+                        if (shortcut->isEnabled() && shortcut->keys().contains(key)) {
+                            QMetaObject::invokeMethod(shortcut, "activated");
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+                if (!handled && key.count() > 0) {
+                    const QKeyCombination combo = key[0];
+                    QWidget *target = QApplication::focusWidget() ? QApplication::focusWidget() : &window;
+                    QKeyEvent press(QEvent::KeyPress, combo.key(), combo.keyboardModifiers());
+                    QKeyEvent release(QEvent::KeyRelease, combo.key(), combo.keyboardModifiers());
+                    QCoreApplication::sendEvent(target, &press);
+                    QCoreApplication::sendEvent(target, &release);
+                }
+            });
+        }
+        const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS")
+                              ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS")
+                              : 1500;
+        QTimer::singleShot(800 + keys.size() * 300 + delay, &window, [&window, lookShot] {
+            window.grab().save(lookShot);
+            QCoreApplication::quit();
+        });
+    }
     return app.exec();
 }

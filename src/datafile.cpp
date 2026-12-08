@@ -25,6 +25,7 @@ bool write(const QString &path, const QByteArray &data)
 {
     QDir().mkpath(QFileInfo(path).absolutePath());
     QSaveFile f(path);
+    f.setDirectWriteFallback(false);
     if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size()) {
         f.cancelWriting();
         qWarning("Couldn't save %s: %s", qPrintable(path), qPrintable(f.errorString()));

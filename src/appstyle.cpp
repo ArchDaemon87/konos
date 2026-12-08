@@ -37,7 +37,8 @@ void AppStyle::drawPrimitive(PrimitiveElement element, const QStyleOption *optio
         p->setRenderHint(QPainter::Antialiasing);
         p->setPen(QPen(theme().pal().border, 1));
         p->setBrush(theme().tone(theme().isDark() ? QColor(0x23, 0x23, 0x23) : QColor(0xfa, 0xfa, 0xfa)));
-        p->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+        const int rad = theme().radius();
+        p->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), rad, rad);
         p->restore();
         return;
     }

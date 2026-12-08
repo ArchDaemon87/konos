@@ -1,20 +1,89 @@
+// Theme watching and Hyprland rounding follow Omacut (MIT, David Heinemeier Hansson).
 #include "theme.h"
 #include "prefs.h"
 
 #include <QCache>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QHash>
-#include <QRegularExpression>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
-#include <QPalette>
 #include <QPainterPath>
+#include <QPalette>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QStyleHints>
 #include <QSvgRenderer>
-#include <QTimer>
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+// Without Omarchy: a dark surface and Omarchy's fallback yellow.
+const QHash<QString, QColor> &omarchyFallbackColors()
+{
+    static const QHash<QString, QColor> colors{
+        {"accent", QColor("#FFD60A")},    {"background", QColor("#0e0e10")}, {"foreground", QColor("#e6e6e9")},
+        {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},      {"red", QColor("#f7768e")},
+        {"green", QColor("#9ece6a")},     {"yellow", QColor("#e0af68")},     {"orange", QColor("#ff9e64")},
+        {"blue", QColor("#7aa2f7")},      {"magenta", QColor("#bb9af7")},    {"cyan", QColor("#7dcfff")},
+    };
+    return colors;
+}
+
+// Older and hand-made themes name some colors differently. Each key takes the
+// first of its other names the theme has, in the order omarchy-theme-color tries them.
+const QList<QStringList> &omarchyAliases()
+{
+    static const QList<QStringList> aliases{
+        {"background", "bg", "color0"}, {"foreground", "fg", "color7"}, {"red", "color1"},
+        {"green", "color2"}, {"yellow", "color3"}, {"blue", "color4"}, {"magenta", "color5", "purple"},
+        {"cyan", "color6"}, {"muted", "color8", "dark_foreground"},
+        {"selection", "selection_background", "color8", "background"}, {"orange", "yellow"},
+    };
+    return aliases;
+}
+
+double relativeLuminance(const QColor &c)
+{
+    auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+    return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
+}
+
+int parseShellBaseSize(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return 0;
+    bool inFont = false;
+    static const QRegularExpression sectionRe(R"re(^\s*\[([^\]]+)\])re");
+    static const QRegularExpression sizeRe(R"re(^\s*base-size\s*=\s*([0-9]+)\s*(#.*)?$)re");
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (const auto sec = sectionRe.match(line); sec.hasMatch()) {
+            inFont = sec.captured(1).trimmed() == "font";
+            continue;
+        }
+        if (inFont) {
+            if (const auto m = sizeRe.match(line); m.hasMatch())
+                return qBound(9, m.captured(1).toInt(), 24);
+        }
+    }
+    return 0;
+}
+
+QString nearestExistingAncestor(QString path)
+{
+    while (!QFileInfo::exists(path) && path != "/" && !path.isEmpty())
+        path = QFileInfo(path).absolutePath();
+    return path;
+}
+
+} // namespace
 
 #ifdef KONOS_OMARCHY
 static constexpr const char *kModePref = "omarchy/theme";
@@ -160,7 +229,7 @@ static const QHash<QString, QString> &iconSources()
 
 Theme &Theme::instance()
 {
-    static Theme t;
+    static Theme t(QString{});
     return t;
 }
 
@@ -173,8 +242,7 @@ QList<QColor> Theme::accentChoices()
                        QColor(0x2A, 0xA1, 0x45), QColor(0x1F, 0x9D, 0xB8), QColor(0x33, 0x66, 0xD6),
                        QColor(0x8F, 0x45, 0xF2), QColor(0xEC, 0x50, 0xA8), QColor(0xA0, 0xA0, 0xA0)};
 #ifdef KONOS_OMARCHY
-    const Theme &t = instance();
-    c << (t.m_omLoaded ? t.m_omAccent : c.first());
+    c << instance().omarchyAccent();
 #endif
     return c;
 }
@@ -183,17 +251,16 @@ QStringList Theme::accentNames()
 {
     QStringList n = {"Orange", "Red", "Olive", "Green", "Teal", "Blue", "Purple", "Pink", "Gray"};
 #ifdef KONOS_OMARCHY
-    n << QCoreApplication::translate("Theme", "Omarchy theme");
+    n << tr("Omarchy theme");
 #endif
     return n;
 }
 
 QStringList Theme::modeNames()
 {
-    QStringList n = {QCoreApplication::translate("Theme", "Dark"), QCoreApplication::translate("Theme", "Light"),
-                     QCoreApplication::translate("Theme", "System")};
+    QStringList n = {tr("Dark"), tr("Light"), tr("System")};
 #ifdef KONOS_OMARCHY
-    n << QCoreApplication::translate("Theme", "Omarchy");
+    n << tr("Omarchy");
 #endif
     return n;
 }
@@ -216,7 +283,14 @@ void Theme::loadSaved()
     instance().setAccentIndex(prefs().integer(kAccentPref));
 }
 
-Theme::Theme()
+Theme::Theme(const QString &omarchyDirectory, QObject *parent, const QString &hyprctl,
+             const QString &hyprlandEvents, const QString &shellConfigPath)
+    : QObject(parent),
+      m_omDir(omarchyDirectory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : omarchyDirectory),
+      m_shellConfig(shellConfigPath.isEmpty()
+                        ? (omarchyDirectory.isEmpty() ? QDir::homePath() + "/.config/omarchy/shell.toml"
+                                                      : omarchyDirectory + "/shell.toml")
+                        : shellConfigPath)
 {
     m_dark.window = QColor(0x12, 0x12, 0x12);
     m_dark.chrome = QColor(0x1c, 0x1c, 0x1c);
@@ -246,33 +320,114 @@ Theme::Theme()
     m_light.videoBg = QColor(0x0a, 0x0a, 0x0a);
     m_light.knobOff = QColor(0xb0, 0xb0, 0xb0);
 
-    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
-        if (m_mode == System) {
-            updateAccentCache();
+    if (QGuiApplication::styleHints()) {
+        connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
+            if (m_mode == System) {
+                updateAccentCache();
+                emit changed();
+            }
+        });
+    }
+
+#ifdef KONOS_OMARCHY
+    // A theme switch replaces symlinks and files wholesale, so watch parents and
+    // re-arm after every change with a short debounce.
+    m_omReload.setSingleShot(true);
+    m_omReload.setInterval(80);
+    connect(&m_omReload, &QTimer::timeout, this, [this] {
+        const QHash<QString, QColor> oldColors = m_omColors;
+        const bool oldDark = m_omDark;
+        const bool oldLoaded = m_omLoaded;
+        const int oldTextSize = m_textSize;
+        loadOmarchy();
+        updateAccentCache();
+        if (oldColors != m_omColors || oldDark != m_omDark || oldLoaded != m_omLoaded || oldTextSize != m_textSize)
             emit changed();
+    });
+    auto schedule = [this] { m_omReload.start(); };
+    connect(&m_omWatcher, &QFileSystemWatcher::directoryChanged, this, schedule);
+    connect(&m_omWatcher, &QFileSystemWatcher::fileChanged, this, schedule);
+
+    // Corners follow Hyprland's effective rounding, which themes and personal
+    // overrides can both set, so ask hyprctl rather than reading its config.
+    // Without Hyprland the corners stay sharp, like Omarchy's default.
+    const bool hyprland = omarchyDirectory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
+    m_hyprctl = !hyprctl.isEmpty() ? hyprctl : hyprland ? QStandardPaths::findExecutable("hyprctl") : QString();
+    m_roundingTimeout.setSingleShot(true);
+    m_roundingTimeout.setInterval(500);
+    connect(&m_roundingTimeout, &QTimer::timeout, &m_roundingProcess, &QProcess::kill);
+    connect(&m_roundingProcess, &QProcess::errorOccurred, this, [this] { m_roundingTimeout.stop(); });
+    connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        m_roundingTimeout.stop();
+        const auto value = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object().value("int");
+        if (code == 0 && status == QProcess::NormalExit && value.isDouble() && value.toInt(-1) >= 0 &&
+            value.toInt() != m_radius) {
+            m_radius = value.toInt();
+            emit changed();
+        }
+        if (m_roundingAgain) {
+            m_roundingAgain = false;
+            refreshRounding();
         }
     });
 
-#ifdef KONOS_OMARCHY
-    // omarchy-theme-set replaces current/theme wholesale, so watch the parent
-    // directory too; the file watch is lost with the old copy and re-added.
-    m_omWatcher = new QFileSystemWatcher(this);
-    m_omReload = new QTimer(this);
-    m_omReload->setSingleShot(true);
-    m_omReload->setInterval(250);
-    connect(m_omReload, &QTimer::timeout, this, [this] {
-        const bool affected = m_mode == Omarchy || m_accent == kStockAccents;
-        loadOmarchy();
-        updateAccentCache();
-        if (affected)
-            emit changed();
+    // Hyprland announces a reload on its event socket once the new values are
+    // in effect (a theme switch, the user's own config), so ask again then
+    // rather than polling.
+    const QString events =
+        !hyprlandEvents.isEmpty()
+            ? hyprlandEvents
+            : (hyprland ? qEnvironmentVariable("XDG_RUNTIME_DIR") + "/hypr/" +
+                              qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE") + "/.socket2.sock"
+                        : QString());
+    connect(&m_events, &QLocalSocket::readyRead, this, [this] {
+        while (m_events.canReadLine())
+            if (m_events.readLine().startsWith("configreloaded>>"))
+                refreshRounding();
     });
-    auto schedule = [this] { m_omReload->start(); };
-    connect(m_omWatcher, &QFileSystemWatcher::directoryChanged, this, schedule);
-    connect(m_omWatcher, &QFileSystemWatcher::fileChanged, this, schedule);
+    connect(&m_events, &QLocalSocket::connected, this, [this] {
+        m_reconnect.setInterval(1000);
+        refreshRounding();
+    });
+    m_reconnect.setSingleShot(true);
+    m_reconnect.setInterval(1000);
+    connect(&m_events, &QLocalSocket::disconnected, &m_reconnect, qOverload<>(&QTimer::start));
+    connect(&m_events, &QLocalSocket::errorOccurred, &m_reconnect, qOverload<>(&QTimer::start));
+    connect(&m_reconnect, &QTimer::timeout, this, [this, events] {
+        m_reconnect.setInterval(std::min(m_reconnect.interval() * 2, 60000));
+        m_events.abort();
+        m_events.connectToServer(events, QIODevice::ReadOnly);
+    });
+    if (!events.isEmpty())
+        m_events.connectToServer(events, QIODevice::ReadOnly);
+    refreshRounding();
     loadOmarchy();
 #endif
     updateAccentCache();
+}
+
+Theme::~Theme()
+{
+    // Nothing reconnects or asks again while the members go.
+    m_events.disconnect();
+    m_roundingProcess.disconnect();
+    if (m_roundingProcess.state() != QProcess::NotRunning) {
+        m_roundingProcess.kill();
+        m_roundingProcess.waitForFinished(1000);
+    }
+}
+
+void Theme::refreshRounding()
+{
+    if (m_hyprctl.isEmpty())
+        return;
+    // A query still running may have read the value from before the reload.
+    if (m_roundingProcess.state() != QProcess::NotRunning) {
+        m_roundingAgain = true;
+        return;
+    }
+    m_roundingProcess.start(m_hyprctl, {"-j", "getoption", "decoration:rounding"});
+    m_roundingTimeout.start();
 }
 
 // Like mixColor, but t may fall outside 0..1 (shades beyond the background).
@@ -282,42 +437,110 @@ static QColor ramp(const QColor &a, const QColor &b, qreal t)
     return QColor::fromRgbF(ch(a.redF(), b.redF()), ch(a.greenF(), b.greenF()), ch(a.blueF(), b.blueF()));
 }
 
-static QString omarchyThemeDir()
+// Every `key = "#rrggbb"` in a colors.toml, quoted or bare, with or without a
+// trailing comment, and whether the theme is light: its `mode`, `theme_type`,
+// a light.mode file beside it, or failing all three a light background.
+Theme::OmarchyPalette Theme::readOmarchyColors(const QString &path)
 {
-    return QDir::homePath() + "/.local/state/omarchy/current/theme";
+    OmarchyPalette palette;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return palette;
+    static const QRegularExpression entry(
+        R"re(^\s*([a-z0-9_]+)\s*=\s*(["']?)(#[0-9a-fA-F]{6}|light|dark)\2\s*(#.*)?$)re");
+    QHash<QString, QString> modes;
+    while (!file.atEnd()) {
+        const auto match = entry.match(QString::fromUtf8(file.readLine()).trimmed());
+        if (!match.hasMatch())
+            continue;
+        const QString key = match.captured(1), value = match.captured(3);
+        if (value.startsWith('#'))
+            palette.colors.insert(key, QColor(value));
+        else
+            modes.insert(key, value);
+    }
+    for (const QStringList &names : omarchyAliases())
+        for (const QString &name : names.mid(1))
+            if (!palette.colors.contains(names.first()) && palette.colors.contains(name))
+                palette.colors.insert(names.first(), palette.colors.value(name));
+
+    QString mode = modes.value("mode", modes.value("theme_type"));
+    if (mode.isEmpty() && QFileInfo::exists(QFileInfo(path).absolutePath() + "/light.mode"))
+        mode = "light";
+    if (mode.isEmpty() && palette.colors.contains("background")) {
+        const QColor background = palette.colors.value("background");
+        mode = background.red() + background.green() + background.blue() > 382 ? "light" : "dark";
+    }
+    palette.light = mode == "light";
+    return palette;
+}
+
+int Theme::readShellTextSize(const QString &userShellPath, const QString &themeShellPath)
+{
+    if (const int userSize = parseShellBaseSize(userShellPath); userSize > 0)
+        return userSize;
+    if (!themeShellPath.isEmpty())
+        if (const int themeSize = parseShellBaseSize(themeShellPath); themeSize > 0)
+            return themeSize;
+    return 12;
+}
+
+QColor Theme::omarchyAccent() const
+{
+    return omarchyColor("accent");
+}
+
+QColor Theme::omarchyColor(const QString &key) const
+{
+    if (const auto it = m_omColors.constFind(key); it != m_omColors.constEnd() && it->isValid())
+        return *it;
+    return omarchyFallbackColors().value(key, omarchyFallbackColors().value("foreground"));
 }
 
 void Theme::loadOmarchy()
 {
-    const QString dir = omarchyThemeDir();
-    const QString path = dir + "/colors.toml";
-    for (const QString &watch : {QFileInfo(dir).path(), dir, path})
-        if (QFileInfo::exists(watch) && !m_omWatcher->files().contains(watch) && !m_omWatcher->directories().contains(watch))
-            m_omWatcher->addPath(watch);
+    const auto watched = m_omWatcher.files() + m_omWatcher.directories();
+    if (!watched.isEmpty())
+        m_omWatcher.removePaths(watched);
 
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        m_omLoaded = false; // mid-switch, or not an Omarchy desktop: keep the stock look
-        return;
-    }
-    // colors.toml is flat `key = "value"` pairs.
-    QHash<QString, QString> v;
-    static const QRegularExpression line(R"re(^\s*([A-Za-z_]+)\s*=\s*"([^"]*)")re");
-    for (const QByteArray &raw : file.readAll().split('\n'))
-        if (const auto m = line.match(QString::fromUtf8(raw)); m.hasMatch())
-            v.insert(m.captured(1), m.captured(2));
-    const QColor bg(v.value("background")), fg(v.value("foreground"));
+    // Watch the nearest existing ancestor too, so installing Omarchy or picking
+    // a first theme/text size works without restarting the app.
+    const QString themeDir = m_omDir + "/theme";
+    const QString colorsPath = themeDir + "/colors.toml";
+    const QString themeShellPath = themeDir + "/shell.toml";
+    const QString ancestor = nearestExistingAncestor(m_omDir);
+    const QString shellAncestor = nearestExistingAncestor(QFileInfo(m_shellConfig).absolutePath());
+    QStringList candidates{ancestor,       QFileInfo(ancestor).absolutePath(),
+                           m_omDir,        themeDir,
+                           colorsPath,     themeDir + "/light.mode",
+                           themeShellPath, shellAncestor,
+                           m_shellConfig};
+    candidates.removeDuplicates();
+    for (const QString &watch : candidates)
+        if (!watch.isEmpty() && QFileInfo::exists(watch))
+            m_omWatcher.addPath(watch);
+
+    m_textSize = readShellTextSize(m_shellConfig, themeShellPath);
+
+    const OmarchyPalette parsed = readOmarchyColors(colorsPath);
+    m_omColors = parsed.colors;
+    const QColor bg = parsed.colors.value("background");
+    const QColor fg = parsed.colors.value("foreground");
     if (!bg.isValid() || !fg.isValid()) {
         m_omLoaded = false;
+        m_omDark = true;
+        m_omAccent = omarchyFallbackColors().value("accent");
+        m_omGreen = omarchyFallbackColors().value("green");
         return;
     }
-    m_omDark = v.value("mode", "dark") != "light";
-    m_omAccent = QColor(v.value("accent"));
+
+    m_omDark = !parsed.light;
+    m_omAccent = parsed.colors.value("accent");
     if (!m_omAccent.isValid())
-        m_omAccent = QColor(v.value("blue"));
+        m_omAccent = parsed.colors.value("blue");
     if (!m_omAccent.isValid())
         m_omAccent = fg;
-    m_omGreen = QColor(v.value("green"));
+    m_omGreen = parsed.colors.value("green");
     if (!m_omGreen.isValid())
         m_omGreen = QColor(0x9c, 0xc4, 0x1e);
 
@@ -377,17 +600,17 @@ void Theme::updateAccentCache()
     if (m_accent >= 0 && m_accent < kStockAccents)
         m_cachedAccent = kStock[m_accent];
 #ifdef KONOS_OMARCHY
-    else if (m_accent == kStockAccents && m_omLoaded)
-        m_cachedAccent = m_omAccent;
+    else if (m_accent == kStockAccents)
+        m_cachedAccent = omarchyAccent();
 #endif
     else
         m_cachedAccent = kStock[0];
 
     m_cachedAccentFill = isDark() ? mixColor(tone(QColor(0x0b, 0x0b, 0x0b)), m_cachedAccent, 0.28)
                                   : mixColor(tone(QColor(0xff, 0xff, 0xff)), m_cachedAccent, 0.35);
-    m_cachedOnAccent = (m_accent == kStockAccents && qGray(m_cachedAccent.rgb()) < 110)
-                           ? QColor(0xf5, 0xf5, 0xf5)
-                           : QColor(0x16, 0x16, 0x16);
+    // Black or white, whichever reads on the accent (WCAG relative luminance).
+    m_cachedOnAccent =
+        relativeLuminance(m_cachedAccent) > 0.179 ? QColor(0x16, 0x16, 0x16) : QColor(0xf5, 0xf5, 0xf5);
 }
 
 QColor Theme::accent() const
@@ -532,100 +755,86 @@ QString Theme::styleSheet() const
     const Palette &c = pal();
     const QString acc = accent().name();
     const QString accFill = accentFill().name();
+    const int delta = m_textSize - 12;
+    const QString fs13 = QString::number(qMax(10, 13 + delta)) + "px";
+    const QString fs14 = QString::number(qMax(11, 14 + delta)) + "px";
+    const QString fs15 = QString::number(qMax(12, 15 + delta)) + "px";
+    const QString fs16 = QString::number(qMax(13, 16 + delta)) + "px";
+    const QString rad = QString::number(m_radius) + "px";
+    const QString radSm = QString::number(smallRadius()) + "px";
     QString css = QStringLiteral(R"(
-* { font-family: "Inter"; font-size: 13px; color: %text; outline: none; }
+* { font-family: "Inter"; font-size: %fs13; color: %text; outline: none; }
 QWidget#Root, QWidget#Library, QStackedWidget#Content { background: %window; }
 QWidget#Chrome { background: %chrome; }
 QWidget#SidePanel { background: %input; }
-QWidget#NavPanel { background: %panel; border-radius: 6px; }
-QWidget#Segmented { background: %input; border-radius: 8px; }
+QWidget#NavPanel { background: %panel; border-radius: %rad; }
+QWidget#Segmented { background: %input; border-radius: %rad; }
 QWidget#VideoArea { background: %video; }
 QLabel { background: transparent; color: %text; }
 QLabel[role="dim"] { color: %dim; }
 QLabel[role="muted"] { color: %muted; }
-QLabel[role="title"] { font-size: 15px; color: %text; }
-QLabel[role="heading"] { font-size: 16px; font-weight: 500; color: %text; }
-QLabel[role="section"] { color: %muted; font-size: 13px; }
-QLabel[role="time"] { color: %dim; font-size: 13px; }
-QLabel[role="crumb"] { color: %dim; font-size: 15px; }
-QLabel[role="crumbCurrent"] { color: %text; font-size: 15px; font-weight: 600; }
-QToolTip { background: %surface; color: %text; border: 1px solid %border; padding: 4px 8px; border-radius: 4px; }
-QLineEdit { background: %input; border: 1px solid transparent; border-radius: 6px; padding: 7px 12px;
+QLabel[role="title"] { font-size: %fs15; color: %text; }
+QLabel[role="heading"] { font-size: %fs16; font-weight: 500; color: %text; }
+QLabel[role="section"] { color: %muted; font-size: %fs13; }
+QLabel[role="time"] { color: %dim; font-size: %fs13; }
+QLabel[role="crumb"] { color: %dim; font-size: %fs15; }
+QLabel[role="crumbCurrent"] { color: %text; font-size: %fs15; font-weight: 600; }
+QToolTip { background: %surface; color: %text; border: 1px solid %border; padding: 4px 8px; border-radius: %radSm; }
+QLineEdit { background: %input; border: 1px solid transparent; border-radius: %rad; padding: 7px 12px;
             color: %text; selection-background-color: %acc; selection-color: %onAcc; }
 QLineEdit:focus { border: 1px solid %border; }
 QLineEdit[role="search"] { padding-left: 38px; background: %surfaceAlt; }
-QLineEdit[role="value"] { font-size: 14px; padding: 7px 14px; }
-QPushButton { background: %surface; border: none; border-radius: 6px; padding: 9px 18px; color: %text; font-weight: 500; }
+QLineEdit[role="value"] { font-size: %fs14; padding: 7px 14px; }
+QPushButton { background: %surface; border: none; border-radius: %rad; padding: 9px 18px; color: %text; font-weight: 500; }
 QPushButton:hover { background: %hover; }
 QPushButton:pressed { background: %selected; }
 QPushButton:disabled { color: %muted; }
-QPushButton[role="wide"] { background: %surface; padding: 12px; font-weight: 400; color: %dim; font-size: 15px; }
+QPushButton[role="wide"] { background: %surface; padding: 12px; font-weight: 400; color: %dim; font-size: %fs15; }
 QPushButton[role="wide"]:hover { background: %hover; color: %text; }
 QPushButton[role="link"] { background: transparent; color: %dim; font-weight: 400; padding: 8px; }
 QPushButton[role="link"]:hover { color: %text; }
 QPushButton[role="accent"] { background: %acc; color: %onAcc; }
 QPushButton[role="accent"]:hover { background: %accHover; }
-QPushButton[role="homeHeader"] { background: transparent; padding: 0; font-size: 16px; font-weight: 400;
+QPushButton[role="homeHeader"] { background: transparent; padding: 0; font-size: %fs16; font-weight: 400;
     color: %text; text-align: left; }
 QPushButton[role="homeHeader"]:hover { background: transparent; color: %acc; }
 QWidget#HomeContent { background: transparent; }
 QPushButton[role="accent"]:disabled { background: %surface; color: %muted; }
 QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: %scroll; border-radius: 3px; min-height: 30px; margin: 0 2px; }
+QScrollBar::handle:vertical { background: %scroll; border-radius: %radSm; min-height: 30px; margin: 0 2px; }
 QScrollBar::handle:vertical:hover { background: %muted; }
 QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QScrollBar::handle:horizontal { background: %scroll; border-radius: 3px; min-width: 30px; margin: 2px 0; }
+QScrollBar::handle:horizontal { background: %scroll; border-radius: %radSm; min-width: 30px; margin: 2px 0; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QListView, QListWidget, QTreeWidget { background: transparent; border: none; }
-QListWidget::item, QTreeWidget::item { padding: 6px 4px; border-radius: 4px; color: %dim; }
+QListWidget::item, QTreeWidget::item { padding: 6px 4px; border-radius: %radSm; color: %dim; }
 QListWidget::item:hover, QTreeWidget::item:hover { background: %hover; }
 QListWidget::item:selected, QTreeWidget::item:selected { background: %selected; color: %text; }
 QHeaderView::section { background: transparent; color: %muted; border: none; padding: 6px 4px; }
-QTreeWidget QLineEdit { padding: 0px 6px; margin: 0px; border-radius: 4px; border: 1px solid %acc; background: %input; }
-QComboBox QAbstractItemView { background: %surface; border: 1px solid %border; border-radius: 6px; padding: 4px;
+QTreeWidget QLineEdit { padding: 0px 6px; margin: 0px; border-radius: %radSm; border: 1px solid %acc; background: %input; }
+QComboBox QAbstractItemView { background: %surface; border: 1px solid %border; border-radius: %rad; padding: 4px;
                               selection-background-color: %hover; selection-color: %text; color: %dim; }
 QDialog { background: %chrome; }
 QMessageBox QLabel { color: %text; }
 QFrame[role="hline"] { background: %border; max-height: 1px; min-height: 1px; border: none; }
-QFrame[role="card"] { background: %surfaceAlt; border-radius: 8px; }
-QWidget#QuickSettings { background: %chrome; border-radius: 12px; border: 1px solid %border; }
-QWidget#SettingsPanel { background: %window; border-radius: 14px; }
-QWidget#SettingsNav { background: %panel; border-radius: 8px; }
-QFileDialog { background: %chrome; }
-QFileDialog QLabel { color: %dim; }
-QFileDialog QTreeView, QFileDialog QListView#listView { background: %input; border: none; border-radius: 8px;
-    padding: 4px; color: %text; selection-background-color: %accFill; selection-color: %text; }
-QFileDialog QTreeView::item, QFileDialog QListView#listView::item { padding: 5px 2px; color: %text; border: none; }
-QFileDialog QTreeView::item:hover, QFileDialog QListView#listView::item:hover { background: %hover; }
-QFileDialog QTreeView::item:selected, QFileDialog QListView#listView::item:selected { background: %accFill; color: %text; }
-QFileDialog QTreeView::branch { background: transparent; }
-QFileDialog QListView#sidebar { background: %panel; border: none; border-radius: 8px; padding: 6px; }
-QFileDialog QListView#sidebar::item { padding: 7px 6px; color: %dim; border-radius: 6px; }
-QFileDialog QListView#sidebar::item:hover { background: %hover; color: %text; }
-QFileDialog QListView#sidebar::item:selected { background: %selected; color: %text; }
-QFileDialog QHeaderView { background: %input; border: none; border-top-left-radius: 8px; border-top-right-radius: 8px; }
-QFileDialog QHeaderView::section { background: %input; color: %muted; border: none;
-    border-bottom: 1px solid %border; padding: 8px 6px; }
-QFileDialog QHeaderView::section:hover { color: %text; }
-QFileDialog QComboBox { background: %input; border: 1px solid transparent; border-radius: 6px; padding: 7px 12px;
-    color: %text; min-height: 18px; }
-QFileDialog QComboBox:focus { border: 1px solid %border; }
-QFileDialog QComboBox::drop-down { border: none; width: 28px; }
-QFileDialog QToolButton { background: transparent; border: none; border-radius: 6px; padding: 6px; }
-QFileDialog QToolButton:hover { background: %hover; }
-QFileDialog QToolButton:checked, QFileDialog QToolButton:pressed { background: %selected; }
-QFileDialog QToolButton:disabled { background: transparent; }
-QFileDialog QDialogButtonBox QPushButton { min-width: 92px; padding: 8px 18px; }
-QFileDialog QSplitter::handle { background: transparent; width: 8px; }
-QFileDialog QLineEdit { padding: 8px 12px; }
-QWidget#SubtitleWell { background: %input; border-radius: 8px; }
+QFrame[role="card"] { background: %surfaceAlt; border-radius: %rad; }
+QWidget#QuickSettings { background: %chrome; border-radius: %rad; border: 1px solid %border; }
+QWidget#SettingsPanel { background: %window; border-radius: %rad; }
+QWidget#SettingsNav { background: %panel; border-radius: %rad; }
+QWidget#SubtitleWell { background: %input; border-radius: %rad; }
 QWidget#SubtitleList { background: transparent; }
-QWidget#Toast { background: rgba(20,20,20,225); border-radius: 8px; }
+QWidget#Toast { background: rgba(20,20,20,225); border-radius: %rad; }
 QWidget#Toast QLabel { color: #e6e6e6; }
 )");
-    css.replace("%window", c.window.name())
+    css.replace("%fs13", fs13)
+        .replace("%fs14", fs14)
+        .replace("%fs15", fs15)
+        .replace("%fs16", fs16)
+        .replace("%radSm", radSm)
+        .replace("%rad", rad)
+        .replace("%window", c.window.name())
         .replace("%chrome", c.chrome.name())
         .replace("%panel", c.panel.name())
         .replace("%surfaceAlt", tone(isDark() ? QColor(0x1b, 0x1b, 0x1b) : QColor(0xec, 0xec, 0xec)).name())

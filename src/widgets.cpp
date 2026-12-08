@@ -93,7 +93,8 @@ QSize IconButton::sizeHint() const
         return QSize(m_iconSize + 14, m_iconSize + 14);
     QFont f = font();
     f.setPixelSize(m_labelPx);
-    return QSize(m_iconSize + 30 + QFontMetrics(f).horizontalAdvance(m_label), m_iconSize + 20);
+    const int extra = (m_check || m_chevron != 0) ? 24 : 0;
+    return QSize(m_iconSize + 40 + extra + QFontMetrics(f).horizontalAdvance(m_label), m_iconSize + 20);
 }
 
 void IconButton::enterEvent(QEnterEvent *)
@@ -114,14 +115,15 @@ void IconButton::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    const int rad = theme().radius();
     if (m_selected) {
         p.setPen(Qt::NoPen);
         p.setBrush(c.selected);
-        p.drawRoundedRect(r, 6, 6);
+        p.drawRoundedRect(r, rad, rad);
     } else if ((m_hover || isDown()) && m_hoverBg && isEnabled()) {
         p.setPen(Qt::NoPen);
         p.setBrush(c.hover);
-        p.drawRoundedRect(r, 6, 6);
+        p.drawRoundedRect(r, rad, rad);
     }
 
     QColor iconColor = m_iconColor.isValid() ? m_iconColor : (m_hover ? c.text : c.textDim);
@@ -135,25 +137,36 @@ void IconButton::paintEvent(QPaintEvent *)
         p.drawPixmap(QPointF((width() - m_iconSize) / 2.0, (height() - m_iconSize) / 2.0), pm);
         return;
     }
-    const int x = 12;
-    p.drawPixmap(QPointF(x, (height() - m_iconSize) / 2.0), pm);
+    const bool rtl = layoutDirection() == Qt::RightToLeft;
+    const int pad = 12;
+    const int mark = 15;
+    const int trailPad = (m_check || m_chevron != 0) ? (pad + mark + 8) : pad;
+    const qreal iconX = rtl ? (width() - pad - m_iconSize) : pad;
+    p.drawPixmap(QPointF(iconX, (height() - m_iconSize) / 2.0), pm);
+
     QFont f = font();
     f.setPixelSize(m_labelPx);
     p.setFont(f);
     p.setPen(m_selected || m_hover ? c.text : c.textDim);
-    p.drawText(QRect(x + m_iconSize + 14, 0, width(), height()), Qt::AlignVCenter | Qt::AlignLeft, m_label);
+    const int textLeft = rtl ? trailPad : (pad + m_iconSize + 14);
+    const int textWidth = qMax(0, width() - textLeft - (rtl ? (pad + m_iconSize + 14) : trailPad));
+    const int align = Qt::AlignVCenter | (rtl ? Qt::AlignRight : Qt::AlignLeft);
+    p.drawText(QRect(textLeft, 0, textWidth, height()), align,
+               QFontMetrics(f).elidedText(m_label, Qt::ElideRight, textWidth));
+
     // Trailing marks: the tick says "this is the view you are in", the chevron
     // says whether the group under this row is open.
-    const int mark = 15;
+    const qreal markX = rtl ? pad : (width() - pad - mark);
     if (m_check) {
         const QPixmap tick = theme().pixmap("check", theme().accent(), mark, devicePixelRatioF());
-        p.drawPixmap(QPointF(width() - 12 - mark, (height() - mark) / 2.0), tick);
+        p.drawPixmap(QPointF(markX, (height() - mark) / 2.0), tick);
     }
     if (m_chevron != 0) {
         const QColor col = m_hover ? c.text : c.textMuted;
-        const QPixmap chev = theme().pixmap(m_chevron > 0 ? "chevron-down" : "chevron-right", col, mark,
-                                            devicePixelRatioF());
-        p.drawPixmap(QPointF(width() - 12 - mark, (height() - mark) / 2.0), chev);
+        const QString chevName = m_chevron > 0 ? QStringLiteral("chevron-down")
+                                               : (rtl ? QStringLiteral("chevron-right") : QStringLiteral("chevron-right"));
+        const QPixmap chev = theme().pixmap(chevName, col, mark, devicePixelRatioF());
+        p.drawPixmap(QPointF(markX, (height() - mark) / 2.0), chev);
     }
 }
 

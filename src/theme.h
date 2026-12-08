@@ -1,12 +1,14 @@
 #pragma once
 
 #include <QColor>
+#include <QFileSystemWatcher>
+#include <QHash>
 #include <QIcon>
+#include <QLocalSocket>
 #include <QObject>
 #include <QPixmap>
-
-class QFileSystemWatcher;
-class QTimer;
+#include <QProcess>
+#include <QTimer>
 
 // Colour roles used throughout the UI. Values come from the redesign mockups.
 struct Palette {
@@ -28,16 +30,30 @@ struct Palette {
 class Theme : public QObject {
     Q_OBJECT
 public:
-    // Omarchy only exists in the Omarchy build (qmake CONFIG+=omarchy): colours
-    // come from the desktop's current theme and follow it when it changes.
+    // Omarchy mode follows the desktop's current theme live and reacts to
+    // Hyprland window rounding and shell text-size changes without polling.
     enum Mode { Dark = 0, Light = 1, System = 2, Omarchy = 3 };
+
+    struct OmarchyPalette {
+        QHash<QString, QColor> colors;
+        bool light = false;
+    };
+
+    // Tests construct a standalone Theme with a temp directory, a fake hyprctl,
+    // a local Hyprland event socket, and a temp shell.toml path.
+    explicit Theme(const QString &omarchyDirectory, QObject *parent = nullptr, const QString &hyprctl = {},
+                   const QString &hyprlandEvents = {}, const QString &shellConfigPath = {});
+    ~Theme() override;
 
     static Theme &instance();
     static QList<QColor> accentChoices();
     static QStringList accentNames();
     static QStringList modeNames();
 
-    // Set and remember the theme mode / accent (prefs keys differ per build).
+    static OmarchyPalette readOmarchyColors(const QString &path);
+    static int readShellTextSize(const QString &userShellPath, const QString &themeShellPath = {});
+
+    // Set and remember the theme mode / accent.
     static void pick(Mode mode);
     static void pickAccent(int index);
     static void loadSaved();
@@ -45,7 +61,7 @@ public:
     QColor accent() const;
     // Darkened accent used for slider fills and selected backgrounds.
     QColor accentFill() const;
-    // Colour used for icons/text drawn on top of an accent background.
+    // Readable text/icon colour drawn on top of an accent background (WCAG luminance).
     QColor onAccent() const;
     QColor volumeColor() const;
 
@@ -63,9 +79,14 @@ public:
     // Returns the colour unchanged otherwise.
     QColor tone(const QColor &stock) const;
 
-    // The desktop theme's palette and accent, or null when there isn't one.
+    // The desktop theme's palette, accent, full color map, rounding, and text size.
     const Palette *omarchyPalette() const { return m_omLoaded ? &m_omarchy : nullptr; }
-    QColor omarchyAccent() const { return m_omAccent; }
+    QColor omarchyAccent() const;
+    QColor omarchyColor(const QString &key) const;
+    bool omarchyLight() const { return m_omLoaded && !m_omDark; }
+    int radius() const { return m_radius; }
+    int smallRadius() const { return qMin(4, m_radius); }
+    int textSize() const { return m_textSize; }
 
     QString styleSheet() const;
     // Application palette, for what the style sheet doesn't reach (dialogs, views).
@@ -75,17 +96,18 @@ public:
     QIcon icon(const QString &name, const QColor &color = QColor()) const;
     QPixmap pixmap(const QString &name, const QColor &color, int size, qreal dpr = 2.0) const;
 
-    // Paints the Konos mark (a split K: stem, gap, chevron arms) in the accent colour.
+    // Paints the Konos mark (play button inside a K-shaped ring).
     static void paintLogo(class QPainter *p, const QRectF &rect, const QColor &accent);
 
 signals:
     void changed();
 
 private:
-    Theme();
     bool omarchyActive() const;
     void loadOmarchy();
+    void refreshRounding();
     void updateAccentCache();
+
     int m_accent = 0;
     Mode m_mode = Dark;
     QColor m_cachedAccent;
@@ -94,14 +116,26 @@ private:
     Palette m_dark;
     Palette m_light;
 
-    // Omarchy desktop theme (Omarchy build only).
+    // Omarchy desktop theme, shell text size, and Hyprland rounding.
+    QString m_omDir;
+    QString m_shellConfig;
     bool m_omLoaded = false;
     bool m_omDark = true;
+    QHash<QString, QColor> m_omColors;
     QColor m_omAccent;
     QColor m_omGreen;
     Palette m_omarchy;
-    QFileSystemWatcher *m_omWatcher = nullptr;
-    QTimer *m_omReload = nullptr;
+    QFileSystemWatcher m_omWatcher;
+    QTimer m_omReload;
+
+    QString m_hyprctl;
+    int m_radius = 0;
+    int m_textSize = 12;
+    bool m_roundingAgain = false;
+    QProcess m_roundingProcess;
+    QTimer m_roundingTimeout;
+    QLocalSocket m_events;
+    QTimer m_reconnect;
 };
 
 inline Theme &theme() { return Theme::instance(); }

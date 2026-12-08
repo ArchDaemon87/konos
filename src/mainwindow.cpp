@@ -251,9 +251,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         QMetaObject::invokeMethod(this, [this] { (new Onboarding(this))->open(); }, Qt::QueuedConnection);
     else if (!QSettings().contains("onboarding/done"))
         QSettings().setValue("onboarding/done", true); // people updating from 0.6 have set things up already
-#ifdef KONOS_DEVHOOKS
-    runDevScript();
-#endif
 }
 
 MainWindow::~MainWindow()
@@ -1180,6 +1177,7 @@ void MainWindow::openClipboard()
 bool MainWindow::writePlaylist(const QString &path)
 {
     QSaveFile f(path);
+    f.setDirectWriteFallback(false);
     if (!f.open(QIODevice::WriteOnly))
         return false;
     QTextStream out(&f);

@@ -563,6 +563,12 @@ void MainWindow::createActions()
         m_toast->show(tr("Bookmark added"), {}, {}, 1500);
     });
     key("escape", [this] {
+        for (Overlay *overlay : findChildren<Overlay *>()) {
+            if (overlay->isVisible()) {
+                overlay->dismiss();
+                return;
+            }
+        }
         if (m_quick && m_quick->isVisible())
             m_quick->hide();
         else if (m_fullscreen)

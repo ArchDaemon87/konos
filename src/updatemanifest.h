@@ -7,7 +7,7 @@
 //
 //   {
 //     "version": "0.7.14-beta",
-//     "page": "https://gitlab.com/thedoodabides87/konos/-/releases",
+//     "page": "https://github.com/TheDoodAbides87/konos/releases",
 //     "appimage": { "url": "...", "size": 123, "sha256": "..." }
 //   }
 //

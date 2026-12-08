@@ -495,6 +495,13 @@ void Player::readMeta()
     m_album = meta(libvlc_meta_Album);
     const QString art = meta(libvlc_meta_ArtworkURL);
     m_artwork = art.startsWith("file://") ? QUrl(art).toLocalFile() : QString();
+    if (m_length <= 0) {
+        const qint64 dur = libvlc_media_get_duration(m_media);
+        if (dur > 0) {
+            m_length = dur;
+            emit lengthChanged(m_length);
+        }
+    }
     emit metaChanged();
 }
 
@@ -554,6 +561,8 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     }
 
     const bool newItem = location != m_location;
+    if (startPaused)
+        libvlc_media_player_stop(m_mp);
     m_eventGen.fetch_add(1, std::memory_order_release);
     m_videoEs.store(-1);
     if (newItem) {
@@ -564,6 +573,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_pendingAudioTrack = m_pendingSubTrack = -2;
         m_forceSoftware = false;
     }
+    m_deferredPlay = false;
     m_location = location;
     m_title.clear();
     m_artist.clear();
@@ -632,10 +642,20 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     libvlc_media_parse_with_options(m_media,
                                     libvlc_media_parse_flag_t(libvlc_media_parse_local | libvlc_media_fetch_local),
                                     5000);
-    m_pendingPause = startPaused;
-    m_pausedStart = startPaused ? startMs : 0;
     if (const QString dev = prefs().string("audio/device"); !dev.isEmpty())
         libvlc_audio_output_device_set(m_mp, nullptr, dev.toUtf8().constData());
+    if (startPaused) {
+        // Defer libvlc_media_player_play() until the user actually resumes:
+        // calling play() and pausing asynchronously lets audible audio leak out
+        // on startup before libVLC processes the pause request.
+        m_deferredPlay = true;
+        m_lastTime = qMax<qint64>(0, startMs);
+        setState(Paused);
+        emit mediaChanged();
+        readMeta();
+        emit timeChanged(m_lastTime);
+        return;
+    }
     libvlc_media_player_play(m_mp);
     libvlc_media_player_set_rate(m_mp, m_rate);
     emit mediaChanged();
@@ -662,18 +682,6 @@ void Player::restoreSessionState()
     if (m_pendingSubTrack != -2) {
         libvlc_video_set_spu(m_mp, m_pendingSubTrack);
         m_pendingSubTrack = -2;
-    }
-    if (m_pendingPause) {
-        m_pendingPause = false;
-        libvlc_media_player_set_pause(m_mp, 1);
-        // Paused at once, VLC hasn't gone to the start point yet: go there
-        // now, so the time and seek bar show where it will carry on from.
-        if (m_pausedStart > 0) {
-            libvlc_media_player_set_time(m_mp, m_pausedStart);
-            m_lastTime = m_pausedStart;
-            emit timeChanged(m_pausedStart);
-        }
-        m_pausedStart = 0;
     }
     applyAll();
 }
@@ -723,6 +731,12 @@ void Player::play()
 {
     if (!m_mp)
         return;
+    if (m_deferredPlay) {
+        m_deferredPlay = false;
+        if (!m_location.isEmpty())
+            open(m_location, m_lastTime, false);
+        return;
+    }
     if (m_state == Ended || m_state == Stopped || m_state == Error) {
         if (!m_location.isEmpty())
             open(m_location, 0);
@@ -733,6 +747,8 @@ void Player::play()
 
 void Player::pause()
 {
+    if (m_deferredPlay)
+        return;
     if (m_mp && libvlc_media_player_can_pause(m_mp))
         libvlc_media_player_set_pause(m_mp, 1);
 }
@@ -749,6 +765,7 @@ void Player::stop()
 {
     if (!m_mp)
         return;
+    m_deferredPlay = false;
     m_eventGen.fetch_add(1, std::memory_order_release);
     libvlc_media_player_stop(m_mp);
     setState(Stopped);
@@ -758,17 +775,23 @@ qint64 Player::time() const
 {
     if (!m_mp)
         return 0;
+    if (m_deferredPlay)
+        return m_lastTime;
     const qint64 t = libvlc_media_player_get_time(m_mp);
     return t >= 0 ? t : m_lastTime;
 }
 
 float Player::position() const
 {
+    if (m_deferredPlay)
+        return m_length > 0 ? float(m_lastTime) / float(m_length) : 0.0f;
     return m_mp ? libvlc_media_player_get_position(m_mp) : 0.0f;
 }
 
 bool Player::isSeekable() const
 {
+    if (m_deferredPlay)
+        return m_length > 0;
     return m_mp && libvlc_media_player_is_seekable(m_mp);
 }
 
@@ -776,6 +799,14 @@ void Player::seek(qint64 ms)
 {
     if (!m_mp)
         return;
+    if (m_deferredPlay) {
+        const qint64 maxMs = m_length > 250 ? m_length - 250 : m_length > 0 ? m_length - 1 : qMax<qint64>(0, ms);
+        ms = qBound<qint64>(0, ms, maxMs);
+        m_lastTime = ms;
+        emit timeChanged(ms);
+        emit seeked(ms);
+        return;
+    }
     if (m_state == Ended || m_state == Stopped) {
         if (!m_location.isEmpty())
             open(m_location, qMax<qint64>(0, ms));

@@ -284,11 +284,10 @@ private:
     bool m_forceSoftware = false;  // this item needs overlays, which can't be drawn on GPU frames
     QString m_recordPath;
 
-    // Restored after restart()
+    // Restored after restart() or deferred paused open (session restore).
     int m_pendingAudioTrack = -2;
     int m_pendingSubTrack = -2;
-    bool m_pendingPause = false;
-    qint64 m_pausedStart = 0; // opened paused part-way in: where (VLC only goes there on playing)
+    bool m_deferredPlay = false; // opened paused: start libVLC only when play() is requested
 
     // Frame buffers (written by the vout thread, read lock-free by the GUI thread)
     struct FrameBuffer {

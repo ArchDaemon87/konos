@@ -1,12 +1,18 @@
 [Desktop Entry]
 Type=Application
-Name=Konos Media Player
+Name=Konos
+Name[da]=Konos
+Name[ar]=Konos
 GenericName=Media Player
+GenericName[da]=Medieafspiller
+GenericName[ar]=مشغّل وسائط
 Comment=Play videos, music, discs and streams
+Comment[da]=Afspil videoer, musik, diske og streams
+Comment[ar]=تشغيل الفيديو والموسيقى والأقراص والبث المباشر
 Exec=konos %U
 Icon=konos
 Terminal=false
 Categories=AudioVideo;Player;Video;Audio;
 MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/x-flv;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;audio/mp4;audio/aac;audio/opus;audio/x-vorbis+ogg;application/x-mpegurl;audio/x-mpegurl;
-Keywords=Konos;Player;Video;Audio;Movie;Music;DVD;Subtitles;
+Keywords=Player;Video;Audio;Movie;Music;DVD;Subtitles;
 StartupWMClass=konos

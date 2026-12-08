@@ -1,17 +1,17 @@
 #include "librarylocation.h"
 
-#include <QCoreApplication>
+#include <QObject>
 
 QString sectionName(Section s)
 {
     switch (s) {
-    case Section::Home: return QCoreApplication::translate("Section", "Home");
-    case Section::Videos: return QCoreApplication::translate("Section", "Videos");
-    case Section::Music: return QCoreApplication::translate("Section", "Music");
-    case Section::Network: return QCoreApplication::translate("Section", "Network");
-    case Section::Playlists: return QCoreApplication::translate("Section", "Playlists");
-    case Section::Recent: return QCoreApplication::translate("Section", "Recent");
-    case Section::Queue: return QCoreApplication::translate("Section", "Play Queue");
+    case Section::Home: return QObject::tr("Home");
+    case Section::Videos: return QObject::tr("Videos");
+    case Section::Music: return QObject::tr("Music");
+    case Section::Network: return QObject::tr("Network");
+    case Section::Playlists: return QObject::tr("Playlists");
+    case Section::Recent: return QObject::tr("Recent");
+    case Section::Queue: return QObject::tr("Play Queue");
     }
     return {};
 }

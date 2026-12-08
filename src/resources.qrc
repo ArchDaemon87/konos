@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="konos.svg">../share/konos.svg</file>
+        <file alias="konos-mark.png">../resources/konos-mark.png</file>
+        <file alias="fonts/Inter-Regular.ttf">../resources/fonts/Inter-Regular.ttf</file>
+        <file alias="fonts/Inter-Medium.ttf">../resources/fonts/Inter-Medium.ttf</file>
+        <file alias="fonts/Inter-SemiBold.ttf">../resources/fonts/Inter-SemiBold.ttf</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="i18n/ar.json">i18n/ar.json</file>
+    </qresource>
+</RCC>

@@ -109,15 +109,16 @@ void MiniPlayer::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const Palette &c = theme().pal();
+    const int rad = theme().radius();
     // A soft shadow, then the card.
     for (int i = 4; i > 0; --i) {
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(0, 0, 0, 14 * i));
-        p.drawRoundedRect(QRectF(rect()).adjusted(4 - i, 6 - i, i - 4, i - 2), 12, 12);
+        p.drawRoundedRect(QRectF(rect()).adjusted(4 - i, 6 - i, i - 4, i - 2), rad, rad);
     }
     p.setBrush(c.panel);
     p.setPen(QPen(c.border, 1));
-    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
+    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), rad, rad);
 }
 
 bool MiniPlayer::eventFilter(QObject *obj, QEvent *event)

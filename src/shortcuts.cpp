@@ -36,7 +36,7 @@ Shortcuts::Shortcuts()
         {"sidebar", basic, tr("Show or hide the sidebar"), {K("Ctrl+B")}},
         {"library", basic, tr("Switch between library and player"), {K("Ctrl+L")}},
         {"settings", basic, tr("Settings"), {K("Ctrl+P")}},
-        {"shortcuts", basic, tr("Keyboard shortcuts"), {}},
+        {"shortcuts", basic, tr("Keyboard shortcuts"), {K("?")}},
         {"quit", basic, tr("Quit"), {K("Ctrl+Q")}},
 
         {"play", playback, tr("Play / pause"), {K(Qt::Key_Space)}},

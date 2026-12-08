@@ -73,13 +73,8 @@ QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &que
 {
     // Signed-in accounts may be sent to another host (VIP); validate domain before attaching credentials.
     const QString rawHost = prefs().string("opensubtitles/baseUrl").trimmed();
-#ifdef KONOS_DEVHOOKS
-    const QString host = rawHost.isEmpty() ? QStringLiteral("api.opensubtitles.com") : rawHost;
-    QUrl url((host.contains("://") ? host : "https://" + host) + "/api/v1" + path);
-#else
     const QString host = isValidOsHost(rawHost) ? rawHost : QStringLiteral("api.opensubtitles.com");
     QUrl url("https://" + host + "/api/v1" + path);
-#endif
     if (!query.isEmpty()) {
         // The API redirects anything but its canonical form: parameters sorted,
         // lower-case values, "+" for spaces.
@@ -231,11 +226,7 @@ void OpenSubtitles::download(qint64 fileId, DownloadDone done)
             const int remaining = json.value("remaining").toInt(-1);
             const QString fileName = json.value("file_name").toString();
             const QUrl linkUrl(json.value("link").toString().trimmed());
-#ifdef KONOS_DEVHOOKS
-            const bool linkOk = linkUrl.isValid() && (linkUrl.scheme() == "https" || linkUrl.scheme() == "http");
-#else
             const bool linkOk = linkUrl.isValid() && linkUrl.scheme() == "https";
-#endif
             if (!linkOk) {
                 done({}, {}, remaining, tr("OpenSubtitles returned an invalid download link."));
                 return;

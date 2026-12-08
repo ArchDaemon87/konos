@@ -54,12 +54,9 @@ void UpdateCheck::installUpdate()
     }
     const QUrl url(m_appImageUrl);
     const QString host = url.host().toLower();
-    const bool trustedHost = (host == "thedoodabides87.gitlab.io" || host == "gitlab.com");
-#ifdef KONOS_DEVHOOKS
-    const bool urlOk = url.isValid() && (url.scheme() == "https" || (url.scheme() == "http" && host == "127.0.0.1"));
-#else
+    const bool trustedHost = (host == "github.com" || host == "objects.githubusercontent.com" ||
+                              host == "release-assets.githubusercontent.com");
     const bool urlOk = url.isValid() && url.scheme() == "https" && trustedHost;
-#endif
     if (!urlOk) {
         emit installed(false, tr("Refusing to download an update from an untrusted address."));
         return;
@@ -80,6 +77,7 @@ void UpdateCheck::installUpdate()
     const QString target = qEnvironmentVariable("APPIMAGE");
     const QFileDevice::Permissions origPerms = QFile::permissions(target);
     auto *file = new QSaveFile(target, this);
+    file->setDirectWriteFallback(false);
     if (!file->open(QIODevice::WriteOnly)) {
         emit installed(false, tr("Can't write next to %1.").arg(target));
         file->deleteLater();

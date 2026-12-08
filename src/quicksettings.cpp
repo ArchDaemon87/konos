@@ -297,9 +297,11 @@ void QuickSettings::paintEvent(QPaintEvent *)
     p.setRenderHint(QPainter::Antialiasing);
     const QRectF r = m_panel->geometry();
     p.setPen(Qt::NoPen);
+    const int rad = theme().radius();
     for (int i = 4; i >= 1; --i) {
         p.setBrush(QColor(0, 0, 0, 26 - i * 4));
-        p.drawRoundedRect(r.adjusted(-i * 3, -i * 2 + 4, i * 3, i * 3 + 4), 12 + i * 2, 12 + i * 2);
+        const int rShadow = rad > 0 ? rad + i * 2 : 0;
+        p.drawRoundedRect(r.adjusted(-i * 3, -i * 2 + 4, i * 3, i * 3 + 4), rShadow, rShadow);
     }
 }
 

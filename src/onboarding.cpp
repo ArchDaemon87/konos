@@ -64,8 +64,12 @@ QLabel *keyCap(const QString &text)
     auto *k = new QLabel(text);
     k->setAlignment(Qt::AlignCenter);
     k->setMinimumWidth(34);
-    k->setStyleSheet(QString("background: %1; border: 1px solid %2; border-radius: 5px; padding: 4px 8px;")
-                         .arg(theme().pal().surface.name(), theme().pal().border.name()));
+    auto style = [k] {
+        k->setStyleSheet(QString("background: %1; border: 1px solid %2; border-radius: 5px; padding: 4px 8px;")
+                             .arg(theme().pal().surface.name(), theme().pal().border.name()));
+    };
+    style();
+    QObject::connect(&theme(), &Theme::changed, k, style);
     return k;
 }
 } // namespace

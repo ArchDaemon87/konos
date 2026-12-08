@@ -1,7 +1,7 @@
 # Maintainer: TheDoodVibes87 <TheDoodVibes87@pm.me>
 #
 # Built by packaging/release.sh from a `git archive` of the source tree, then
-# published to the [konos] pacman repository (the releases repo on GitHub).
+# published to the [konos] pacman repository (GitLab Pages).
 # To build by hand: packaging/release.sh --build-only
 #
 # Split package: one source tarball, one build of each flavour.
@@ -12,8 +12,8 @@
 
 pkgbase=konos
 pkgname=('konos' 'konos-omarchy')
-pkgver=0.8.1beta
-pkgrel=1
+pkgver=0.8.2beta
+pkgrel=2
 pkgdesc="Konos Media Player: plays videos, music, discs and streams (libVLC)"
 arch=('x86_64')
 url="https://gitlab.com/thedoodabides87/konos"
@@ -56,7 +56,7 @@ build() {
         else
             qmake6 ../konos.pro
         fi
-        make
+        make ${MAKEFLAGS:--j"$(nproc)"}
         cd ..
     done
 }

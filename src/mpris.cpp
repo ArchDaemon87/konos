@@ -3,6 +3,7 @@
 #include "player.h"
 #include "prefs.h"
 
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QUrl>
@@ -43,9 +44,17 @@ MprisServer::MprisServer(Player *player, BoolFn nextEnabled, BoolFn previousEnab
         qWarning("mpris: could not export %s; media keys won't reach Konos", kObjectPath);
         return;
     }
-    m_registered = bus.registerService(QString::fromLatin1(kService));
-    if (!m_registered)
+    m_serviceName = QString::fromLatin1(kService);
+    m_registered = bus.registerService(m_serviceName);
+    if (!m_registered) {
+        m_serviceName = QStringLiteral("%1.instance%2").arg(QLatin1String(kService)).arg(QCoreApplication::applicationPid());
+        m_registered = bus.registerService(m_serviceName);
+    }
+    if (!m_registered) {
         qWarning("mpris: could not own %s (another player has the name)", kService);
+        bus.unregisterObject(QString::fromLatin1(kObjectPath));
+        return;
+    }
 
     connect(m_player, &Player::stateChanged, this, [this] {
         QVariantMap changed;
@@ -71,6 +80,9 @@ MprisServer::MprisServer(Player *player, BoolFn nextEnabled, BoolFn previousEnab
     });
     connect(m_player, &Player::metaChanged, this,
             [this] { publish(kPlayerInterface, {{"Metadata", metadata()}}); });
+    connect(m_player, &Player::lengthChanged, this,
+            [this] { publish(kPlayerInterface, {{"Metadata", metadata()}}); });
+    connect(m_player, &Player::seeked, this, [this](qint64 ms) { emit seeked(qMax<qint64>(0, ms) * 1000); });
     connect(m_player, &Player::volumeChanged, this,
             [this] { publish(kPlayerInterface, {{"Volume", volume()}}); });
     connect(m_player, &Player::rateChanged, this, [this] { publish(kPlayerInterface, {{"Rate", rate()}}); });
@@ -88,13 +100,13 @@ MprisServer::~MprisServer()
     if (!bus.isConnected())
         return;
     bus.unregisterObject(QString::fromLatin1(kObjectPath));
-    if (m_registered)
-        bus.unregisterService(QString::fromLatin1(kService));
+    if (m_registered && !m_serviceName.isEmpty())
+        bus.unregisterService(m_serviceName);
 }
 
 void MprisServer::publish(const char *interface, const QVariantMap &changed)
 {
-    if (changed.isEmpty())
+    if (!m_registered || changed.isEmpty())
         return;
     QDBusMessage msg = QDBusMessage::createSignal(QString::fromLatin1(kObjectPath),
                                                   QStringLiteral("org.freedesktop.DBus.Properties"),
@@ -226,13 +238,11 @@ void MprisServer::setRate(double rate)
 void MprisServer::seekBy(qlonglong offsetUs)
 {
     m_player->seekRelative(offsetUs / 1000);
-    emit seeked(position());
 }
 
 void MprisServer::seekTo(qlonglong positionUs)
 {
     m_player->seek(positionUs / 1000);
-    emit seeked(position());
 }
 
 void MprisServer::next()
@@ -346,9 +356,9 @@ void MprisPlayerAdaptor::setLoopStatus(const QString &status)
     m_server->setLoopStatus(status);
 }
 
-void MprisPlayerAdaptor::seeked()
+void MprisPlayerAdaptor::seeked(qint64 positionUs)
 {
-    emit Seeked(m_server->position());
+    emit Seeked(positionUs);
 }
 
 void MprisPlayerAdaptor::Next()

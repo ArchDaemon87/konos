@@ -1,5 +1,6 @@
 #include "effects.h"
 
+#include <QCoreApplication>
 #include <QSettings>
 #include <vlc/vlc.h>
 
@@ -13,6 +14,21 @@ bool EffectsData::adjustActive() const
     return !videoAdjustDefault();
 }
 
+Effects::Effects()
+{
+    m_saveTimer.setSingleShot(true);
+    m_saveTimer.setInterval(500);
+    connect(&m_saveTimer, &QTimer::timeout, this, &Effects::save);
+    if (QCoreApplication::instance()) {
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            if (m_saveTimer.isActive()) {
+                m_saveTimer.stop();
+                save();
+            }
+        });
+    }
+}
+
 Effects &Effects::instance()
 {
     static Effects e;
@@ -21,7 +37,7 @@ Effects &Effects::instance()
 
 void Effects::commit(Group group, bool live)
 {
-    save();
+    m_saveTimer.start();
     emit changed(group, live);
 }
 
@@ -46,7 +62,17 @@ void Effects::resetGroup(Group group)
         m_data.compKnee = defaults.compKnee;
         m_data.compMakeup = defaults.compMakeup;
         m_data.spatialEnabled = false;
+        m_data.spatialMode = defaults.spatialMode;
+        m_data.reverbSize = defaults.reverbSize;
+        m_data.reverbWidth = defaults.reverbWidth;
+        m_data.reverbWet = defaults.reverbWet;
+        m_data.reverbDry = defaults.reverbDry;
+        m_data.reverbDamp = defaults.reverbDamp;
         m_data.widenEnabled = false;
+        m_data.widenDelay = defaults.widenDelay;
+        m_data.widenFeedback = defaults.widenFeedback;
+        m_data.widenCrossfeed = defaults.widenCrossfeed;
+        m_data.widenDry = defaults.widenDry;
         m_data.normalize = false;
         break;
     case VideoAdjust:
@@ -61,10 +87,17 @@ void Effects::resetGroup(Group group)
         break;
     case VideoFilters:
         m_data.extractEnabled = false;
+        m_data.extractColor = defaults.extractColor;
         m_data.thresholdEnabled = false;
+        m_data.thresholdColor = defaults.thresholdColor;
+        m_data.thresholdSaturation = defaults.thresholdSaturation;
+        m_data.thresholdSimilarity = defaults.thresholdSimilarity;
         m_data.negate = false;
         m_data.posterize = false;
         m_data.gradient = false;
+        m_data.gradientMode = defaults.gradientMode;
+        m_data.gradientColor = defaults.gradientColor;
+        m_data.gradientCartoon = defaults.gradientCartoon;
         m_data.sepia = 0;
         break;
     case Crop:

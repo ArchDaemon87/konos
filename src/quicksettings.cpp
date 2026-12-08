@@ -11,7 +11,6 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QApplication>
-#include <QGraphicsDropShadowEffect>
 #include <QKeyEvent>
 #include <QFontDatabase>
 #include <QHBoxLayout>
@@ -259,12 +258,6 @@ QuickSettings::QuickSettings(Player *player, VideoWidget *video, QWidget *parent
     v->addWidget(m_stack, 1);
     v->addWidget(buildFooter());
 
-    auto *shadow = new QGraphicsDropShadowEffect(m_panel);
-    shadow->setBlurRadius(28);
-    shadow->setOffset(0, 6);
-    shadow->setColor(QColor(0, 0, 0, 160));
-    m_panel->setGraphicsEffect(shadow);
-
     auto restyle = [tabRow, this] {
         tabRow->setStyleSheet(QString("QWidget#QuickTabs { background: %1; border-top-left-radius: 12px; "
                                       "border-top-right-radius: 12px; }")
@@ -275,11 +268,20 @@ QuickSettings::QuickSettings(Player *player, VideoWidget *video, QWidget *parent
     connect(&theme(), &Theme::changed, this, restyle);
     connect(&theme(), &Theme::changed, this, [this] { setTab(m_stack->currentIndex()); }); // title icon colour
 
-    connect(player, &Player::tracksChanged, this, &QuickSettings::refreshTracks);
-    connect(player, &Player::mediaChanged, this, &QuickSettings::refreshValues);
-    connect(player, &Player::rateChanged, this, &QuickSettings::refreshValues);
-    connect(&fx(), &Effects::changed, this, [this] {
-        if (!m_refreshing && m_eqPreset) {
+    connect(player, &Player::tracksChanged, this, [this] {
+        if (isVisible())
+            refreshTracks();
+    });
+    connect(player, &Player::mediaChanged, this, [this] {
+        if (isVisible())
+            refreshValues();
+    });
+    connect(player, &Player::rateChanged, this, [this] {
+        if (isVisible())
+            refreshValues();
+    });
+    connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
+        if (g == Effects::Equalizer && isVisible() && !m_refreshing && m_eqPreset) {
             const QSignalBlocker b(m_eqPreset);
             m_eqPreset->setCurrentIndex(fx().data().eqPreset + 1);
         }
@@ -289,7 +291,16 @@ QuickSettings::QuickSettings(Player *player, VideoWidget *video, QWidget *parent
 
 void QuickSettings::paintEvent(QPaintEvent *)
 {
-    // Rounded panel background is drawn by the stylesheet on m_panel.
+    // Lightweight painted drop shadow instead of QGraphicsDropShadowEffect
+    // (which forces offscreen CPU Gaussian blur on every slider drag / hover).
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF r = m_panel->geometry();
+    p.setPen(Qt::NoPen);
+    for (int i = 4; i >= 1; --i) {
+        p.setBrush(QColor(0, 0, 0, 26 - i * 4));
+        p.drawRoundedRect(r.adjusted(-i * 3, -i * 2 + 4, i * 3, i * 3 + 4), 12 + i * 2, 12 + i * 2);
+    }
 }
 
 void QuickSettings::showEvent(QShowEvent *e)

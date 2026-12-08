@@ -1,3 +1,4 @@
+#include "collation.h"
 #include "datafile.h"
 #include "library.h"
 #include "disc.h"
@@ -5,6 +6,7 @@
 #include "prefs.h"
 
 #include <QCollator>
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -18,6 +20,7 @@
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUrl>
+#include <memory>
 
 bool Library::isVideoFile(const QString &path) { return locations::isVideo(path); }
 bool Library::isAudioFile(const QString &path) { return locations::isAudio(path); }
@@ -55,6 +58,14 @@ Library::Library()
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(800);
     connect(&m_saveTimer, &QTimer::timeout, this, &Library::save);
+    if (QCoreApplication::instance()) {
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            if (m_saveTimer.isActive()) {
+                m_saveTimer.stop();
+                save();
+            }
+        });
+    }
     load();
     // Once Konos is up: forget positions of files that were deleted.
     QTimer::singleShot(10000, this, &Library::pruneMissing);
@@ -103,8 +114,9 @@ void Library::load()
         QStringList items;
         for (const auto &i : o.value("items").toArray())
             items << i.toString();
+        if (!m_playlists.contains(name))
+            m_playlistOrder << name;
         m_playlists.insert(name, items);
-        m_playlistOrder << name;
     }
     for (const auto &v : root.value("streams").toArray())
         m_streams << v.toString();
@@ -138,9 +150,12 @@ void Library::load()
         m_folderVisits.insert(it.key(), it.value().toInt());
 }
 
-void Library::scheduleSave()
+void Library::scheduleSave(int delayMs)
 {
-    m_saveTimer.start();
+    // If an earlier shorter save is already pending, keep it; otherwise arm delayMs.
+    if (m_saveTimer.isActive() && m_saveTimer.remainingTime() <= delayMs)
+        return;
+    m_saveTimer.start(delayMs);
 }
 
 void Library::save() const
@@ -228,16 +243,20 @@ QList<LibraryEntry> Library::listFolder(const QString &dir, int filter) const
 
 QStringList Library::mediaInFolder(const QString &dir, int filter) const
 {
-    QStringList files;
+    struct Item {
+        QString path;
+        QCollatorSortKey key;
+    };
+    const QCollator &coll = textCollator();
+    QList<Item> items;
     for (const LibraryEntry &e : listFolder(dir, filter))
         if (e.kind != EntryKind::Folder)
-            files << e.path;
-    QCollator collator;
-    collator.setNumericMode(true);
-    collator.setCaseSensitivity(Qt::CaseInsensitive);
-    std::sort(files.begin(), files.end(), [&](const QString &a, const QString &b) {
-        return collator.compare(QFileInfo(a).fileName(), QFileInfo(b).fileName()) < 0;
-    });
+            items.append({e.path, coll.sortKey(e.name)});
+    std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.key < b.key; });
+    QStringList files;
+    files.reserve(items.size());
+    for (const Item &it : items)
+        files << it.path;
     return files;
 }
 
@@ -259,10 +278,14 @@ static QStringList parsePlaylistFile(const QString &path)
         } else if (e == "xspf") {
             const int a = line.indexOf("<location>");
             const int b = line.indexOf("</location>");
-            if (a < 0 || b < 0)
+            if (a < 0 || b < 0 || b <= a + 10)
                 continue;
             line = line.mid(a + 10, b - a - 10);
-            line = QUrl::fromPercentEncoding(line.toUtf8());
+            line.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'");
         } else if (line.isEmpty() || line.startsWith('#')) {
             continue;
         }
@@ -348,9 +371,21 @@ QStringList Library::frequentFolders(int count) const
 
 void Library::removeRecent(const QString &location)
 {
-    m_recent.removeAll(location);
-    scheduleSave();
-    emit recentChanged();
+    if (m_recent.removeAll(location) > 0) {
+        scheduleSave();
+        emit recentChanged();
+    }
+}
+
+void Library::removeRecents(const QStringList &locations)
+{
+    bool any = false;
+    for (const QString &loc : locations)
+        any |= m_recent.removeAll(loc) > 0;
+    if (any) {
+        scheduleSave();
+        emit recentChanged();
+    }
 }
 
 void Library::clearRecent()
@@ -382,7 +417,7 @@ void Library::setPosition(const QString &location, qint64 timeMs, qint64 lengthM
         it != m_positions.cend() && qAbs(it->first - timeMs) < 1000 && it->second == lengthMs)
         return;
     m_positions.insert(location, {timeMs, lengthMs});
-    scheduleSave();
+    scheduleSave(30000); // flushed immediately on quit; avoid rewriting library.json every 5 s
     emit positionsChanged();
 }
 
@@ -461,6 +496,28 @@ void Library::removeFromPlaylist(const QString &name, int index)
     m_playlists[name].removeAt(index);
     scheduleSave();
     emit playlistsChanged();
+}
+
+void Library::removeFromPlaylist(const QString &name, const QList<int> &indices)
+{
+    if (!m_playlists.contains(name) || indices.isEmpty())
+        return;
+    QList<int> sorted = indices;
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>());
+    auto &items = m_playlists[name];
+    bool any = false;
+    int last = -1;
+    for (int idx : sorted) {
+        if (idx == last || idx < 0 || idx >= items.size())
+            continue;
+        last = idx;
+        items.removeAt(idx);
+        any = true;
+    }
+    if (any) {
+        scheduleSave();
+        emit playlistsChanged();
+    }
 }
 
 void Library::addStream(const QString &url, const QString &name)
@@ -581,8 +638,9 @@ void Library::removeStream(const QString &url)
 
 Thumbnailer &Thumbnailer::instance()
 {
-    static Thumbnailer t;
-    return t;
+    // Heap-allocated so QThreadPool workers never outlive a static destructor.
+    static Thumbnailer *t = new Thumbnailer;
+    return *t;
 }
 
 Thumbnailer::Thumbnailer()
@@ -615,14 +673,19 @@ static QString folderCover(const QString &dir)
     return {};
 }
 
+static QCache<QString, QPixmap> &scaledCache()
+{
+    static QCache<QString, QPixmap> cache(32 * 1024); // KB
+    return cache;
+}
+
 void Thumbnailer::forget(const QString &path)
 {
     m_memory.remove(path);
     m_failed.remove(path);
-    // Loads already under way may bring the old picture: drop them all (they
-    // start again when next asked for).
-    ++m_epoch;
-    m_loading.clear();
+    m_loading.remove(path);
+    // Only invalidate in-flight loads for this specific path, not every thumbnail.
+    m_pathEpoch[path] = m_pathEpoch.value(path) + 1;
 }
 
 namespace {
@@ -656,7 +719,8 @@ QPixmap Thumbnailer::get(const QString &path)
     }
     m_loading.insert(path);
     const quint64 epoch = m_epoch;
-    QThreadPool::globalInstance()->start([this, path, metaArt, trackArt, epoch] {
+    const quint64 pathEpoch = m_pathEpoch.value(path);
+    QThreadPool::globalInstance()->start([this, path, metaArt, trackArt, epoch, pathEpoch] {
         const QFileInfo fi(path);
         QString source;
         if (fi.isDir()) {
@@ -686,8 +750,8 @@ QPixmap Thumbnailer::get(const QString &path)
         } else {
             result = NoSource; // make one with ffmpeg
         }
-        QMetaObject::invokeMethod(this, [this, path, image, result, epoch] {
-            if (epoch == m_epoch) // not forgotten meanwhile
+        QMetaObject::invokeMethod(this, [this, path, image, result, epoch, pathEpoch] {
+            if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path)) // not forgotten meanwhile
                 loaded(path, image, result);
         }, Qt::QueuedConnection);
     });
@@ -719,7 +783,7 @@ QPixmap Thumbnailer::scaled(const QPixmap &pm, const QSize &size, qreal dpr, Qt:
 {
     if (pm.isNull() || size.isEmpty())
         return pm;
-    static QCache<QString, QPixmap> cache(32 * 1024); // KB
+    auto &cache = scaledCache();
     const QSize px = (QSizeF(size) * dpr).toSize();
     const QString key = QStringLiteral("%1|%2x%3|%4").arg(pm.cacheKey()).arg(px.width()).arg(px.height()).arg(int(mode));
     if (QPixmap *hit = cache.object(key))
@@ -743,15 +807,35 @@ void Thumbnailer::pump()
         if (m_tool == "ffmpegthumbnailer")
             args = {"-i", path, "-o", out, "-s", "480", "-t", "12%", "-q", "8", "-c", "jpeg"};
         else
-            args = {"-nostdin", "-loglevel", "error", "-y", "-ss", "20", "-i", path, "-frames:v", "1",
+            args = {"-nostdin", "-loglevel", "error", "-y", "-ss", "2", "-i", "file:" + path, "-frames:v", "1",
                     "-vf", "scale=480:-2", out};
         ++m_running;
-        connect(proc, &QProcess::finished, this, [this, proc, path, out](int code, QProcess::ExitStatus status) {
+        auto done = std::make_shared<bool>(false);
+        auto *timeout = new QTimer(proc);
+        timeout->setSingleShot(true);
+        timeout->setInterval(15000);
+        auto settle = [this, proc, path, out, done, timeout](bool ok) {
+            if (*done)
+                return;
+            *done = true;
+            timeout->stop();
             --m_running;
             proc->deleteLater();
-            finished(path, out, code == 0 && status == QProcess::NormalExit && QFile::exists(out));
+            finished(path, out, ok);
             pump();
+        };
+        connect(timeout, &QTimer::timeout, proc, [proc, settle] {
+            proc->kill();
+            settle(false);
         });
+        connect(proc, &QProcess::errorOccurred, this, [settle](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart)
+                settle(false);
+        });
+        connect(proc, &QProcess::finished, this, [settle, out](int code, QProcess::ExitStatus status) {
+            settle(code == 0 && status == QProcess::NormalExit && QFileInfo(out).size() > 0);
+        });
+        timeout->start();
         proc->start(m_tool, args);
     }
 }
@@ -769,10 +853,11 @@ void Thumbnailer::finished(const QString &path, const QString &out, bool ok)
     }
     m_loading.insert(path);
     const quint64 epoch = m_epoch;
-    QThreadPool::globalInstance()->start([this, path, out, epoch] {
+    const quint64 pathEpoch = m_pathEpoch.value(path);
+    QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
         const QImage image(out);
-        QMetaObject::invokeMethod(this, [this, path, image, epoch] {
-            if (epoch == m_epoch)
+        QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
+            if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path))
                 loaded(path, image, image.isNull() ? Failed : Loaded);
         }, Qt::QueuedConnection);
     });
@@ -781,10 +866,17 @@ void Thumbnailer::finished(const QString &path, const QString &out, bool ok)
 void Thumbnailer::clearCache()
 {
     m_memory.clear();
+    scaledCache().clear();
     m_failed.clear();
+    m_queue.clear();
+    m_pending.clear();
+    m_pathEpoch.clear();
     ++m_epoch;
     m_loading.clear();
-    QDir dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs");
-    dir.removeRecursively();
-    QDir().mkpath(dir.absolutePath());
+    const QString path = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs";
+    QThreadPool::globalInstance()->start([path] {
+        QDir dir(path);
+        dir.removeRecursively();
+        QDir().mkpath(path);
+    });
 }

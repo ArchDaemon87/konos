@@ -7,6 +7,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <algorithm>
 
 SubtitleTimeline::SubtitleTimeline(Player *player, QWidget *parent) : QWidget(parent), m_player(player)
 {
@@ -18,6 +19,13 @@ SubtitleTimeline::SubtitleTimeline(Player *player, QWidget *parent) : QWidget(pa
     connect(player, &Player::timeChanged, this, [this](qint64 ms) {
         m_time = ms;
         m_since.restart();
+        if (isVisible() && !m_tick.isActive())
+            update();
+    });
+    connect(player, &Player::stateChanged, this, [this] {
+        updateTick();
+        if (isVisible())
+            update();
     });
     connect(player, &Player::tracksChanged, this, &SubtitleTimeline::refresh);
     connect(player, &Player::mediaChanged, this, &SubtitleTimeline::refresh);
@@ -25,15 +33,30 @@ SubtitleTimeline::SubtitleTimeline(Player *player, QWidget *parent) : QWidget(pa
         if (key == m_key)
             refresh();
     });
-    connect(&Waveform::instance(), &Waveform::ready, this, qOverload<>(&QWidget::update));
+    connect(&Waveform::instance(), &Waveform::ready, this, [this](const QString &path) {
+        if (isVisible() && path == m_player->location()) {
+            m_wave = Waveform::instance().detail(path);
+            update();
+        }
+    });
     m_since.start();
+}
+
+void SubtitleTimeline::updateTick()
+{
+    if (isVisible() && m_player->state() == Player::Playing) {
+        if (!m_tick.isActive())
+            m_tick.start();
+    } else {
+        m_tick.stop();
+    }
 }
 
 void SubtitleTimeline::showEvent(QShowEvent *e)
 {
     QWidget::showEvent(e);
     refresh();
-    m_tick.start();
+    updateTick();
 }
 
 void SubtitleTimeline::hideEvent(QHideEvent *e)
@@ -50,6 +73,7 @@ void SubtitleTimeline::refresh()
     m_status.clear();
     const QString location = m_player->location();
     Waveform::instance().peaks(location); // starts decoding the sound if needed
+    m_wave = Waveform::supports(location) ? Waveform::instance().detail(location) : QVector<float>{};
     const int current = m_player->subtitleTrack();
     if (current < 0) {
         m_status = tr("No subtitles on. Pick a track in the Subtitles menu.");
@@ -143,17 +167,21 @@ void SubtitleTimeline::paintEvent(QPaintEvent *)
     p.setClipRect(l);
 
     // Waveform of the sound (what is said), centred on the lane.
-    const QVector<float> wave = Waveform::instance().detail(m_player->location());
-    if (!wave.isEmpty()) {
+    if (!m_wave.isEmpty()) {
         const double step = 1000.0 / Waveform::kDetailRate;
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(255, 255, 255, 60));
         const qint64 first = qMax<qint64>(0, from / qint64(step));
-        const qint64 last = qMin<qint64>(wave.size() - 1, to / qint64(step) + 1);
+        const qint64 last = qMin<qint64>(m_wave.size() - 1, to / qint64(step) + 1);
         const double bw = qMax(1.0, step * pxPerMs - 1);
-        for (qint64 i = first; i <= last; ++i) {
-            const double h = qMax(1.0, wave[int(i)] * (l.height() - 4));
-            p.drawRect(QRectF(xOf(qint64(i * step)), l.center().y() - h / 2, bw, h));
+        if (last >= first) {
+            QVector<QRectF> rects;
+            rects.reserve(int(last - first + 1));
+            for (qint64 i = first; i <= last; ++i) {
+                const double h = qMax(1.0, m_wave[int(i)] * (l.height() - 4));
+                rects.append(QRectF(xOf(qint64(i * step)), l.center().y() - h / 2, bw, h));
+            }
+            p.drawRects(rects);
         }
     }
 
@@ -173,7 +201,13 @@ void SubtitleTimeline::paintEvent(QPaintEvent *)
         QColor fill = accent;
         fill.setAlpha(80);
         const QRectF cueBand(l.left(), l.top() + 10, l.width(), l.height() - 20);
-        for (const SubtitleCues::Cue &cue : SubtitleCues::instance().cues(m_key)) {
+        const auto &cues = SubtitleCues::instance().cues(m_key);
+        // Binary search near the visible window (back off 30s to catch long cues).
+        const qint64 searchStart = from - delay - 30000;
+        auto it = std::lower_bound(cues.cbegin(), cues.cend(), searchStart,
+                                   [](const SubtitleCues::Cue &c, qint64 s) { return c.start < s; });
+        for (; it != cues.cend(); ++it) {
+            const SubtitleCues::Cue &cue = *it;
             const qint64 a = cue.start + delay, b = cue.end + delay;
             if (b < from)
                 continue;

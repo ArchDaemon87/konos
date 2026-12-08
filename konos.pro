@@ -19,6 +19,11 @@ LIBS += -lvlc -lvlccore -ltag
 # Developer-only UI scripting for screenshots: qmake CONFIG+=devhooks
 devhooks: DEFINES += KONOS_DEVHOOKS
 devhooks: QT += testlib
+devhooks: SOURCES += src/devscript.cpp
+
+# Release build optimization & binary hardening
+QMAKE_CXXFLAGS_RELEASE += -flto=auto -ffunction-sections -fdata-sections -fstack-protector-strong
+QMAKE_LFLAGS_RELEASE += -flto=auto -Wl,--gc-sections -Wl,--as-needed -Wl,-z,relro,-z,now
 
 # OpenSubtitles API key baked into this build (else users add one in Settings):
 #   OPENSUBTITLES_API_KEY=... qmake6
@@ -46,7 +51,6 @@ SOURCES += \
     src/miniplayer.cpp \
     src/shortcuts.cpp \
     src/datafile.cpp \
-    src/devscript.cpp \
     src/mediadialogs.cpp \
     src/customizeplayer.cpp \
     src/profiles.cpp \
@@ -96,6 +100,9 @@ HEADERS += \
     src/appstyle.h \
     src/albumpanel.h \
     src/updatecheck.h \
+    src/updatemanifest.h \
+    src/versioncmp.h \
+    src/subtitleparse.h \
     src/netfeeds.h \
     src/librarydialogs.h \
     src/miniplayer.h \

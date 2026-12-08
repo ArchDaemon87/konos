@@ -1,8 +1,16 @@
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include "collation.h"
+#include "datafile.h"
 #include "librarylocation.h"
 #include "locations.h"
+#include "prefs.h"
 #include "subtitleparse.h"
 #include "updatemanifest.h"
 #include "versioncmp.h"
@@ -18,14 +26,19 @@ private slots:
     void versionOrder_data();
     void versionOrder();
     void srtParsesCues();
+    void srtWithBracketedEventsText();
     void vttParsesCues();
     void assParsesCues();
+    void assReorderedColumnsAndCommasInText();
     void windows1252FallsBack();
     void cuesAreSortedAndInvalidOnesDropped();
+    void simultaneousCuesPreserveOrder();
     void nonSubtitleDataGivesNothing();
     void updateManifest();
     void updateManifestRejectsBadData_data();
     void updateManifestRejectsBadData();
+    void dataFileRoundTripAndRecovery();
+    void prefsCacheAndReload();
     void fileKinds_data();
     void fileKinds();
     void urlsAreToldApartFromPaths();
@@ -84,6 +97,20 @@ void KonosTests::srtParsesCues()
     QCOMPARE(cues[1].text, QStringLiteral("Second line continues here"));
 }
 
+void KonosTests::srtWithBracketedEventsText()
+{
+    // A literal "[Events]" inside SRT dialogue must not trick detection into ASS mode.
+    const QByteArray data =
+        "1\n"
+        "00:00:01,000 --> 00:00:02,000\n"
+        "See [Events] tonight\n"
+        "\n";
+
+    const auto cues = parseSubtitleCues(data);
+    QCOMPARE(int(cues.size()), 1);
+    QCOMPARE(cues[0].text, QStringLiteral("See [Events] tonight"));
+}
+
 void KonosTests::vttParsesCues()
 {
     const QByteArray data =
@@ -114,6 +141,21 @@ void KonosTests::assParsesCues()
     QCOMPARE(cues[0].start, qint64(1000));
     QCOMPARE(cues[0].end, qint64(2500));
     QCOMPARE(cues[0].text, QStringLiteral("Hello"));
+}
+
+void KonosTests::assReorderedColumnsAndCommasInText()
+{
+    const QByteArray data =
+        "[Script Info]\n"
+        "[Events]\n"
+        "Format: Style, Start, End, Text\n"
+        "Dialogue: Default,0:00:02.50,0:00:05.00,One, two, three\\Nfour\n";
+
+    const auto cues = parseSubtitleCues(data);
+    QCOMPARE(int(cues.size()), 1);
+    QCOMPARE(cues[0].start, qint64(2500));
+    QCOMPARE(cues[0].end, qint64(5000));
+    QCOMPARE(cues[0].text, QStringLiteral("One, two, three four"));
 }
 
 void KonosTests::windows1252FallsBack()
@@ -150,6 +192,29 @@ void KonosTests::cuesAreSortedAndInvalidOnesDropped()
     QCOMPARE(int(cues.size()), 2);
     QCOMPARE(cues[0].text, QStringLiteral("Earlier"));
     QCOMPARE(cues[1].text, QStringLiteral("Later"));
+}
+
+void KonosTests::simultaneousCuesPreserveOrder()
+{
+    const QByteArray data =
+        "1\n"
+        "00:00:02,000 --> 00:00:04,000\n"
+        "First\n"
+        "\n"
+        "2\n"
+        "00:00:02,000 --> 00:00:04,000\n"
+        "Second\n"
+        "\n"
+        "3\n"
+        "00:00:02,000 --> 00:00:04,000\n"
+        "Third\n"
+        "\n";
+
+    const auto cues = parseSubtitleCues(data);
+    QCOMPARE(int(cues.size()), 3);
+    QCOMPARE(cues[0].text, QStringLiteral("First"));
+    QCOMPARE(cues[1].text, QStringLiteral("Second"));
+    QCOMPARE(cues[2].text, QStringLiteral("Third"));
 }
 
 void KonosTests::nonSubtitleDataGivesNothing()
@@ -193,6 +258,16 @@ void KonosTests::updateManifestRejectsBadData_data()
     QTest::newRow("no version") << QByteArray(R"({"page": "x"})");
     QTest::newRow("blank version") << QByteArray(R"({"version": "  "})");
     QTest::newRow("image without url") << QByteArray(R"({"version": "1.0", "appimage": {"size": 1}})");
+    QTest::newRow("http appimage url")
+        << QByteArray(R"({"version": "1.0", "appimage": {"url": "http://example.com/a.AppImage", "size": 10, "sha256": "abcd"}})");
+    QTest::newRow("file page url") << QByteArray(R"({"version": "1.0", "page": "file:///etc/passwd"})");
+    QTest::newRow("javascript page url") << QByteArray(R"json({"version": "1.0", "page": "javascript:alert(1)"})json");
+    QTest::newRow("zero appimage size")
+        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 0, "sha256": "abcd"}})");
+    QTest::newRow("missing sha256")
+        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 10}})");
+    QTest::newRow("non-hex sha256")
+        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 10, "sha256": "zzzz"}})");
 }
 
 void KonosTests::updateManifestRejectsBadData()
@@ -201,6 +276,63 @@ void KonosTests::updateManifestRejectsBadData()
 
     UpdateManifest m;
     QVERIFY(!parseUpdateManifest(json, m));
+}
+
+void KonosTests::dataFileRoundTripAndRecovery()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString nested = dir.filePath("sub/data.json");
+    QVERIFY(DataFile::readJson(nested).isEmpty());
+    const int asideBefore = int(DataFile::setAside().size());
+
+    QJsonObject obj{{"answer", 42}, {"name", "Konos"}};
+    QVERIFY(DataFile::write(nested, QJsonDocument(obj).toJson(QJsonDocument::Compact)));
+    const QJsonObject loaded = DataFile::readJson(nested);
+    QCOMPARE(loaded.value("answer").toInt(), 42);
+    QCOMPARE(loaded.value("name").toString(), QStringLiteral("Konos"));
+    QCOMPARE(int(DataFile::setAside().size()), asideBefore);
+
+    // Corrupt JSON is moved aside to <name>.broken-* and readJson returns {}.
+    QVERIFY(DataFile::write(nested, QByteArray("{not valid json")));
+    QVERIFY(DataFile::readJson(nested).isEmpty());
+    QVERIFY(!QFile::exists(nested));
+    QCOMPARE(int(DataFile::setAside().size()), asideBefore + 1);
+    QVERIFY(QFile::exists(DataFile::setAside().last()));
+}
+
+void KonosTests::prefsCacheAndReload()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    QCoreApplication::setOrganizationName("KonosUnitTest");
+    QCoreApplication::setApplicationName("KonosUnitTest");
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, dir.path());
+
+    Prefs &p = Prefs::instance();
+    QCOMPARE(p.integer("ui/autoHideMs"), 2500);
+    QCOMPARE(p.flag("ui/startInLibrary"), true);
+
+    QSignalSpy spy(&p, &Prefs::changed);
+    p.set("ui/autoHideMs", 4000);
+    QCOMPARE(p.integer("ui/autoHideMs"), 4000);
+    QCOMPARE(int(spy.count()), 1);
+
+    // Setting the same value again is a no-op and does not re-emit changed().
+    p.set("ui/autoHideMs", 4000);
+    QCOMPARE(int(spy.count()), 1);
+
+    // External writes to QSettings (e.g. profile switch) become visible after reload().
+    {
+        QSettings ext;
+        ext.setValue("ui/autoHideMs", 1200);
+        ext.sync();
+    }
+    QCOMPARE(p.integer("ui/autoHideMs"), 4000); // still served from cache
+    p.reload();
+    QCOMPARE(p.integer("ui/autoHideMs"), 1200);
 }
 
 // ---------------------------------------------------------------- locations
@@ -305,6 +437,6 @@ void KonosTests::textSortsTheWayTheLibraryDoes()
     QVERIFY(textBefore("Body Census", "Born Again"));
 }
 
-QTEST_APPLESS_MAIN(KonosTests)
+QTEST_GUILESS_MAIN(KonosTests)
 
 #include "tst_konos.moc"

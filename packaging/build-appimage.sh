@@ -20,21 +20,34 @@ mkdir -p "$ROOT/dist"
 OUT="$ROOT/dist/Konos-$VERSION${CHANNEL:+-$CHANNEL}-x86_64.AppImage"
 
 fetch() {
+    local name="$1" url="$2" expected_sha="${3:-}"
     mkdir -p "$TOOLS"
-    [ -x "$TOOLS/$1" ] && return
-    echo ">> downloading $1"
-    curl -fsSL -o "$TOOLS/$1" "$2"
-    chmod +x "$TOOLS/$1"
+    if [ ! -x "$TOOLS/$name" ]; then
+        echo ">> downloading $name"
+        local tmp="$TOOLS/$name.tmp.$$"
+        curl -fsSL -o "$tmp" "$url"
+        chmod +x "$tmp"
+        mv -f "$tmp" "$TOOLS/$name"
+    fi
+    local got_sha
+    got_sha="$(sha256sum "$TOOLS/$name" | cut -d' ' -f1)"
+    if [ -n "$expected_sha" ] && [ "$got_sha" != "$expected_sha" ]; then
+        echo "SHA-256 mismatch for $name: expected $expected_sha, got $got_sha" >&2
+        rm -f "$TOOLS/$name"
+        exit 1
+    fi
+    echo ">> tool $name sha256: $got_sha"
 }
-fetch linuxdeploy-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-fetch linuxdeploy-plugin-qt-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
-fetch appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+fetch linuxdeploy-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage "${LINUXDEPLOY_SHA256:-}"
+fetch linuxdeploy-plugin-qt-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage "${LINUXDEPLOY_QT_SHA256:-}"
+fetch appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage "${APPIMAGETOOL_SHA256:-}"
 export PATH="$TOOLS:$PATH"
 
 echo ">> building"
 rm -rf "$APPDIR"
 mkdir -p "$BUILD"
 (cd "$BUILD" && qmake6 "$ROOT/konos.pro" "${QMAKE_ARGS[@]}" && make -j"$(nproc)" && make install INSTALL_ROOT="$APPDIR")
+strip --strip-unneeded "$APPDIR/usr/bin/$APP"
 
 echo ">> bundling libVLC plugins"
 mkdir -p "$APPDIR/usr/lib/vlc"

@@ -152,6 +152,7 @@ private:
     QHash<QString, QWidget *> m_items;
     QList<QWidget *> m_transient; // this layout's dividers
     QStringList m_shown;
+    QString m_lastTimeText, m_lastDurText;
 };
 
 // Short message shown over the video ("Resumed at 12:34 · Start over").

@@ -5,12 +5,14 @@
 #include <QWidget>
 
 #include "overlay.h"
+#include <QPointer>
 #include <functional>
 
 class Dropdown;
 class Player;
 class QLabel;
 class QLineEdit;
+class QNetworkReply;
 class QPushButton;
 class QVBoxLayout;
 
@@ -75,4 +77,5 @@ private:
     int m_generation = 0; // bumps on every rebuild; stale replies are ignored
     int m_downloading = -1;
     bool m_opening = false;
+    QPointer<QNetworkReply> m_linkReply;
 };

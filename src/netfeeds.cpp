@@ -2,6 +2,7 @@
 #include "prefs.h"
 #include "updatecheck.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -33,9 +34,18 @@ QNetworkRequest request(const QUrl &url)
 
 QString imageCacheFile(const QString &url)
 {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/netimages";
-    QDir().mkpath(dir);
-    return dir + "/" + QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex() + ".png";
+    static const QString dir = [] {
+        const QString d = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/netimages";
+        QDir().mkpath(d);
+        return d;
+    }();
+    return dir + "/" + QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex() + ".jpg";
+}
+
+bool isHttpUrl(const QUrl &u)
+{
+    const QString s = u.scheme().toLower();
+    return u.isValid() && (s == "http" || s == "https") && !u.host().isEmpty();
 }
 
 // "54:12", "3252", "1:02:03" → "54m", "1h 2m"
@@ -92,11 +102,15 @@ NetFeeds &NetFeeds::instance()
     return n;
 }
 
+QNetworkAccessManager *NetFeeds::network()
+{
+    static QNetworkAccessManager *shared = new QNetworkAccessManager(QCoreApplication::instance());
+    return shared;
+}
+
 QNetworkAccessManager *NetFeeds::net()
 {
-    if (!m_net)
-        m_net = new QNetworkAccessManager(this);
-    return m_net;
+    return network();
 }
 
 // Radio and podcast search ask outside directories; Settings → Privacy can turn that off.
@@ -159,7 +173,7 @@ void NetFeeds::fetch(const QString &key)
         url.setQuery(q);
     }
     Feed &f = m_feeds[key];
-    if (!url.isValid() || url.scheme().isEmpty()) {
+    if (!isHttpUrl(url)) {
         f.error = tr("That isn't a web address.");
         f.loaded = true;
         emit ready(key);
@@ -226,11 +240,13 @@ void NetFeeds::fetch(const QString &key)
             if (out.items.isEmpty())
                 out.error = tr("No podcasts found.");
         }
-        // Done, even when it failed (an error kept the old entry, flags and all).
+        // Done: only stamp m_fetched on success so transient errors can retry.
+        const bool ok = out.error.isEmpty();
         out.loading = false;
         out.loaded = true;
         m_feeds.insert(key, out);
-        m_fetched.insert(key, QDateTime::currentDateTime());
+        if (ok)
+            m_fetched.insert(key, QDateTime::currentDateTime());
         emit ready(key);
     });
 }
@@ -262,37 +278,53 @@ QPixmap NetFeeds::image(const QString &url)
         return *hit;
     if (m_imageFailed.contains(url))
         return {};
+    const QUrl parsed(url);
+    if (!isHttpUrl(parsed)) {
+        m_imageFailed.insert(url);
+        return {};
+    }
     const QString file = imageCacheFile(url);
     if (QFile::exists(file)) {
         QPixmap pm(file);
         cacheImage(url, pm);
         return pm;
     }
-    if (m_imagePending.contains(url) || m_imagePending.size() > 12)
+    if (m_imagePending.contains(url))
         return {};
     m_imagePending.insert(url);
-    QNetworkReply *reply = net()->get(request(QUrl(url)));
-    limitSize(reply, 8 << 20); // artwork, not a film
-    connect(reply, &QNetworkReply::finished, this, [this, reply, url, file] {
-        reply->deleteLater();
-        m_imagePending.remove(url);
-        QByteArray data = reply->readAll();
-        QBuffer buf(&data);
-        QImageReader reader(&buf);
-        reader.setAutoTransform(true);
-        // Big podcast artwork: decode at tile size.
-        if (reader.size().isValid() && reader.size().width() > 400)
-            reader.setScaledSize(reader.size().scaled(400, 400, Qt::KeepAspectRatio));
-        const QImage img = reader.read();
-        QPixmap pm;
-        if (!img.isNull()) {
-            pm = QPixmap::fromImage(img);
-            img.save(file, "PNG");
-        }
-        cacheImage(url, pm);
-        emit imageReady(url);
-    });
+    m_imageQueue.enqueue(url);
+    pumpImages();
     return {};
+}
+
+void NetFeeds::pumpImages()
+{
+    while (m_imagePending.size() - m_imageQueue.size() < 12 && !m_imageQueue.isEmpty()) {
+        const QString url = m_imageQueue.dequeue();
+        const QString file = imageCacheFile(url);
+        QNetworkReply *reply = net()->get(request(QUrl(url)));
+        limitSize(reply, 8 << 20); // artwork, not a film
+        connect(reply, &QNetworkReply::finished, this, [this, reply, url, file] {
+            reply->deleteLater();
+            m_imagePending.remove(url);
+            QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
+            QBuffer buf(&data);
+            QImageReader reader(&buf);
+            reader.setAutoTransform(true);
+            // Big podcast artwork: decode at tile size.
+            if (reader.size().isValid() && reader.size().width() > 400)
+                reader.setScaledSize(reader.size().scaled(400, 400, Qt::KeepAspectRatio));
+            const QImage img = reader.read();
+            QPixmap pm;
+            if (!img.isNull()) {
+                pm = QPixmap::fromImage(img);
+                img.save(file, "JPG", 88);
+            }
+            cacheImage(url, pm);
+            emit imageReady(url);
+            pumpImages();
+        });
+    }
 }
 
 void NetFeeds::probe(const QString &url, std::function<void(const QString &, const QString &)> done)

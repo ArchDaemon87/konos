@@ -332,28 +332,50 @@ void SliderBar::paintEvent(QPaintEvent *)
 
     if (horizontal && !m_wave.isEmpty()) {
         // Waveform: thin bars, played part in the accent colour, with a slim
-        // accent line for the position.
+        // accent line for the position. Pre-bin peaks per width and batch into paths.
         const qreal pitch = 3.5, barW = 2;
         const int bars = qMax(1, int((t.width() + pitch - barW) / pitch));
+        if (m_binnedWidth != bars) {
+            m_binnedWidth = bars;
+            m_binned.resize(bars);
+            const qsizetype n = m_wave.size();
+            for (int i = 0; i < bars; ++i) {
+                const qsizetype from = qint64(i) * n / bars;
+                const qsizetype to = qMax<qsizetype>(from + 1, qint64(i + 1) * n / bars);
+                float v = 0;
+                for (qsizetype j = from; j < to && j < n; ++j)
+                    v = qMax(v, m_wave[j]);
+                m_binned[i] = v;
+            }
+        }
         const qreal x0 = t.left() + (t.width() - ((bars - 1) * pitch + barW)) / 2;
         const qreal posX = t.left() + ratio * t.width();
         const qreal full = t.height() - 2;
-        QColor rest = c.textMuted;
-        QColor hoverRest = c.textDim;
-        p.setPen(Qt::NoPen);
+        const qreal cy = t.center().y();
+        const QColor rest = c.textMuted;
+        const QColor hoverRest = c.textDim;
+        const QColor hoverPlayed = accent.lighter(130);
+        QPainterPath playedPath, hoverPlayedPath, restPath, hoverRestPath;
         for (int i = 0; i < bars; ++i) {
-            const int from = int(qint64(i) * m_wave.size() / bars);
-            const int to = qMax(from + 1, int(qint64(i + 1) * m_wave.size() / bars));
-            float v = 0;
-            for (int j = from; j < to && j < m_wave.size(); ++j)
-                v = qMax(v, m_wave[j]);
-            const qreal h = qMax<qreal>(2, v * full);
+            const qreal h = qMax<qreal>(2, m_binned[i] * full);
             const qreal x = x0 + i * pitch;
+            const QRectF r(x, cy - h / 2, barW, h);
             const bool played = x + barW / 2 <= posX;
             const bool hovered = m_hoverX >= 0 && ((x >= posX && x <= m_hoverX) || (x <= posX && x >= m_hoverX));
-            p.setBrush(played ? (hovered ? accent.lighter(130) : accent) : (hovered ? hoverRest : rest));
-            p.drawRoundedRect(QRectF(x, t.center().y() - h / 2, barW, h), 1, 1);
+            if (played)
+                (hovered ? hoverPlayedPath : playedPath).addRoundedRect(r, 1, 1);
+            else
+                (hovered ? hoverRestPath : restPath).addRoundedRect(r, 1, 1);
         }
+        p.setPen(Qt::NoPen);
+        if (!restPath.isEmpty())
+            p.fillPath(restPath, rest);
+        if (!hoverRestPath.isEmpty())
+            p.fillPath(hoverRestPath, hoverRest);
+        if (!playedPath.isEmpty())
+            p.fillPath(playedPath, accent);
+        if (!hoverPlayedPath.isEmpty())
+            p.fillPath(hoverPlayedPath, hoverPlayed);
         p.setBrush(accent);
         p.drawRoundedRect(QRectF(qBound(t.left(), posX - 1.5, t.right() - 3), t.top() - 2, 3, t.height() + 4), 1.5, 1.5);
         return;
@@ -432,20 +454,21 @@ void SliderBar::mousePressEvent(QMouseEvent *e)
     if (e->button() != Qt::LeftButton)
         return;
     m_dragging = true;
+    m_hoverX = -1;
     emit sliderPressed();
     userSet(valueAt(e->position()));
     if (m_hoverTracking)
         emit hovered(valueAt(e->position()), e->position().toPoint());
-    if (!m_wave.isEmpty() && !m_dragging) {
-        m_hoverX = e->position().x();
-        update();
-    }
 }
 
 void SliderBar::mouseMoveEvent(QMouseEvent *e)
 {
-    if (m_dragging)
+    if (m_dragging) {
         userSet(valueAt(e->position()));
+    } else if (!m_wave.isEmpty()) {
+        m_hoverX = e->position().x();
+        update();
+    }
     if (m_hoverTracking)
         emit hovered(valueAt(e->position()), e->position().toPoint());
 }
@@ -516,6 +539,31 @@ VolumeBar::VolumeBar(QWidget *parent) : QWidget(parent)
     setFixedSize(92, 24);
     setToolTip(tr("Volume"));
     connectTheme(this);
+
+    // Pre-build the rounded wedge path and gradients once (fixed 92x24 widget).
+    const qreal w = 92, h = 24, round = 3, outline = 1.5;
+    const qreal top = outline + round, bottom = h - outline - round;
+    const qreal mid = h / 2, thin = (bottom - top) * 0.17;
+    QPainterPath core;
+    core.moveTo(outline + round, mid - thin);
+    core.lineTo(w - outline - round, top);
+    core.lineTo(w - outline - round, bottom);
+    core.lineTo(outline + round, mid + thin);
+    core.closeSubpath();
+    QPainterPathStroker grow;
+    grow.setWidth(2 * round);
+    grow.setJoinStyle(Qt::RoundJoin);
+    m_wedge = core.united(grow.createStroke(core)).simplified();
+
+    m_gradMuted = QLinearGradient(0, 0, w, 0);
+    m_gradMuted.setColorAt(0, QColor(0x5a, 0x5a, 0x5a));
+    m_gradMuted.setColorAt(1, QColor(0x80, 0x80, 0x80));
+
+    m_gradNormal = QLinearGradient(0, 0, w, 0);
+    m_gradNormal.setColorAt(0.0, QColor(0x5c, 0xb8, 0x0c));
+    m_gradNormal.setColorAt(0.45, QColor(0x7a, 0x9a, 0x10));
+    m_gradNormal.setColorAt(0.78, QColor(0xc0, 0x5a, 0x0c));
+    m_gradNormal.setColorAt(1.0, QColor(0xe0, 0x0a, 0x1e));
 }
 
 void VolumeBar::setValue(int value)
@@ -529,50 +577,25 @@ void VolumeBar::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const qreal w = width(), h = height();
-    // A wedge, thin on the left and full height on the right, centred
-    // vertically, with rounded corners (a core shape grown by a round stroke).
-    const qreal round = 3, outline = 1.5;
-    const qreal top = outline + round, bottom = h - outline - round;
-    const qreal mid = h / 2, thin = (bottom - top) * 0.17;
-    QPainterPath core;
-    core.moveTo(outline + round, mid - thin);
-    core.lineTo(w - outline - round, top);
-    core.lineTo(w - outline - round, bottom);
-    core.lineTo(outline + round, mid + thin);
-    core.closeSubpath();
-    QPainterPathStroker grow;
-    grow.setWidth(2 * round);
-    grow.setJoinStyle(Qt::RoundJoin);
-    const QPainterPath wedge = core.united(grow.createStroke(core)).simplified();
+    const bool dark = theme().isDark();
 
     // Empty part.
     p.setPen(Qt::NoPen);
-    p.setBrush(theme().isDark() ? QColor(0x2a, 0x2a, 0x2a) : theme().pal().input);
-    p.drawPath(wedge);
+    p.setBrush(dark ? QColor(0x2a, 0x2a, 0x2a) : theme().pal().input);
+    p.drawPath(m_wedge);
 
-    // Filled part: the colour runs green → olive → orange → red along the
-    // whole bar, so loud (and boosted, past 100 %) shows warmer.
+    // Filled part: green → olive → orange → red along the bar.
     const qreal x = w * m_value / m_max;
-    QLinearGradient grad(0, 0, w, 0);
-    if (m_muted) {
-        grad.setColorAt(0, QColor(0x5a, 0x5a, 0x5a));
-        grad.setColorAt(1, QColor(0x80, 0x80, 0x80));
-    } else {
-        grad.setColorAt(0.0, QColor(0x5c, 0xb8, 0x0c));
-        grad.setColorAt(0.45, QColor(0x7a, 0x9a, 0x10));
-        grad.setColorAt(0.78, QColor(0xc0, 0x5a, 0x0c));
-        grad.setColorAt(1.0, QColor(0xe0, 0x0a, 0x1e));
-    }
     p.save();
     p.setClipRect(QRectF(0, 0, x, h));
-    p.setBrush(grad);
-    p.drawPath(wedge);
+    p.setBrush(m_muted ? m_gradMuted : m_gradNormal);
+    p.drawPath(m_wedge);
     p.restore();
 
     // Dark outline around the whole wedge.
     p.setBrush(Qt::NoBrush);
-    p.setPen(QPen(theme().isDark() ? QColor(0, 0, 0) : QColor(0, 0, 0, 120), outline));
-    p.drawPath(wedge);
+    p.setPen(QPen(dark ? QColor(0, 0, 0) : QColor(0, 0, 0, 120), 1.5));
+    p.drawPath(m_wedge);
 }
 
 void VolumeBar::setFromX(qreal x)

@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <vector>
 
 struct libvlc_instance_t;
@@ -209,6 +210,7 @@ signals:
     void rendererChanged(const QString &name);
     void stateChanged(Player::State state);
     void timeChanged(qint64 ms);
+    void seeked(qint64 ms);
     void lengthChanged(qint64 ms);
     void endReached();
     void mediaChanged();
@@ -229,6 +231,8 @@ private:
     QStringList instanceArgs() const;
     void attachEvents();
     void attachMediaEvents(libvlc_media_t *media);
+    void detachMediaEvents(libvlc_media_t *media);
+    void setVmemMedia(libvlc_media_t *media);
     void setState(State state);
     void readMeta();
     void applyEffects(Effects::Group group);
@@ -286,18 +290,41 @@ private:
     bool m_pendingPause = false;
     qint64 m_pausedStart = 0; // opened paused part-way in: where (VLC only goes there on playing)
 
-    // Frame buffers (written by the vout thread, read by the GUI thread)
+    // Frame buffers (written by the vout thread, read lock-free by the GUI thread)
+    struct FrameBuffer {
+        uchar *data = nullptr;
+        size_t bytes = 0;
+        unsigned width = 0, height = 0;
+        unsigned displayWidth = 0, displayHeight = 0;
+        unsigned pitchY = 0, pitchC = 0;
+        quint64 serial = 0;
+        bool bt709 = false;
+
+        FrameBuffer() = default;
+        ~FrameBuffer();
+        FrameBuffer(const FrameBuffer &) = delete;
+        FrameBuffer &operator=(const FrameBuffer &) = delete;
+        void allocate(size_t n);
+    };
+    static constexpr int kFrameSlots = 4;
+
+    mutable QMutex m_vmemMediaMutex;
+    libvlc_media_t *m_vmemMedia = nullptr; // retained copy read safely by vmemSetup
+
     mutable QMutex m_frameMutex;
-    std::vector<uchar> m_buffers[2];
-    int m_front = 0;
-    bool m_backWritten = false;
+    std::shared_ptr<FrameBuffer> m_slots[kFrameSlots];
+    bool m_slotLocked[kFrameSlots]{};
+    int m_lastUnlocked = -1;
+    int m_nextSlot = 0;
+    std::shared_ptr<FrameBuffer> m_frontFrame;
     unsigned m_width = 0, m_height = 0;               // decoded (buffer) size
     unsigned m_displayWidth = 0, m_displayHeight = 0; // with sample aspect ratio applied
     unsigned m_pitchY = 0, m_pitchC = 0;
-    quint64 m_serial = 0;
+    quint64 m_serial = 0; // strictly monotonic across Player's lifetime
     bool m_inMenu = false;
     std::atomic<bool> m_framePending{false};
-    std::atomic<int> m_videoEs{-1}; // selected video track, set from libVLC events
+    std::atomic<int> m_videoEs{-1};     // selected video track, set from libVLC events
+    std::atomic<quint64> m_eventGen{0}; // bumped on open/stop/destroy to drop stale queued events
 
     QTimer m_effectsTimer;
     QSet<int> m_dirtyGroups;

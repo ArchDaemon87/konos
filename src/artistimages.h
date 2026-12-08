@@ -45,7 +45,6 @@ private:
     void fetch(const QString &name, const QString &url);
     void done(const QString &name, const QByteArray &data);
 
-    QNetworkAccessManager *m_net = nullptr;
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
     QHash<QString, QString> m_known; // name -> file ("" = none)

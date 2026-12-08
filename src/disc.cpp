@@ -42,6 +42,7 @@ static bool hasPrefixedKey(const QHash<QString, QString> &props, const QString &
 QList<Drive> drives()
 {
     QList<Drive> out;
+    const QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
     const QStringList names = QDir("/sys/block").entryList({"sr*"}, QDir::Dirs | QDir::System | QDir::NoDotAndDotDot);
     for (const QString &name : names) {
         Drive d;
@@ -51,7 +52,7 @@ QList<Drive> drives()
         d.label = props.value("ID_FS_LABEL");
         d.audioTracks = props.value("ID_CDROM_MEDIA_TRACK_COUNT_AUDIO").toInt();
 
-        for (const QStorageInfo &vol : QStorageInfo::mountedVolumes()) {
+        for (const QStorageInfo &vol : volumes) {
             if (QString::fromUtf8(vol.device()) == d.device) {
                 d.mountPoint = vol.rootPath();
                 break;
@@ -152,7 +153,7 @@ QString displayName(const QString &location)
     // Views ask for this on every repaint; don't rescan the drives each time.
     static QList<Drive> cache;
     static QElapsedTimer age;
-    if (!age.isValid() || age.elapsed() > 3000) {
+    if (!age.isValid() || age.elapsed() > 10000) {
         cache = drives();
         age.start();
     }

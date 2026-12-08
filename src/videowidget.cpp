@@ -5,6 +5,7 @@
 
 #include <QConicalGradient>
 #include <QDateTime>
+#include <QImageReader>
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QRadialGradient>
@@ -23,24 +24,85 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     setAcceptDrops(false); // the main window handles drops
     setAccessibleName(tr("Player"));
     connect(player, &Player::frameReady, this, qOverload<>(&QWidget::update));
-    connect(player, &Player::metaChanged, this, qOverload<>(&QWidget::update));
-    connect(player, &Player::mediaChanged, this, qOverload<>(&QWidget::update));
+    connect(player, &Player::metaChanged, this, [this] {
+        loadArtwork();
+        update();
+    });
+    connect(player, &Player::mediaChanged, this, [this] {
+        loadArtwork();
+        update();
+    });
     connect(player, &Player::stateChanged, this, qOverload<>(&QWidget::update));
-    connect(&theme(), &Theme::changed, this, qOverload<>(&QWidget::update));
+    connect(&theme(), &Theme::changed, this, [this] {
+        m_vinylCache = QPixmap();
+        update();
+    });
     // The record slides out and turns while music plays: a timer while it is
-    // moving or spinning, stopped otherwise.
+    // visible and moving or spinning, stopped otherwise.
     m_vinylTimer = new QTimer(this);
     m_vinylTimer->setInterval(33);
     connect(m_vinylTimer, &QTimer::timeout, this, &VideoWidget::stepVinyl);
-    connect(player, &Player::stateChanged, this, [this] {
-        m_vinylStep = 0;
-        if (!m_vinylTimer->isActive())
-            m_vinylTimer->start();
-    });
+    connect(player, &Player::stateChanged, this, &VideoWidget::updateVinylTimer);
+    connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateVinylTimer);
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
         if (g == Effects::Crop)
             update();
     });
+}
+
+void VideoWidget::showEvent(QShowEvent *e)
+{
+    QOpenGLWidget::showEvent(e);
+    updateVinylTimer();
+}
+
+void VideoWidget::hideEvent(QHideEvent *e)
+{
+    m_vinylTimer->stop();
+    QOpenGLWidget::hideEvent(e);
+}
+
+void VideoWidget::updateVinylTimer()
+{
+    if (!isVisible() || m_player->hasVideo()) {
+        m_vinylTimer->stop();
+        if (m_player->hasVideo()) {
+            m_vinylOut = 0.0;
+            m_vinylAngle = 0.0;
+        }
+        return;
+    }
+    const bool spinning = m_player->isPlaying();
+    const qreal target = spinning || m_player->state() == Player::Paused ? 1.0 : 0.0;
+    if (spinning || !qFuzzyCompare(m_vinylOut + 1.0, target + 1.0)) {
+        m_vinylStep = 0;
+        if (!m_vinylTimer->isActive())
+            m_vinylTimer->start();
+    } else {
+        m_vinylTimer->stop();
+    }
+}
+
+void VideoWidget::loadArtwork()
+{
+    const QString path = m_player->artworkPath();
+    if (path == m_artPath)
+        return;
+    m_artPath = path;
+    m_artScaled = QPixmap();
+    m_artScaledPx = QSize();
+    m_vinylCache = QPixmap();
+    if (m_artPath.isEmpty()) {
+        m_art = QPixmap();
+        return;
+    }
+    QImageReader reader(m_artPath);
+    reader.setAutoTransform(true);
+    const QSize full = reader.size();
+    if (full.isValid() && (full.width() > 720 || full.height() > 720))
+        reader.setScaledSize(full.scaled(720, 720, Qt::KeepAspectRatio));
+    const QImage img = reader.read();
+    m_art = img.isNull() ? QPixmap() : QPixmap::fromImage(img);
 }
 
 VideoWidget::~VideoWidget()
@@ -76,8 +138,8 @@ uniform vec4 coef; // r = v, g = u, g = v, b = u
 uniform float hdr;  // 1: the picture is PQ / BT.2020, tone-map it to SDR
 vec3 pqToLinear(vec3 e)
 {
-    vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / 78.84375));
-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125));
+    vec3 p = pow(clamp(e, 1e-6, 1.0), vec3(1.0 / 78.84375));
+    return pow(max(p - 0.8359375, 1e-6) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125));
 }
 void main()
 {
@@ -92,7 +154,7 @@ void main()
         // primaries, then a soft roll-off for highlights up to ~1000 nits.
         vec3 l = pqToLinear(rgb) * (10000.0 / 203.0);
         l = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187) * l;
-        l = max(l, 0.0);
+        l = max(l, 1e-6);
         const float white = 1000.0 / 203.0;
         l = l * (1.0 + l / (white * white)) / (1.0 + l);
         rgb = pow(l, vec3(1.0 / 2.2));
@@ -112,7 +174,24 @@ void VideoWidget::initializeGL()
         qWarning() << "video shader failed to link:" << m_program->log();
         delete m_program;
         m_program = nullptr;
+        return;
     }
+    m_program->bind();
+    m_program->setUniformValue("planeY", 0);
+    m_program->setUniformValue("planeU", 1);
+    m_program->setUniformValue("planeV", 2);
+    m_locScaleY = m_program->uniformLocation("scaleY");
+    m_locScaleC = m_program->uniformLocation("scaleC");
+    m_locCoef = m_program->uniformLocation("coef");
+    m_locHdr = m_program->uniformLocation("hdr");
+    m_program->release();
+
+    m_vbo.create();
+    m_vbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
+    m_vbo.bind();
+    m_vbo.allocate(16 * int(sizeof(GLfloat)));
+    m_vbo.release();
+
     glGenTextures(3, m_textures);
     for (GLuint t : m_textures) {
         glBindTexture(GL_TEXTURE_2D, t);
@@ -122,14 +201,21 @@ void VideoWidget::initializeGL()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     m_uploaded = 0;
-    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &VideoWidget::releaseGL, Qt::DirectConnection);
+    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
+        makeCurrent();
+        releaseGL();
+        doneCurrent();
+    }, Qt::DirectConnection);
 }
 
 void VideoWidget::releaseGL()
 {
-    if (!m_program)
-        return;
-    glDeleteTextures(3, m_textures);
+    if (m_textures[0] || m_textures[1] || m_textures[2]) {
+        glDeleteTextures(3, m_textures);
+        m_textures[0] = m_textures[1] = m_textures[2] = 0;
+    }
+    if (m_vbo.isCreated())
+        m_vbo.destroy();
     delete m_program;
     m_program = nullptr;
     m_planeSizes[0] = m_planeSizes[1] = m_planeSizes[2] = QSize();
@@ -169,7 +255,6 @@ bool VideoWidget::paintVideo()
         const qreal w = width(), h = height();
         const GLfloat l = GLfloat(2 * target.left() / w - 1), r = GLfloat(2 * target.right() / w - 1);
         const GLfloat t = GLfloat(1 - 2 * target.top() / h), b = GLfloat(1 - 2 * target.bottom() / h);
-        const GLfloat position[] = {l, t, r, t, l, b, r, b};
         // Each screen corner (top-left, top-right, bottom-left, bottom-right)
         // samples the source corner that rotation and flips bring there.
         GLfloat texcoord[8];
@@ -179,33 +264,40 @@ bool VideoWidget::paintVideo()
             texcoord[2 * i + 1] = GLfloat((src.top() + s.y() * src.height()) / f.displaySize.height());
         }
 
+        const GLfloat verts[16] = {
+            l, t, texcoord[0], texcoord[1],
+            r, t, texcoord[2], texcoord[3],
+            l, b, texcoord[4], texcoord[5],
+            r, b, texcoord[6], texcoord[7],
+        };
+
         m_program->bind();
         for (int i = 0; i < 3; ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, m_textures[i]);
         }
         glActiveTexture(GL_TEXTURE0);
-        m_program->setUniformValue("planeY", 0);
-        m_program->setUniformValue("planeU", 1);
-        m_program->setUniformValue("planeV", 2);
         const float wy = float(f.size.width()), wc = float(f.size.width() / 2);
-        m_program->setUniformValue("scaleY", wy / f.pitches[0], (wy - 0.5f) / f.pitches[0]);
-        m_program->setUniformValue("scaleC", wc / f.pitches[1], (wc - 0.5f) / f.pitches[1]);
-        m_program->setUniformValue("hdr", m_hdr ? 1.0f : 0.0f);
+        m_program->setUniformValue(m_locScaleY, wy / f.pitches[0], (wy - 0.5f) / f.pitches[0]);
+        m_program->setUniformValue(m_locScaleC, wc / f.pitches[1], (wc - 0.5f) / f.pitches[1]);
+        m_program->setUniformValue(m_locHdr, m_hdr ? 1.0f : 0.0f);
         if (m_hdr) // BT.2020 non-constant luminance
-            m_program->setUniformValue("coef", 1.678674f, 0.187326f, 0.650424f, 2.141772f);
+            m_program->setUniformValue(m_locCoef, 1.678674f, 0.187326f, 0.650424f, 2.141772f);
         else if (f.bt709)
-            m_program->setUniformValue("coef", 1.792741f, 0.213249f, 0.532909f, 2.112402f);
+            m_program->setUniformValue(m_locCoef, 1.792741f, 0.213249f, 0.532909f, 2.112402f);
         else
-            m_program->setUniformValue("coef", 1.596027f, 0.391762f, 0.812968f, 2.017232f);
+            m_program->setUniformValue(m_locCoef, 1.596027f, 0.391762f, 0.812968f, 2.017232f);
+        m_vbo.bind();
+        m_vbo.write(0, verts, int(sizeof(verts)));
         m_program->enableAttributeArray(0);
         m_program->enableAttributeArray(1);
-        m_program->setAttributeArray(0, GL_FLOAT, position, 2);
-        m_program->setAttributeArray(1, GL_FLOAT, texcoord, 2);
+        m_program->setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * int(sizeof(GLfloat)));
+        m_program->setAttributeBuffer(1, GL_FLOAT, 2 * int(sizeof(GLfloat)), 2, 4 * int(sizeof(GLfloat)));
         glDisable(GL_BLEND);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         m_program->disableAttributeArray(0);
         m_program->disableAttributeArray(1);
+        m_vbo.release();
         m_program->release();
         painted = true;
     });
@@ -338,10 +430,8 @@ void VideoWidget::paintAudio(QPainter &p)
     // Audio-only media: album art (or a note) with title and artist.
     const Palette &c = theme().pal();
     p.setRenderHint(QPainter::Antialiasing);
-    if (m_artPath != m_player->artworkPath()) {
-        m_artPath = m_player->artworkPath();
-        m_art = m_artPath.isEmpty() ? QPixmap() : QPixmap(m_artPath);
-    }
+    if (m_artPath != m_player->artworkPath())
+        loadArtwork();
     const int side = qMin(qMin(width(), height()) / 2, 360);
     const QRectF art((width() - side) / 2.0, (height() - side) / 2.0 - 40, side, side);
     if (m_vinylOut > 0.001)
@@ -349,11 +439,19 @@ void VideoWidget::paintAudio(QPainter &p)
     QPainterPath clip;
     clip.addRoundedRect(art, 12, 12);
     if (!m_art.isNull()) {
+        const qreal dpr = devicePixelRatioF();
+        const QSize targetPx(qRound(side * dpr), qRound(side * dpr));
+        if (m_artScaled.isNull() || m_artScaledPx != targetPx) {
+            QPixmap scaled = m_art.scaled(targetPx, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            scaled = scaled.copy((scaled.width() - targetPx.width()) / 2, (scaled.height() - targetPx.height()) / 2,
+                                 targetPx.width(), targetPx.height());
+            scaled.setDevicePixelRatio(dpr);
+            m_artScaled = scaled;
+            m_artScaledPx = targetPx;
+        }
         p.save();
         p.setClipPath(clip);
-        const QSizeF s = QSizeF(m_art.size()).scaled(art.size(), Qt::KeepAspectRatioByExpanding);
-        p.drawPixmap(QRectF(art.center().x() - s.width() / 2, art.center().y() - s.height() / 2, s.width(), s.height()),
-                     m_art, QRectF(m_art.rect()));
+        p.drawPixmap(art.topLeft(), m_artScaled);
         p.restore();
     } else {
         p.fillPath(clip, theme().tone(QColor(0x1c, 0x1c, 0x1c)));
@@ -460,16 +558,26 @@ void VideoWidget::stepVinyl()
         m_vinylTimer->stop();
 }
 
-void VideoWidget::paintVinyl(QPainter &p, const QRectF &art) const
+void VideoWidget::ensureVinylCache(int radiusLogical, qreal dpr) const
 {
-    const qreal r = art.width() * 0.47;
-    const QPointF inside(art.center().x(), art.center().y());
-    const QPointF out(art.right(), art.center().y()); // half of it clear of the sleeve
-    const QPointF centre = inside + (out - inside) * m_vinylOut;
+    const bool dark = theme().isDark();
+    if (!m_vinylCache.isNull() && m_vinylCacheRadius == radiusLogical && qFuzzyCompare(m_vinylCacheDpr, dpr) &&
+        m_vinylCacheDark == dark)
+        return;
+    m_vinylCacheRadius = radiusLogical;
+    m_vinylCacheDpr = dpr;
+    m_vinylCacheDark = dark;
 
-    p.save();
-    p.translate(centre);
-    p.rotate(m_vinylAngle);
+    const int dim = (radiusLogical + 2) * 2;
+    QPixmap pm(qRound(dim * dpr), qRound(dim * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.translate(dim / 2.0, dim / 2.0);
+    const qreal r = radiusLogical;
 
     QRadialGradient body(0, 0, r);
     body.setColorAt(0.0, QColor(40, 40, 43));
@@ -519,6 +627,23 @@ void VideoWidget::paintVinyl(QPainter &p, const QRectF &art) const
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(10, 10, 10));
     p.drawEllipse(QPointF(0, 0), r * 0.045, r * 0.045);
+
+    m_vinylCache = pm;
+}
+
+void VideoWidget::paintVinyl(QPainter &p, const QRectF &art) const
+{
+    const int r = qMax(8, qRound(art.width() * 0.47));
+    ensureVinylCache(r, devicePixelRatioF());
+    const QPointF inside(art.center().x(), art.center().y());
+    const QPointF out(art.right(), art.center().y()); // half of it clear of the sleeve
+    const QPointF centre = inside + (out - inside) * m_vinylOut;
+    const qreal half = m_vinylCache.deviceIndependentSize().width() / 2.0;
+
+    p.save();
+    p.translate(centre);
+    p.rotate(m_vinylAngle);
+    p.drawPixmap(QPointF(-half, -half), m_vinylCache);
     p.restore();
 }
 

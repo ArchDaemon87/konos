@@ -73,7 +73,7 @@ modules:
     builddir: true
     buildsystem: cmake-ninja
     config-opts:
-      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DCMAKE_BUILD_TYPE=Release
       - -DBUILD_SHARED_LIBS=ON
       - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -86,7 +86,7 @@ modules:
     builddir: true
     buildsystem: cmake-ninja
     config-opts:
-      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DCMAKE_BUILD_TYPE=Release
       - -DBUILD_SHARED_LIBS=ON
       - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -241,9 +241,12 @@ modules:
           - .flatpak-builder
           - build
           - build-appimage
+          - build-dev
           - build-omarchy
           - build-release
+          - build-tests
           - dist
+          - Konos-icon.png
           - legacy-stuff
           - packaging/arch
           - VLC Redesign (Community)

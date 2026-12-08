@@ -105,6 +105,10 @@ private:
     void restoreSession();
     void saveSession();
 
+    QuickSettings *quick();
+    SettingsOverlay *settings();
+    class SubtitleOverlay *subtitles();
+
     Player *m_player;
     MprisServer *m_mpris = nullptr;
     VideoWidget *m_video;
@@ -119,9 +123,9 @@ private:
     QStackedWidget *m_content;
     ControlBar *m_controls;
     QVBoxLayout *m_rootLayout;
-    QuickSettings *m_quick;
-    SettingsOverlay *m_settings;
-    class SubtitleOverlay *m_subtitles;
+    QuickSettings *m_quick = nullptr;
+    SettingsOverlay *m_settings = nullptr;
+    class SubtitleOverlay *m_subtitles = nullptr;
     class SubtitleTimeline *m_timeline;
     class MediaInfoCard *m_infoCard;
     QTimer m_infoTimer;     // how long the metadata card stays after the pointer moves
@@ -164,6 +168,7 @@ private:
     bool m_sleepAtEnd = false;
     int m_sleepMinutes = 0;
     uint m_inhibitCookie = 0;
+    bool m_inhibitPending = false;
 
     // Actions (also provide the keyboard shortcuts)
     QAction *m_actPlay, *m_actStop, *m_actPrev, *m_actNext, *m_actRecord, *m_actHideUi, *m_actQuit;

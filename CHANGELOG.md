@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2 (beta) — 2026-12-07
+
+### Fixed
+- **Playback stability and thread safety.** Fixed a video callback deadlock, upgraded the frame pool to 4 aligned slots with lock-free reads, fixed scrub preview buffer races and stale waveform jobs, hardened libVLC event teardown and media parser lifetime, and fixed ASS subtitle parsing, XSPF playlists, album pins, Chromecast discovery leaks, and MPRIS seek/duration updates.
+- **Networking and self-update security.** Enforced HTTPS, trusted host allowlists, mandatory SHA-256 and size verification, and streaming download size caps across self-updates, OpenSubtitles, feeds, and artwork fetchers; moved Fanart.tv API keys out of query strings; wired the network proxy setting to `QNetworkProxy`.
+
+### Changed
+- **Performance, responsiveness and memory.** Cached preferences, shortcuts, theme accents, OpenGL uniforms/VBOs, vinyl artwork, slider waveforms, and durations; eliminated main-thread `stat()` and TagLib disk stalls; lazily constructed overlays and paused idle timers; bounded seek-preview and icon caches with LRU eviction and unified network access onto a shared manager.
+- **Build, packaging and tests.** Enabled LTO, dead-code section stripping and binary hardening flags on release builds; improved CI caching and packaging scripts; expanded headless unit tests to 50 passing cases.
+
 ## 0.8.1 (beta) — 2026-11-28
 
 ### Fixed

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QHash>
+#include <QCache>
 #include <QImage>
 #include <QObject>
 #include <QSize>
@@ -30,7 +30,7 @@ public:
 
     // Plumbing for libVLC's video callbacks.
     struct Session;
-    void onFrame(int id, const QImage &image);
+    void onFrame(int id, int requestId, const QImage &image);
 
 signals:
     void frameReady(qint64 timeMs, const QImage &image);
@@ -48,7 +48,7 @@ private:
     qint64 m_inflight = -1;
     qint64 m_pending = -1;
     QString m_cacheFor;
-    QHash<qint64, QImage> m_cache;
+    QCache<qint64, QImage> m_cache{32 * 1024}; // KB (~32 MB LRU)
     QTimer m_idle;  // tears the hidden player down a while after the last hover
     QTimer m_stuck; // gives up on a seek that produced no picture
 };

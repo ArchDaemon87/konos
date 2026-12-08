@@ -14,7 +14,10 @@ MediaInfoCard::MediaInfoCard(Player *player, QWidget *parent) : QWidget(parent),
 {
     setAttribute(Qt::WA_TransparentForMouseEvents);
     for (auto signal : {&Player::mediaChanged, &Player::metaChanged, &Player::tracksChanged})
-        connect(player, signal, this, &MediaInfoCard::refresh);
+        connect(player, signal, this, [this] {
+            if (isVisible())
+                refresh();
+        });
 }
 
 static QString channelsText(int n)

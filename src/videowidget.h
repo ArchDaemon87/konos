@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QOpenGLBuffer>
 #include <QOpenGLFunctions>
 #include <QOpenGLWidget>
 #include <QPixmap>
@@ -52,6 +53,8 @@ signals:
 protected:
     void initializeGL() override;
     void paintGL() override;
+    void showEvent(QShowEvent *) override;
+    void hideEvent(QHideEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
@@ -64,6 +67,9 @@ private:
     enum Link { NoLink, TitleLink, ArtistLink, AlbumLink };
     Link linkAt(const QPoint &pos) const;
     void stepVinyl();
+    void updateVinylTimer();
+    void loadArtwork();
+    void ensureVinylCache(int radiusPx, qreal dpr) const;
     void paintVinyl(class QPainter &p, const QRectF &art) const;
     bool paintVideo();
     void releaseGL();
@@ -80,6 +86,12 @@ private:
     bool m_flipH = false, m_flipV = false, m_hdr = false;
     double m_zoom = 0;
     QPixmap m_art;
+    mutable QPixmap m_artScaled;
+    mutable QSize m_artScaledPx;
+    mutable QPixmap m_vinylCache;
+    mutable int m_vinylCacheRadius = 0;
+    mutable qreal m_vinylCacheDpr = 0;
+    mutable bool m_vinylCacheDark = true;
     QString m_artPath;
     QPoint m_pressPos;
 
@@ -93,6 +105,8 @@ private:
     qint64 m_vinylStep = 0;   // when the last step ran
 
     QOpenGLShaderProgram *m_program = nullptr;
+    QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
+    int m_locScaleY = -1, m_locScaleC = -1, m_locCoef = -1, m_locHdr = -1;
     GLuint m_textures[3] = {0, 0, 0};
     QSize m_planeSizes[3];
     quint64 m_uploaded = 0; // serial of the frame currently in the textures

@@ -45,8 +45,10 @@
 #include <QUrl>
 #include <QApplication>
 #include <QCloseEvent>
-#include <QDBusInterface>
-#include <QDBusReply>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -123,11 +125,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     m_positionTimer.setInterval(5000);
     connect(&m_positionTimer, &QTimer::timeout, this, &MainWindow::savePosition);
-    m_positionTimer.start();
 
     m_hideTimer.setSingleShot(true);
     connect(&m_hideTimer, &QTimer::timeout, this, [this] {
-        if (!(m_fullscreen || m_pip) || m_quick->isVisible() || QApplication::activePopupWidget() ||
+        if (!(m_fullscreen || m_pip) || (m_quick && m_quick->isVisible()) || QApplication::activePopupWidget() ||
             m_controls->underMouse() || m_title->underMouse() || m_timeline->underMouse())
             return;
         m_controls->setVisible(false);
@@ -140,7 +141,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_awayTimer.setSingleShot(true);
     m_awayTimer.setInterval(350);
     connect(&m_awayTimer, &QTimer::timeout, this, [this] {
-        if (!(m_fullscreen || m_pip) || m_quick->isVisible() || QApplication::activePopupWidget())
+        if (!(m_fullscreen || m_pip) || (m_quick && m_quick->isVisible()) || QApplication::activePopupWidget())
             return;
         if (!m_nearTop && !m_title->underMouse())
             m_title->hide();
@@ -152,7 +153,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     connect(&m_sleepTimer, &QTimer::timeout, this, [this] {
         m_player->pause();
         m_sleepMinutes = 0;
-        m_quick->setSleepMinutes(0);
+        if (m_quick)
+            m_quick->setSleepMinutes(0);
         m_toast->show(tr("Sleep timer: playback paused"));
     });
 
@@ -273,9 +275,16 @@ void MainWindow::applyTheme()
 void MainWindow::connectPlayer()
 {
     connect(m_player, &Player::stateChanged, this, [this](Player::State s) {
-        m_actPlay->setText(m_player->isPlaying() ? tr("Pause") : tr("Play"));
-        m_actPlay->setProperty("iconName", m_player->isPlaying() ? "pause" : "play");
-        m_actPlay->setIcon(theme().icon(m_player->isPlaying() ? "pause" : "play", theme().accent()));
+        const bool playing = m_player->isPlaying();
+        m_actPlay->setText(playing ? tr("Pause") : tr("Play"));
+        m_actPlay->setProperty("iconName", playing ? "pause" : "play");
+        m_actPlay->setIcon(theme().icon(playing ? "pause" : "play", theme().accent()));
+        if (playing) {
+            if (!m_positionTimer.isActive())
+                m_positionTimer.start();
+        } else {
+            m_positionTimer.stop();
+        }
         if (s == Player::Paused || s == Player::Stopped)
             savePosition();
         updateScreensaverInhibit();
@@ -384,10 +393,14 @@ void MainWindow::updateLayout()
     if (m_panel->width() != panelW)
         m_panel->setFixedWidth(panelW);
     // And the window cannot be made narrower than the layout needs, or the same
-    // clipping comes back the moment you drag the edge.
-    const int least = navW + 2 * 300 + m_content->minimumSizeHint().width();
-    if (minimumWidth() != least)
-        setMinimumWidth(least);
+    // clipping comes back the moment you drag the edge. (PiP keeps its own small minimum.)
+    if (!m_pip) {
+        const bool rightOpen = (player ? m_panelOpen : m_libraryQueue) && !chromeHidden;
+        const int panels = (m_side->isVisible() ? 1 : 0) + (rightOpen ? 1 : 0);
+        const int least = qMax(760, navW + panels * 300 + m_content->minimumSizeHint().width());
+        if (minimumWidth() != least)
+            setMinimumWidth(least);
+    }
     m_rail->setCurrent(m_side->section(), m_sidePanel);
     // The bar says where its clicks will take you: in the library that is the
     // library's place, beside the player it is the panel's.
@@ -597,13 +610,19 @@ void MainWindow::placeOverlayControls()
     if (!(m_fullscreen || m_pip))
         return;
     if (m_title->parentWidget() == m_videoArea) {
-        m_title->setGeometry(0, 0, m_videoArea->width(), m_title->height());
-        m_title->raise();
+        const QRect r(0, 0, m_videoArea->width(), m_title->height());
+        if (m_title->geometry() != r) {
+            m_title->setGeometry(r);
+            m_title->raise();
+        }
     }
     if (!m_fullscreen)
         return;
-    m_controls->setGeometry(0, m_videoArea->height() - m_controls->height(), m_videoArea->width(), m_controls->height());
-    m_controls->raise();
+    const QRect cr(0, m_videoArea->height() - m_controls->height(), m_videoArea->width(), m_controls->height());
+    if (m_controls->geometry() != cr) {
+        m_controls->setGeometry(cr);
+        m_controls->raise();
+    }
 }
 
 // Shows both bars for a moment (entering fullscreen, keyboard use).
@@ -942,7 +961,8 @@ void MainWindow::onEndReached()
     if (m_sleepAtEnd) {
         m_sleepAtEnd = false;
         m_sleepMinutes = 0;
-        m_quick->setSleepMinutes(0);
+        if (m_quick)
+            m_quick->setSleepMinutes(0);
         m_toast->show(tr("Sleep timer: playback stopped"));
         return;
     }
@@ -1097,7 +1117,7 @@ void MainWindow::controlAction(const QString &id)
         m_library->showFolder(music ? Section::Music : Section::Videos, QFileInfo(m_current).absolutePath());
         setView(View::Library);
     } else if (id == "appsettings")
-        m_settings->open();
+        settings()->open();
     else if (id == "quit")
         close();
 }
@@ -1397,16 +1417,37 @@ void MainWindow::showError(const QString &message)
 void MainWindow::updateScreensaverInhibit()
 {
     const bool want = m_player->isPlaying() && m_player->hasVideo();
-    QDBusInterface iface("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver");
-    if (!iface.isValid())
+    if (want == bool(m_inhibitCookie) || (want && m_inhibitPending))
+        return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
         return;
     if (want && !m_inhibitCookie) {
-        const QDBusReply<uint> reply = iface.call("Inhibit", QStringLiteral("Konos"), tr("Playing video"));
-        if (reply.isValid())
+        m_inhibitPending = true;
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("Inhibit"));
+        msg << QStringLiteral("Konos") << tr("Playing video");
+        auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+            m_inhibitPending = false;
+            const QDBusPendingReply<uint> reply = *w;
+            w->deleteLater();
+            if (!reply.isValid())
+                return;
             m_inhibitCookie = reply.value();
+            // If playback stopped while the async call was in flight, release immediately.
+            if (!(m_player->isPlaying() && m_player->hasVideo()))
+                updateScreensaverInhibit();
+        });
     } else if (!want && m_inhibitCookie) {
-        iface.call("UnInhibit", m_inhibitCookie);
+        const uint cookie = m_inhibitCookie;
         m_inhibitCookie = 0;
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("UnInhibit"));
+        msg << cookie;
+        bus.asyncCall(msg);
     }
 }
 
@@ -1475,7 +1516,7 @@ QMenu *MainWindow::buildMainMenu()
     QMenu *plugins = menu->addMenu(theme().icon("puzzle", a), tr("Plugins && Extensions"));
     plugins->addAction(theme().icon("puzzle", a), tr("Plugins…"), this, [this] { (new PluginsOverlay(this))->open(); });
     plugins->addAction(theme().icon("tune", a), tr("Audio and Video Filters…"), this,
-                       [this] { m_settings->open(SettingsOverlay::Extensions); });
+                       [this] { settings()->open(SettingsOverlay::Extensions); });
     menu->addAction(m_actSettings);
     menu->addAction(m_actAbout);
     menu->addSeparator();
@@ -1554,7 +1595,7 @@ QMenu *MainWindow::buildContextMenu()
     shuffle->setCheckable(true);
     shuffle->setChecked(prefs().flag("playback/shuffle"));
     playback->addAction(theme().icon("settings", a), tr("Playback Settings…"), this,
-                        [this] { m_quick->openAt(m_controls->settingsButton(), QuickSettings::PlaybackTab); });
+                        [this] { quick()->openAt(m_controls->settingsButton(), QuickSettings::PlaybackTab); });
 
     // Video
     QMenu *video = menu->addMenu(theme().icon("video", a), tr("Video"));
@@ -1574,7 +1615,7 @@ QMenu *MainWindow::buildContextMenu()
     vtrack->setEnabled(!vtrack->isEmpty());
     video->addAction(m_actSnapshot);
     video->addAction(theme().icon("wand", a), tr("Video Effects…"), this,
-                     [this] { m_quick->openAt(m_controls->settingsButton(), QuickSettings::VideoTab); });
+                     [this] { quick()->openAt(m_controls->settingsButton(), QuickSettings::VideoTab); });
 
     // Audio
     QMenu *audio = menu->addMenu(theme().icon("audio", a), tr("Audio"));
@@ -1597,7 +1638,7 @@ QMenu *MainWindow::buildContextMenu()
     eq->setCheckable(true);
     eq->setChecked(fx().data().eqEnabled);
     audio->addAction(theme().icon("wand", a), tr("Audio Effects…"), this,
-                     [this] { m_quick->openAt(m_controls->audioButton(), QuickSettings::AudioTab); });
+                     [this] { quick()->openAt(m_controls->audioButton(), QuickSettings::AudioTab); });
 
     // Subtitle
     QMenu *subs = menu->addMenu(theme().icon("subtitles", a), tr("Subtitle"));
@@ -1609,10 +1650,10 @@ QMenu *MainWindow::buildContextMenu()
     }
     strack->setEnabled(!strack->isEmpty());
     subs->addAction(theme().icon("file", a), tr("Add Subtitle File…"), this, &MainWindow::openSubtitle);
-    subs->addAction(theme().icon("globe", a), tr("Download Subtitles…"), this, [this] { m_subtitles->open(); })
+    subs->addAction(theme().icon("globe", a), tr("Download Subtitles…"), this, [this] { subtitles()->open(); })
         ->setEnabled(m_player->hasMedia());
     subs->addAction(theme().icon("settings", a), tr("Subtitle Settings…"), this,
-                    [this] { m_quick->openAt(m_controls->subtitleButton(), QuickSettings::SubtitlesTab); });
+                    [this] { quick()->openAt(m_controls->subtitleButton(), QuickSettings::SubtitlesTab); });
 
     // More settings
     QMenu *more = menu->addMenu(theme().icon("settings", a), tr("More Settings"));
@@ -1709,6 +1750,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         }
         if (event->type() == QEvent::MouseMove && !(me->buttons() & Qt::LeftButton)) {
             static bool overridden = false;
+            static Qt::CursorShape currentShape = Qt::ArrowCursor;
             Qt::CursorShape shape = Qt::ArrowCursor;
             if ((edges & Qt::LeftEdge && edges & Qt::TopEdge) || (edges & Qt::RightEdge && edges & Qt::BottomEdge))
                 shape = Qt::SizeFDiagCursor;
@@ -1721,14 +1763,19 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
             if (edges && !overridden) {
                 QApplication::setOverrideCursor(shape);
                 overridden = true;
-            } else if (edges && overridden) {
+                currentShape = shape;
+            } else if (edges && overridden && shape != currentShape) {
                 QApplication::changeOverrideCursor(shape);
+                currentShape = shape;
             } else if (!edges && overridden) {
                 QApplication::restoreOverrideCursor();
                 overridden = false;
+                currentShape = Qt::ArrowCursor;
             }
         }
     }
+    if (event->type() == QEvent::Leave && obj == this && QApplication::overrideCursor())
+        QApplication::restoreOverrideCursor();
     if (event->type() == QEvent::MouseMove && (m_fullscreen || m_pip) && obj->isWidgetType() &&
         static_cast<QWidget *>(obj)->window() == this)
         overlayHover(m_videoArea->mapFromGlobal(static_cast<QMouseEvent *>(event)->globalPosition().toPoint()));
@@ -1778,9 +1825,11 @@ void MainWindow::closeEvent(QCloseEvent *e)
         setFullscreen(false);
     s.setValue("window/geometry", saveGeometry());
     if (m_inhibitCookie) {
-        QDBusInterface iface("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
-                             "org.freedesktop.ScreenSaver");
-        iface.call("UnInhibit", m_inhibitCookie);
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("UnInhibit"));
+        msg << m_inhibitCookie;
+        QDBusConnection::sessionBus().send(msg);
         m_inhibitCookie = 0;
     }
     m_player->stop();

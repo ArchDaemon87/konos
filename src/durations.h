@@ -32,7 +32,11 @@ private:
     QString key(const QString &location) const;
 
     libvlc_instance_t *m_vlc = nullptr;
-    QHash<QString, qint64> m_known; // key (path + mtime) -> ms; 0 = couldn't tell
+    struct Entry {
+        qint64 mtime = 0;
+        qint64 ms = 0;
+    };
+    QHash<QString, Entry> m_byPath; // path -> (mtime, ms); zero stat() calls on hot lookups
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
     QHash<libvlc_media_t *, QString> m_parsing;

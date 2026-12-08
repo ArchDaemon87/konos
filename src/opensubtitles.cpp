@@ -1,3 +1,4 @@
+#include "netfeeds.h"
 #include "opensubtitles.h"
 #include "prefs.h"
 #include "version.h"
@@ -21,7 +22,7 @@ OpenSubtitles &OpenSubtitles::instance()
     return o;
 }
 
-OpenSubtitles::OpenSubtitles() : m_net(new QNetworkAccessManager(this))
+OpenSubtitles::OpenSubtitles() : m_net(NetFeeds::network())
 {
     m_pace.setInterval(260);
     connect(&m_pace, &QTimer::timeout, this, [this] {
@@ -46,6 +47,19 @@ QString OpenSubtitles::apiKey() const
 bool OpenSubtitles::signedIn() const { return !prefs().string("opensubtitles/token").isEmpty(); }
 QString OpenSubtitles::user() const { return prefs().string("opensubtitles/user"); }
 
+static bool isValidOsHost(const QString &host)
+{
+    static const QRegularExpression hostRe(R"(^[A-Za-z0-9.-]+$)");
+    const QString h = host.trimmed().toLower();
+    return hostRe.match(h).hasMatch() && (h == "opensubtitles.com" || h.endsWith(".opensubtitles.com"));
+}
+
+void OpenSubtitles::cancelQueued()
+{
+    m_queue.clear();
+    m_pace.stop();
+}
+
 void OpenSubtitles::enqueue(std::function<void()> send)
 {
     m_queue.enqueue(std::move(send));
@@ -57,13 +71,13 @@ void OpenSubtitles::enqueue(std::function<void()> send)
 
 QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &query) const
 {
-    // Signed-in accounts may be sent to another host (VIP).
-    const QString host = prefs().string("opensubtitles/baseUrl").isEmpty() ? QStringLiteral("api.opensubtitles.com")
-                                                                            : prefs().string("opensubtitles/baseUrl");
+    // Signed-in accounts may be sent to another host (VIP); validate domain before attaching credentials.
+    const QString rawHost = prefs().string("opensubtitles/baseUrl").trimmed();
 #ifdef KONOS_DEVHOOKS
-    // Test builds can point at a mock server ("http://127.0.0.1:8765").
+    const QString host = rawHost.isEmpty() ? QStringLiteral("api.opensubtitles.com") : rawHost;
     QUrl url((host.contains("://") ? host : "https://" + host) + "/api/v1" + path);
 #else
+    const QString host = isValidOsHost(rawHost) ? rawHost : QStringLiteral("api.opensubtitles.com");
     QUrl url("https://" + host + "/api/v1" + path);
 #endif
     if (!query.isEmpty()) {
@@ -216,14 +230,33 @@ void OpenSubtitles::download(qint64 fileId, DownloadDone done)
             }
             const int remaining = json.value("remaining").toInt(-1);
             const QString fileName = json.value("file_name").toString();
-            QNetworkRequest fileReq{QUrl(json.value("link").toString())};
+            const QUrl linkUrl(json.value("link").toString().trimmed());
+#ifdef KONOS_DEVHOOKS
+            const bool linkOk = linkUrl.isValid() && (linkUrl.scheme() == "https" || linkUrl.scheme() == "http");
+#else
+            const bool linkOk = linkUrl.isValid() && linkUrl.scheme() == "https";
+#endif
+            if (!linkOk) {
+                done({}, {}, remaining, tr("OpenSubtitles returned an invalid download link."));
+                return;
+            }
+            QNetworkRequest fileReq{linkUrl};
             fileReq.setRawHeader("User-Agent", kUserAgent);
             fileReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
             fileReq.setTransferTimeout(30000);
             QNetworkReply *file = m_net->get(fileReq);
+            connect(file, &QNetworkReply::downloadProgress, file, [file](qint64 got, qint64 total) {
+                constexpr qint64 kMaxSub = 20 << 20;
+                if (got > kMaxSub || total > kMaxSub) {
+                    file->setProperty("tooBig", true);
+                    file->abort();
+                }
+            });
             connect(file, &QNetworkReply::finished, this, [file, fileName, remaining, done] {
                 file->deleteLater();
-                if (file->error() != QNetworkReply::NoError)
+                if (file->property("tooBig").toBool())
+                    done({}, {}, remaining, tr("The subtitle file is too large."));
+                else if (file->error() != QNetworkReply::NoError)
                     done({}, {}, remaining, tr("The subtitle download failed (%1).").arg(file->errorString()));
                 else
                     done(file->readAll(), fileName, remaining, {});
@@ -260,7 +293,8 @@ void OpenSubtitles::signIn(const QString &user, const QString &password, std::fu
             // Only the session token is kept, never the password.
             prefs().set("opensubtitles/user", user);
             prefs().set("opensubtitles/token", token);
-            prefs().set("opensubtitles/baseUrl", json.value("base_url").toString());
+            const QString baseUrl = json.value("base_url").toString().trimmed();
+            prefs().set("opensubtitles/baseUrl", isValidOsHost(baseUrl) ? baseUrl : QString());
             emit accountChanged();
             done({});
         });
@@ -297,7 +331,10 @@ OpenSubtitles::Query OpenSubtitles::guess(const QString &path)
     Query q;
     q.path = path;
     QString name = QFileInfo(path).completeBaseName();
-    name.replace(QRegularExpression("[._]+"), " ");
+    static const QRegularExpression sepRe("[._]+");
+    static const QRegularExpression bracketRe(R"(\[[^\]]*\])");
+    static const QRegularExpression trailRe("[ -]+$");
+    name.replace(sepRe, " ");
     static const QRegularExpression episode(R"(\b[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})\b|\b(\d{1,2})x(\d{2,3})\b)");
     static const QRegularExpression year(R"(\(?\b((?:19|20)\d{2})\b\)?)");
     static const QRegularExpression junk(
@@ -318,7 +355,7 @@ OpenSubtitles::Query OpenSubtitles::guess(const QString &path)
         }
     }
     name.remove(junk);
-    name.remove(QRegularExpression(R"(\[[^\]]*\])")); // [group] tags
-    q.text = name.simplified().remove(QRegularExpression("[ -]+$"));
+    name.remove(bracketRe); // [group] tags
+    q.text = name.simplified().remove(trailRe);
     return q;
 }

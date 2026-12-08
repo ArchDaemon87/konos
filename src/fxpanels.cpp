@@ -3,6 +3,7 @@
 #include "theme.h"
 #include "widgets.h"
 
+#include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -16,16 +17,34 @@ namespace {
 // Keeps a panel's controls in sync with the Effects state.
 class Binder : public QObject {
 public:
-    explicit Binder(QWidget *owner) : QObject(owner)
+    explicit Binder(QWidget *owner, int groupFilter = -1) : QObject(owner), m_owner(owner), m_group(groupFilter)
     {
-        connect(&fx(), &Effects::changed, this, [this] {
-            if (m_updating)
+        owner->installEventFilter(this);
+        connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
+            if (m_updating || (m_group >= 0 && int(g) != m_group))
                 return;
-            for (auto &fn : m_refresh)
-                fn();
+            if (!m_owner->isVisible()) {
+                m_dirty = true;
+                return;
+            }
+            refreshAll();
         });
     }
     void add(std::function<void()> fn) { m_refresh.push_back(std::move(fn)); }
+
+    void refreshAll()
+    {
+        m_dirty = false;
+        for (auto &fn : m_refresh)
+            fn();
+    }
+
+    bool eventFilter(QObject *obj, QEvent *ev) override
+    {
+        if (obj == m_owner && ev->type() == QEvent::Show && m_dirty)
+            refreshAll();
+        return QObject::eventFilter(obj, ev);
+    }
 
     // Edit the state without re-running our own refreshers.
     void edit(Effects::Group group, const std::function<void(EffectsData &)> &fn)
@@ -89,8 +108,11 @@ public:
     }
 
 private:
+    QWidget *m_owner = nullptr;
+    int m_group = -1;
     std::vector<std::function<void()>> m_refresh;
     bool m_updating = false;
+    bool m_dirty = false;
 };
 
 QString bandName(int i)
@@ -107,15 +129,20 @@ QString bandName(int i)
 QString dB(double v) { return QString("%1 dB").arg(v, 0, 'f', 1); }
 QString one(double v) { return QString::number(v, 'f', 1); }
 
-QLabel *valueBox(QWidget *parent)
+QLabel *valueBox(QWidget *parent, bool compact = false)
 {
     auto *l = new QLabel(parent);
     l->setAlignment(Qt::AlignCenter);
-    l->setMinimumWidth(80);
+    if (compact)
+        l->setFixedWidth(66);
+    else
+        l->setMinimumWidth(80);
     l->setFixedHeight(38);
-    auto style = [l] {
-        l->setStyleSheet(QString("background: %1; border-radius: 6px; color: %2; font-size: 13px; padding: 0 10px;")
-                             .arg(theme().pal().input.name(), theme().pal().text.name()));
+    auto style = [l, compact] {
+        l->setStyleSheet(QString("background: %1; border-radius: 6px; color: %2; font-size: %3px; padding: %4;")
+                             .arg(theme().pal().input.name(), theme().pal().text.name())
+                             .arg(compact ? 12 : 13)
+                             .arg(compact ? "0" : "0 10px"));
     };
     style();
     QObject::connect(&theme(), &Theme::changed, l, style);
@@ -133,7 +160,7 @@ QWidget *equalizerVertical(QWidget *parent)
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Close Equalizer"), QObject::tr("Open Equalizer"));
     panel->setHeaderCentered(true);
-    auto *binder = new Binder(panel);
+    auto *binder = new Binder(panel, Effects::Equalizer);
     auto *grid = new QGridLayout;
     grid->setHorizontalSpacing(8);
     grid->setVerticalSpacing(14);
@@ -151,10 +178,7 @@ QWidget *equalizerVertical(QWidget *parent)
         label->setProperty("role", "muted");
         label->setStyleSheet("font-size: 13px;");
         label->setAlignment(Qt::AlignCenter);
-        auto *value = valueBox(panel);
-        value->setMinimumWidth(0);
-        value->setFixedWidth(66);
-        value->setStyleSheet(value->styleSheet() + "font-size: 12px; padding: 0;");
+        auto *value = valueBox(panel, true);
         grid->addWidget(slider, 0, col, Qt::AlignHCenter);
         grid->addWidget(label, 1, col, Qt::AlignHCenter);
         grid->addWidget(value, 2, col, Qt::AlignHCenter);
@@ -186,7 +210,7 @@ QWidget *equalizerHorizontal(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Equalizer Bands"));
-    auto *binder = new Binder(panel);
+    auto *binder = new Binder(panel, Effects::Equalizer);
     const int bands = int(libvlc_audio_equalizer_get_band_count());
     for (int i = -1; i < bands; ++i) {
         auto *row = new QWidget;
@@ -239,7 +263,7 @@ QWidget *compressor(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Compressor Settings"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::AudioFilters);
     auto *body = panelBody(panel);
     const auto g = Effects::AudioFilters;
     auto enable = [](EffectsData &d) { d.compEnabled = true; };
@@ -261,7 +285,7 @@ QWidget *reverb(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Room Settings"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::AudioFilters);
     auto *body = panelBody(panel);
     const auto g = Effects::AudioFilters;
     body->addWidget(b->slider(QObject::tr("Size"), 0, 10, &EffectsData::reverbSize, g, one, 10));
@@ -277,7 +301,7 @@ QWidget *stereoWiden(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Widening Settings"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::AudioFilters);
     auto *body = panelBody(panel);
     const auto g = Effects::AudioFilters;
     auto pct = [](double v) { return QString("%1 %").arg(v, 0, 'f', 1); };
@@ -294,7 +318,7 @@ QWidget *imageAdjust(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Image Adjustments"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::VideoAdjust);
     auto *body = panelBody(panel);
     const auto a = Effects::VideoAdjust;
     body->addWidget(b->slider(QObject::tr("Hue"), -180, 180, &EffectsData::hue, a,
@@ -358,8 +382,7 @@ QWidget *pxBox(const QString &label, int EffectsData::*field, int EffectsData::*
             if (d.*link)
                 d.*partner = v;
         });
-        // The partner box needs a refresh when linked.
-        emit fx().changed(Effects::Crop);
+        b->refreshAll(); // refresh the linked partner box without emitting twice
     });
     b->add([spin, field] {
         const QSignalBlocker block(spin);
@@ -373,7 +396,7 @@ QWidget *crop(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Crop"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::Crop);
     auto *grid = new QGridLayout;
     grid->setHorizontalSpacing(12);
     grid->setVerticalSpacing(12);
@@ -392,7 +415,7 @@ QWidget *crop(QWidget *parent)
         btn->setActive(fx().data().*field);
         QObject::connect(btn, &IconButton::clicked, b, [b, field] {
             b->edit(Effects::Crop, [&](EffectsData &d) { d.*field = !(d.*field); });
-            emit fx().changed(Effects::Crop);
+            b->refreshAll();
         });
         b->add([btn, field] {
             btn->setIconName(fx().data().*field ? "link-on" : "link");
@@ -411,7 +434,7 @@ QWidget *colorEffects(QWidget *parent)
 {
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Color Effects"));
-    auto *b = new Binder(panel);
+    auto *b = new Binder(panel, Effects::VideoFilters);
     auto *body = panelBody(panel);
     const auto g = Effects::VideoFilters;
 

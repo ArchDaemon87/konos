@@ -751,14 +751,11 @@ void ControlBar::resizeEvent(QResizeEvent *e)
 
 void ControlBar::fitToWidth()
 {
-    // Everything chosen first, then off again from the least important end
-    // until the seek bar keeps a usable width. Play always stays.
+    // Compute which items fit before calling setVisible() to avoid layout churn.
     QList<QWidget *> items;
     for (const QString &id : m_shown)
         items << m_items.value(id);
     items << m_transient;
-    for (QWidget *w : items)
-        w->setVisible(true);
     auto rank = [this](QWidget *w) {
         const QString id = m_items.key(w);
         if (id.isEmpty())
@@ -777,20 +774,25 @@ void ControlBar::fitToWidth()
         if (m_items.key(items[i]) != "play")
             order << items[i];
     std::stable_sort(order.begin(), order.end(), [&](QWidget *a, QWidget *b) { return rank(a) < rank(b); });
+
     const int spacing = m_layout->spacing();
-    auto needed = [&] {
-        int w = m_layout->contentsMargins().left() + m_layout->contentsMargins().right() + 30 + 140; // fixed gaps, seek
-        w += m_time->sizeHint().width() + m_duration->sizeHint().width() + 2 * spacing;
-        for (QWidget *it : items)
-            if (!it->isHidden())
-                w += it->sizeHint().width() + spacing;
-        w += 16 * int(savedControls(true).count("spacer") + savedControls(false).count("spacer"));
-        return w;
-    };
+    const int spacerExtra = 16 * int(savedControls(true).count("spacer") + savedControls(false).count("spacer"));
+    int neededW = m_layout->contentsMargins().left() + m_layout->contentsMargins().right() + 30 + 140 + spacerExtra +
+                  m_time->sizeHint().width() + m_duration->sizeHint().width() + 2 * spacing;
+    for (QWidget *it : items)
+        neededW += it->sizeHint().width() + spacing;
+
+    QSet<QWidget *> hidden;
     for (QWidget *w : order) {
-        if (needed() <= width())
+        if (neededW <= width())
             break;
-        w->setVisible(false);
+        hidden.insert(w);
+        neededW -= w->sizeHint().width() + spacing;
+    }
+    for (QWidget *w : items) {
+        const bool want = !hidden.contains(w);
+        if (w->isVisibleTo(this) != want)
+            w->setVisible(want);
     }
 }
 
@@ -882,15 +884,22 @@ void ControlBar::updateTime(qint64 ms)
 {
     const qint64 len = m_player->length();
     const bool hours = len >= 3600 * 1000;
-    m_time->setText(formatTime(ms, hours));
-    if (len <= 0) {
-        m_duration->setText(m_player->hasMedia() && m_player->isPlaying() ? tr("Live") : formatTime(0));
-        return;
+    const QString t = formatTime(ms, hours);
+    if (t != m_lastTimeText) {
+        m_lastTimeText = t;
+        m_time->setText(t);
     }
-    if (prefs().flag("ui/remainingTime"))
-        m_duration->setText("-" + formatTime(len - ms, hours));
+    QString d;
+    if (len <= 0)
+        d = m_player->hasMedia() && m_player->isPlaying() ? tr("Live") : formatTime(0);
+    else if (prefs().flag("ui/remainingTime"))
+        d = "-" + formatTime(len - ms, hours);
     else
-        m_duration->setText(formatTime(len, hours));
+        d = formatTime(len, hours);
+    if (d != m_lastDurText) {
+        m_lastDurText = d;
+        m_duration->setText(d);
+    }
 }
 
 void ControlBar::updateState()
@@ -932,6 +941,14 @@ Toast::Toast(QWidget *parent) : QWidget(parent)
     m_key->hide();
     m_action = new QPushButton(this);
     m_action->setCursor(Qt::PointingHandCursor);
+    auto styleAction = [this] {
+        m_action->setStyleSheet(
+            QString("QPushButton { background: transparent; color: %1; font-weight: 600; padding: 4px 8px; }"
+                    "QPushButton:hover { background: rgba(255,255,255,20); }")
+                .arg(theme().accent().name()));
+    };
+    styleAction();
+    connect(&theme(), &Theme::changed, this, styleAction);
     auto *texts = new QVBoxLayout;
     texts->setSpacing(2);
     texts->addWidget(m_text);
@@ -963,9 +980,6 @@ void Toast::showAt(Place place, const QString &text, const QString &action, std:
     m_key->setText(m_keyHint.isEmpty() ? QString() : tr("Pressed %1").arg(m_keyHint));
     m_action->setVisible(!action.isEmpty());
     m_action->setText(action);
-    m_action->setStyleSheet(QString("QPushButton { background: transparent; color: %1; font-weight: 600; padding: 4px 8px; }"
-                                    "QPushButton:hover { background: rgba(255,255,255,20); }")
-                                .arg(theme().accent().name()));
     m_onAction = std::move(onAction);
     adjustSize();
     reposition();

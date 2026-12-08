@@ -3,6 +3,7 @@
 #include <memory>
 
 #include <QCryptographicHash>
+#include "netfeeds.h"
 #include "prefs.h"
 #include "updatemanifest.h"
 #include "version.h"
@@ -51,15 +52,33 @@ void UpdateCheck::installUpdate()
         emit installed(false, tr("There's no AppImage to download for this release."));
         return;
     }
+    const QUrl url(m_appImageUrl);
+    const QString host = url.host().toLower();
+    const bool trustedHost = (host == "thedoodabides87.gitlab.io" || host == "gitlab.com");
+#ifdef KONOS_DEVHOOKS
+    const bool urlOk = url.isValid() && (url.scheme() == "https" || (url.scheme() == "http" && host == "127.0.0.1"));
+#else
+    const bool urlOk = url.isValid() && url.scheme() == "https" && trustedHost;
+#endif
+    if (!urlOk) {
+        emit installed(false, tr("Refusing to download an update from an untrusted address."));
+        return;
+    }
+    // Fail closed: both an exact byte size and a 64-char SHA-256 digest are mandatory.
+    if (m_appImageSize <= 0 || m_appImageSha256.size() != 64) {
+        emit installed(false, tr("This release manifest is missing its integrity checksum, so it wasn't installed."));
+        return;
+    }
     if (!m_net)
-        m_net = new QNetworkAccessManager(this);
-    QNetworkRequest req{QUrl(m_appImageUrl)};
+        m_net = NetFeeds::network();
+    QNetworkRequest req{url};
     req.setHeader(QNetworkRequest::UserAgentHeader, "Konos/" + currentVersion());
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(60000);
     // Written next to the running AppImage, then renamed over it: the running
     // copy stays intact (Linux keeps the old file open) until Konos restarts.
     const QString target = qEnvironmentVariable("APPIMAGE");
+    const QFileDevice::Permissions origPerms = QFile::permissions(target);
     auto *file = new QSaveFile(target, this);
     if (!file->open(QIODevice::WriteOnly)) {
         emit installed(false, tr("Can't write next to %1.").arg(target));
@@ -71,22 +90,40 @@ void UpdateCheck::installUpdate()
     // must match what the release manifest lists, and it must be a program.
     auto hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
     auto got = std::make_shared<qint64>(0);
+    auto writeFailed = std::make_shared<bool>(false);
     auto head = std::make_shared<QByteArray>();
-    auto take = [file, hash, got, head](const QByteArray &data) {
-        file->write(data);
-        hash->addData(data);
+    const qint64 maxBytes = m_appImageSize;
+    auto take = [file, hash, got, writeFailed, head, reply, maxBytes](const QByteArray &data) {
+        if (data.isEmpty() || *writeFailed)
+            return;
         *got += data.size();
+        if (*got > maxBytes) {
+            reply->abort();
+            return;
+        }
+        if (file->write(data) != data.size()) {
+            *writeFailed = true;
+            reply->abort();
+            return;
+        }
+        hash->addData(data);
         if (head->size() < 4)
             head->append(data.left(4 - head->size()));
     };
     connect(reply, &QNetworkReply::readyRead, file, [reply, take] { take(reply->readAll()); });
-    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 got, qint64 total) {
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 gotBytes, qint64 total) {
         if (total > 0)
-            emit progress(int(got * 100 / total));
+            emit progress(int(gotBytes * 100 / total));
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, file, target, take, hash, got, head] {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, file, target, origPerms, take, hash, got, writeFailed, head] {
         reply->deleteLater();
         file->deleteLater();
+        if (*writeFailed) {
+            file->cancelWriting();
+            emit installed(false, tr("Couldn't write the downloaded update to disk."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             file->cancelWriting();
             emit installed(false, tr("The download failed (%1).").arg(reply->errorString()));
@@ -94,11 +131,13 @@ void UpdateCheck::installUpdate()
         }
         take(reply->readAll());
         QString problem;
-        if (!head->startsWith("\x7f" "ELF"))
+        if (*writeFailed)
+            problem = tr("writing it to disk failed");
+        else if (!head->startsWith("\x7f" "ELF"))
             problem = tr("it isn't a program");
-        else if (m_appImageSize >= 0 && *got != m_appImageSize)
+        else if (*got != m_appImageSize)
             problem = tr("it's %1 bytes instead of %2").arg(*got).arg(m_appImageSize);
-        else if (!m_appImageSha256.isEmpty() && hash->result().toHex() != m_appImageSha256.toLatin1())
+        else if (hash->result().toHex() != m_appImageSha256.toLatin1())
             problem = tr("its checksum doesn't match the release's");
         if (!problem.isEmpty()) {
             file->cancelWriting();
@@ -110,7 +149,7 @@ void UpdateCheck::installUpdate()
             emit installed(false, tr("Couldn't replace %1.").arg(target));
             return;
         }
-        QFile::setPermissions(target, QFile::permissions(target) | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther);
+        QFile::setPermissions(target, origPerms | QFile::ExeOwner);
         emit installed(true, {});
     });
 }
@@ -136,7 +175,7 @@ void UpdateCheck::run(bool manual)
         return;
     m_running = true;
     if (!m_net)
-        m_net = new QNetworkAccessManager(this);
+        m_net = NetFeeds::network();
     QNetworkRequest req{QUrl(QStringLiteral(KONOS_UPDATE_URL))};
     req.setHeader(QNetworkRequest::UserAgentHeader, "Konos/" + currentVersion());
     req.setTransferTimeout(15000);

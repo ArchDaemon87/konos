@@ -15,8 +15,29 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QNetworkProxy>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QUrl>
+
+static void applyAppProxy()
+{
+    const QString raw = prefs().string("network/proxy").trimmed();
+    if (raw.isEmpty()) {
+        QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::DefaultProxy));
+        return;
+    }
+    const QUrl url = QUrl::fromUserInput(raw);
+    if (!url.isValid() || url.host().isEmpty()) {
+        QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::DefaultProxy));
+        return;
+    }
+    const bool socks = url.scheme().startsWith("socks", Qt::CaseInsensitive);
+    const quint16 port = url.port(socks ? 1080 : 8080);
+    QNetworkProxy proxy(socks ? QNetworkProxy::Socks5Proxy : QNetworkProxy::HttpProxy, url.host(), port,
+                        url.userName(), url.password());
+    QNetworkProxy::setApplicationProxy(proxy);
+}
 
 // Konos was called OmaVideo (0.2–0.4) and "VLC Redesign" before that. On first launch, copy the newest older settings and library (not
 // caches, which rebuild themselves).
@@ -53,6 +74,16 @@ int main(int argc, char *argv[])
     QApplication::setApplicationVersion(KONOS_VERSION "-" KONOS_CHANNEL);
     QApplication::setDesktopFileName(KONOS_APP_ID);
     QApplication app(argc, argv);
+
+    QCommandLineParser parser;
+    parser.setApplicationDescription("Konos Media Player: a media player built on libVLC");
+    parser.addHelpOption();
+    parser.addVersionOption();
+    QCommandLineOption enqueue("enqueue", "Add the given media to the play queue instead of playing it.");
+    parser.addOption(enqueue);
+    parser.addPositionalArgument("media", "Files, folders or URLs to play.", "[media...]");
+    parser.process(app);
+
     migrateOldNames();
     // Before anything is saved: no settings at all means Konos's first run (onboarding).
     app.setProperty("konosFirstRun", QSettings().allKeys().isEmpty());
@@ -76,14 +107,11 @@ int main(int argc, char *argv[])
     app.setWindowIcon(QIcon(":/konos.png"));
     app.setStyle(new AppStyle);
 
-    QCommandLineParser parser;
-    parser.setApplicationDescription("Konos Media Player: a media player built on libVLC");
-    parser.addHelpOption();
-    parser.addVersionOption();
-    QCommandLineOption enqueue("enqueue", "Add the given media to the play queue instead of playing it.");
-    parser.addOption(enqueue);
-    parser.addPositionalArgument("media", "Files, folders or URLs to play.", "[media...]");
-    parser.process(app);
+    applyAppProxy();
+    QObject::connect(&prefs(), &Prefs::changed, &app, [](const QString &key) {
+        if (key == "network/proxy")
+            applyAppProxy();
+    });
 
     Theme::loadSaved();
     fx().load();

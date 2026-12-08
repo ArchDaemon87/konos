@@ -529,14 +529,46 @@ void FolderTracksOverlay::chooseFor(QTreeWidgetItem *item)
 
 void FolderTracksOverlay::findAutomatically(const QString &searchIn)
 {
+    // Depth-bounded breadth-first walk (<= 3 levels deep) so we never descend
+    // into deep unrelated trees.
     QStringList found;
-    QDirIterator it(searchIn, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext() && found.size() < 5000) {
-        const QString f = it.next();
-        if (candidate(f) && QDir(searchIn).relativeFilePath(f).count('/') <= 3)
-            found << f;
+    QList<QPair<QString, int>> pending{{searchIn, 0}};
+    while (!pending.isEmpty() && found.size() < 5000) {
+        const auto [dirPath, depth] = pending.takeFirst();
+        QDir dir(dirPath);
+        const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo &fi : entries) {
+            if (fi.isDir()) {
+                if (depth < 3)
+                    pending.append({fi.absoluteFilePath(), depth + 1});
+            } else {
+                const QString f = fi.absoluteFilePath();
+                if (candidate(f)) {
+                    found << f;
+                    if (found.size() >= 5000)
+                        break;
+                }
+            }
+        }
     }
     found.sort(Qt::CaseInsensitive);
+
+    // Precompute base names and episode keys once (O(F) instead of O(V * F)).
+    struct Cand {
+        QString path;
+        QString base;
+    };
+    QList<Cand> cands;
+    cands.reserve(found.size());
+    QHash<QString, QList<int>> byEpisode;
+    for (int idx = 0; idx < found.size(); ++idx) {
+        const QString base = QFileInfo(found[idx]).completeBaseName();
+        cands.append({found[idx], base});
+        const QString ek = episodeKey(base);
+        if (!ek.isEmpty())
+            byEpisode[ek].append(idx);
+    }
+
     int matched = 0, automatic = 0;
     for (int i = 0; i < m_table->topLevelItemCount(); ++i) {
         QTreeWidgetItem *item = m_table->topLevelItem(i);
@@ -544,13 +576,20 @@ void FolderTracksOverlay::findAutomatically(const QString &searchIn)
         const QString base = QFileInfo(video).completeBaseName();
         const QString key = episodeKey(base);
         QString pick;
-        for (const QString &f : found) {
-            if (f == video)
-                continue;
-            const QString name = QFileInfo(f).completeBaseName();
-            if ((!key.isEmpty() && episodeKey(name) == key) || name.startsWith(base, Qt::CaseInsensitive)) {
-                pick = f;
-                break;
+        if (!key.isEmpty()) {
+            for (int idx : byEpisode.value(key)) {
+                if (cands[idx].path != video) {
+                    pick = cands[idx].path;
+                    break;
+                }
+            }
+        }
+        if (pick.isEmpty()) {
+            for (const Cand &c : cands) {
+                if (c.path != video && c.base.startsWith(base, Qt::CaseInsensitive)) {
+                    pick = c.path;
+                    break;
+                }
             }
         }
         if (pick.isEmpty())

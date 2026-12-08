@@ -58,6 +58,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.8.2" date="2026-12-07" type="development">
+      <description>
+        <p>Playback stability, rendering and library performance optimizations, lower memory usage, and hardened networking and self-updates.</p>
+      </description>
+    </release>
     <release version="0.8.1" date="2026-11-28" type="development">
       <description>
         <p>The player's right panel now fits a smaller window instead of its tabs being cut off.</p>

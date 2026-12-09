@@ -64,6 +64,8 @@ static const QHash<QString, QVariant> &defaults()
         {"playback/waveform", false},    // audio waveform behind the seek bar
         {"playback/metadata", false},    // title and media details over the video
         {"audio/visualizer", ""},        // audio-only media: spectrum, scope, … instead of the cover
+        {"audio/visualizerMode", "spectrum"}, // last visualizer style picked when toggling it on
+        {"music/spinningRecord", true},  // animated vinyl record behind the album art
         {"subs/default", ""},            // track picked on open: "", "off", "track:N" or "lang:xx"
         {"audio/default", ""},           // the same for audio
         {"audio/volume", 80},

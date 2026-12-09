@@ -486,6 +486,8 @@ QWidget *QuickSettings::buildPlayback()
                             tr("The sound's loudness along the seek bar (music always has it)")));
     b->addWidget(settingRow(tr("Metadata"), prefSwitch("playback/metadata"),
                             tr("Title and video and audio details over the video")));
+    b->addWidget(settingRow(tr("Spinning Record"), prefSwitch("music/spinningRecord"),
+                            tr("Show the spinning vinyl record behind the album cover")));
     auto *vis = new Dropdown;
     vis->setFixedWidth(200);
     for (const auto &[label, mode] : QList<QPair<QString, QString>>{{tr("Off (Cover Art)"), ""},
@@ -496,8 +498,21 @@ QWidget *QuickSettings::buildPlayback()
                                                                     {tr("Goom"), "goom"}})
         vis->addItem(label, mode);
     vis->setCurrentIndex(qMax(0, vis->findData(prefs().string("audio/visualizer"))));
-    b->addWidget(settingRow(tr("Audio Visualizer"), vis, tr("For music, from the next song")));
-    connect(vis, &QComboBox::currentIndexChanged, this, [vis](int i) { prefs().set("audio/visualizer", vis->itemData(i).toString()); });
+    b->addWidget(settingRow(tr("Audio Visualizer"), vis, tr("Show live audio visuals instead of album art")));
+    connect(vis, &QComboBox::currentIndexChanged, this, [vis](int i) {
+        const QString mode = vis->itemData(i).toString();
+        if (prefs().string("audio/visualizer") != mode)
+            prefs().set("audio/visualizer", mode);
+    });
+    connect(&prefs(), &Prefs::changed, vis, [vis](const QString &key) {
+        if (key == "audio/visualizer") {
+            const int idx = qMax(0, vis->findData(prefs().string(key)));
+            if (vis->currentIndex() != idx) {
+                QSignalBlocker block(vis);
+                vis->setCurrentIndex(idx);
+            }
+        }
+    });
     addSectionTo(v, show);
     v->addStretch();
     return page;

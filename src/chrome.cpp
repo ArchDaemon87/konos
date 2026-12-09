@@ -1,4 +1,5 @@
 #include "chrome.h"
+#include "drives.h"
 #include "player.h"
 #include "prefs.h"
 #include "seekpreview.h"
@@ -214,6 +215,44 @@ NavBar::NavBar(bool expanded, QWidget *parent) : QWidget(parent), m_expanded(exp
         }
         v->addWidget(b);
         m_items.append({s, b});
+        if (expanded && s == Section::Videos) {
+            // Videos folds out like Music: Videos (/home/<user>/Videos),
+            // Mounted Drives (external/USB drives), and Disk (when a DVD/Blu-ray is inserted).
+            m_videos = b;
+            const QVariant saved = prefs().get("ui/videosOpen");
+            m_videosOpen = saved.isValid() ? saved.toBool() : true;
+            m_videosGroup = new QWidget(this);
+            auto *box = new QVBoxLayout(m_videosGroup);
+            box->setContentsMargins(10, 0, 0, 4);
+            box->setSpacing(2);
+            for (const auto &entry : LibraryView::videoMenuEntries()) {
+                auto *row = new IconButton(entry.second, m_videosGroup);
+                row->setLabel(LibraryView::videoLabel(entry.first));
+                row->setFixedHeight(38);
+                row->setLabelPixelSize(14);
+                row->setIconPixelSize(18);
+                box->addWidget(row);
+                m_videoViews.append({entry.first, row});
+                connect(row, &IconButton::clicked, this, [this, view = entry.first] {
+                    emit videoViewClicked(view);
+                });
+            }
+            m_discRow = new IconButton("disc", m_videosGroup);
+            m_discRow->setLabel(tr("Disk"));
+            m_discRow->setFixedHeight(38);
+            m_discRow->setLabelPixelSize(14);
+            m_discRow->setIconPixelSize(18);
+            box->addWidget(m_discRow);
+            connect(m_discRow, &IconButton::clicked, this, &NavBar::discClicked);
+            refreshDiscItem();
+            connect(&DriveMonitor::instance(), &DriveMonitor::changed, this, &NavBar::refreshDiscItem);
+
+            v->addWidget(m_videosGroup);
+            m_videosGroup->setVisible(m_videosOpen);
+            b->setChevron(m_videosOpen ? 1 : -1);
+            connect(b, &IconButton::clicked, this, [this] { setVideosOpen(!m_videosOpen); });
+            continue;
+        }
         if (expanded && s == Section::Music) {
             // Music is a group, like a folder: its views fold out under it and
             // stay there, so choosing one never costs you the screen first.
@@ -362,6 +401,47 @@ void NavBar::setMusicView(const QString &view)
     }
     if (ticked && !m_musicOpen)
         setMusicOpen(true);
+}
+
+void NavBar::setVideosOpen(bool open)
+{
+    m_videosOpen = open;
+    if (m_videos)
+        m_videos->setChevron(open ? 1 : -1);
+    if (m_videosGroup)
+        m_videosGroup->setVisible(open);
+    prefs().set("ui/videosOpen", open);
+}
+
+IconButton *NavBar::videoViewItem(const QString &view) const
+{
+    for (const auto &i : m_videoViews)
+        if (i.first == view)
+            return i.second;
+    return nullptr;
+}
+
+void NavBar::setVideoView(const QString &view)
+{
+    bool ticked = false;
+    for (auto &[v, row] : m_videoViews) {
+        const bool on = !view.isEmpty() && v == view;
+        row->setCheckMark(on);
+        row->setActive(on);
+        ticked = ticked || on;
+    }
+    if (ticked && !m_videosOpen)
+        setVideosOpen(true);
+}
+
+void NavBar::refreshDiscItem()
+{
+    if (!m_discRow)
+        return;
+    const QList<Disc::Drive> discs = Drives::insertedVideoDiscs();
+    m_discRow->setVisible(!discs.isEmpty());
+    if (!discs.isEmpty())
+        m_discRow->setToolTip(discs.first().name());
 }
 
 void NavBar::setCurrent(Section section, bool highlight)

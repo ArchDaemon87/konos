@@ -180,8 +180,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
             m_player->restart();
         if (key == "video/aspect")
             m_video->setAspectRatio(prefs().string(key));
-        if (key == "audio/visualizer")
-            m_player->setVisualizer(prefs().string(key));
+        if (key == "audio/visualizer") {
+            const QString mode = prefs().string(key);
+            if (!mode.isEmpty())
+                prefs().set("audio/visualizerMode", mode);
+            const bool wasVisual = m_player->visualizerActive();
+            m_player->setVisualizer(mode);
+            if (m_player->hasMedia() && (wasVisual || !m_player->hasVideo()))
+                m_player->restart();
+        }
         if (key == "playback/subTimeline" || key == "playback/metadata") {
             if (key == "playback/metadata" && prefs().flag(key))
                 m_infoTimer.start(4000);
@@ -404,9 +411,11 @@ void MainWindow::updateLayout()
     if (!player) {
         m_nav->setCurrent(m_library->section());
         m_nav->setMusicView(m_library->section() == Section::Music ? m_library->musicView() : QString());
+        m_nav->setVideoView(m_library->section() == Section::Videos ? m_library->videoView() : QString());
     } else if (music) {
         m_nav->setCurrent(m_side->section(), m_sidePanel);
         m_nav->setMusicView(m_side->section() == Section::Music ? m_side->musicView() : QString());
+        m_nav->setVideoView(m_side->section() == Section::Videos ? m_side->videoView() : QString());
     }
     m_content->setCurrentWidget(player ? m_videoArea : static_cast<QWidget *>(m_library));
     m_panel->setVisible((player ? m_panelOpen : m_libraryQueue) && !chromeHidden);

@@ -14,9 +14,11 @@
 
 #include "collation.h"
 #include "datafile.h"
+#include "drives.h"
 #include "filedialogs.h"
 #include "filepicker.h"
 #include "librarylocation.h"
+#include "libraryview.h"
 #include "locations.h"
 #include "mainwindow.h"
 #include "player.h"
@@ -234,6 +236,8 @@ private slots:
     void portalFiltersParseQtFormat();
     void fileDialogsDelegateToInjectedPicker();
     void playerOpenPausedDoesNotStartPlayback();
+    void mountedDriveFiltering();
+    void videosDropdownDefaultsAndViews();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -899,6 +903,42 @@ void KonosTests::playerOpenPausedDoesNotStartPlayback()
 
     player.stop();
     QCOMPARE(player.state(), Player::Stopped);
+}
+
+void KonosTests::mountedDriveFiltering()
+{
+    const QByteArray rootDev = "/dev/mapper/root";
+    const QByteArray homeDev = "/dev/mapper/root";
+
+    // OS and virtual mounts are excluded.
+    QVERIFY(!Drives::isUserMountedDrive("/", rootDev, "btrfs", rootDev, homeDev));
+    QVERIFY(!Drives::isUserMountedDrive("/boot", "/dev/nvme0n1p1", "vfat", rootDev, homeDev));
+    QVERIFY(!Drives::isUserMountedDrive("/var/log", rootDev, "btrfs", rootDev, homeDev));
+    QVERIFY(!Drives::isUserMountedDrive("/tmp", "tmpfs", "tmpfs", rootDev, homeDev));
+    QVERIFY(!Drives::isUserMountedDrive("/run/user/1000", "tmpfs", "tmpfs", rootDev, homeDev));
+    QVERIFY(!Drives::isUserMountedDrive("/home", homeDev, "btrfs", rootDev, homeDev));
+
+    // External USBs, secondary drives, and user media mounts are included.
+    QVERIFY(Drives::isUserMountedDrive("/run/media/vince/MoviesUSB", "/dev/sda1", "exfat", rootDev, homeDev));
+    QVERIFY(Drives::isUserMountedDrive("/media/vince/Backup", "/dev/sdb1", "ext4", rootDev, homeDev));
+    QVERIFY(Drives::isUserMountedDrive("/mnt/nas", "//server/videos", "cifs", rootDev, homeDev));
+    QVERIFY(Drives::isUserMountedDrive("/data", "/dev/nvme1n1p1", "ext4", rootDev, homeDev));
+}
+
+void KonosTests::videosDropdownDefaultsAndViews()
+{
+    const Location plain(Section::Videos);
+    QCOMPARE(normalized(plain).videos, QString("videos"));
+    const Location drives(Section::Videos, {}, {}, {}, {}, {}, "drives");
+    QCOMPARE(normalized(drives).videos, QString("drives"));
+
+    const auto entries = LibraryView::videoMenuEntries();
+    QCOMPARE(entries.size(), 2);
+    QCOMPARE(entries[0].first, QString("videos"));
+    QCOMPARE(entries[1].first, QString("drives"));
+
+    QVERIFY(prefs().flag("music/spinningRecord"));
+    QCOMPARE(prefs().string("audio/visualizerMode"), QString("spectrum"));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

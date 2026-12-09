@@ -1,11 +1,13 @@
 #include "videowidget.h"
 #include "effects.h"
 #include "player.h"
+#include "prefs.h"
 #include "theme.h"
 
 #include <QConicalGradient>
 #include <QDateTime>
 #include <QImageReader>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QRadialGradient>
@@ -48,6 +50,14 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         if (g == Effects::Crop)
             update();
     });
+    connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
+        if (key == "music/spinningRecord") {
+            updateVinylTimer();
+            update();
+        } else if (key == "audio/visualizer") {
+            update();
+        }
+    });
 }
 
 void VideoWidget::showEvent(QShowEvent *e)
@@ -72,8 +82,9 @@ void VideoWidget::updateVinylTimer()
         }
         return;
     }
-    const bool spinning = m_player->isPlaying();
-    const qreal target = spinning || m_player->state() == Player::Paused ? 1.0 : 0.0;
+    const bool enabled = prefs().flag("music/spinningRecord");
+    const bool spinning = enabled && m_player->isPlaying();
+    const qreal target = enabled && (spinning || m_player->state() == Player::Paused) ? 1.0 : 0.0;
     if (spinning || !qFuzzyCompare(m_vinylOut + 1.0, target + 1.0)) {
         m_vinylStep = 0;
         if (!m_vinylTimer->isActive())
@@ -422,12 +433,20 @@ void VideoWidget::paintGL()
     const QColor bg = window()->isFullScreen() ? QColor(Qt::black) : theme().pal().videoBg;
     glClearColor(GLfloat(bg.redF()), GLfloat(bg.greenF()), GLfloat(bg.blueF()), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (paintVideo())
+    m_titleRect = m_artistRect = m_albumRect = m_visRect = m_vinylRect = QRectF();
+    if (paintVideo()) {
+        if (m_player->visualizerActive()) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glEnable(GL_BLEND);
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing);
+            paintMusicToggles(p, 16, true);
+        }
         return;
+    }
 
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    m_titleRect = m_artistRect = m_albumRect = QRectF(); // set again by paintAudio
     if (m_player->hasMedia() && m_player->state() != Player::Error)
         paintAudio(p);
     else
@@ -516,6 +535,98 @@ void VideoWidget::paintAudio(QPainter &p)
         if (m_hoverLink == AlbumLink)
             p.drawLine(QPointF(x, line.bottom() - 3), QPointF(x + albumWidth, line.bottom() - 3));
     }
+
+    paintMusicToggles(p, line.bottom() + 18, false);
+}
+
+void VideoWidget::paintMusicToggles(QPainter &p, qreal topY, bool overlayCorner)
+{
+    const Palette &c = theme().pal();
+    const bool visOn = !prefs().string("audio/visualizer").isEmpty();
+    const bool vinylOn = prefs().flag("music/spinningRecord");
+    const int rad = theme().radius();
+    const qreal dpr = devicePixelRatioF();
+
+    QFont f = font();
+    f.setPixelSize(12);
+    f.setWeight(QFont::Medium);
+    p.setFont(f);
+    const QFontMetrics fm(f);
+
+    const QString visLabel = tr("Visualizer");
+    const QString vinylLabel = tr("Spinning Record");
+    constexpr int iconSize = 15;
+    constexpr int padX = 12;
+    constexpr int gap = 7;
+    constexpr int pillH = 30;
+    const int visW = padX * 2 + iconSize + gap + fm.horizontalAdvance(visLabel);
+    const int vinylW = padX * 2 + iconSize + gap + fm.horizontalAdvance(vinylLabel);
+
+    auto drawPill = [&](const QRectF &rect, const QString &iconName, const QString &label, bool active, bool hovered) {
+        QColor fill = active ? theme().accent() : (hovered ? c.hover : c.surface);
+        if (overlayCorner && !active)
+            fill.setAlpha(210);
+        const QColor fg = active ? theme().onAccent() : (hovered ? c.text : c.textDim);
+        p.setPen(active ? Qt::NoPen : QPen(c.border, 1));
+        p.setBrush(fill);
+        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), rad, rad);
+
+        const bool rtl = layoutDirection() == Qt::RightToLeft;
+        const qreal iconX = rtl ? (rect.right() - padX - iconSize) : (rect.left() + padX);
+        p.drawPixmap(QPointF(iconX, rect.center().y() - iconSize / 2.0),
+                     theme().pixmap(iconName, fg, iconSize, dpr));
+        p.setPen(fg);
+        const QRectF textRect = rtl ? QRectF(rect.left() + padX, rect.top(), rect.width() - padX * 2 - iconSize - gap,
+                                             rect.height())
+                                    : QRectF(rect.left() + padX + iconSize + gap, rect.top(),
+                                             rect.width() - padX * 2 - iconSize - gap, rect.height());
+        p.drawText(textRect, Qt::AlignVCenter | (rtl ? Qt::AlignRight : Qt::AlignLeft), label);
+    };
+
+    if (overlayCorner) {
+        const bool rtl = layoutDirection() == Qt::RightToLeft;
+        const qreal x = rtl ? 16.0 : (width() - visW - 16.0);
+        m_visRect = QRectF(x, topY, visW, pillH);
+        m_vinylRect = QRectF();
+        drawPill(m_visRect, "audio", visLabel, visOn, m_hoverLink == VisualizerToggle);
+        return;
+    }
+
+    constexpr int spacing = 10;
+    const qreal totalW = visW + spacing + vinylW;
+    const qreal startX = (width() - totalW) / 2.0;
+    const bool rtl = layoutDirection() == Qt::RightToLeft;
+    m_visRect = QRectF(rtl ? (startX + vinylW + spacing) : startX, topY, visW, pillH);
+    m_vinylRect = QRectF(rtl ? startX : (startX + visW + spacing), topY, vinylW, pillH);
+    drawPill(m_visRect, "audio", visLabel, visOn, m_hoverLink == VisualizerToggle);
+    drawPill(m_vinylRect, "disc", vinylLabel, vinylOn, m_hoverLink == VinylToggle);
+}
+
+void VideoWidget::toggleVisualizer()
+{
+    if (prefs().string("audio/visualizer").isEmpty()) {
+        const QString saved = prefs().string("audio/visualizerMode");
+        prefs().set("audio/visualizer", saved.isEmpty() ? QStringLiteral("spectrum") : saved);
+    } else {
+        prefs().set("audio/visualizer", QString());
+    }
+}
+
+void VideoWidget::showVisualizerMenu(const QPoint &globalPos)
+{
+    QMenu menu(this);
+    const QString current = prefs().string("audio/visualizer");
+    for (const auto &[label, mode] : QList<QPair<QString, QString>>{{tr("Off (Cover Art)"), ""},
+                                                                    {tr("Spectrum"), "spectrum"},
+                                                                    {tr("Oscilloscope"), "scope"},
+                                                                    {tr("Spectrometer"), "spectrometer"},
+                                                                    {tr("VU Meter"), "vuMeter"},
+                                                                    {tr("Goom"), "goom"}}) {
+        QAction *a = menu.addAction(label, this, [mode] { prefs().set("audio/visualizer", mode); });
+        a->setCheckable(true);
+        a->setChecked(current == mode);
+    }
+    menu.exec(globalPos);
 }
 
 void VideoWidget::paintIdle(QPainter &p)
@@ -547,9 +658,10 @@ void VideoWidget::stepVinyl()
         m_vinylAngle = 0.0;
         return;
     }
-    const bool spinning = m_player->isPlaying();
-    // Paused keeps the record out but still: only Stopped puts it away.
-    const qreal target = spinning || m_player->state() == Player::Paused ? 1.0 : 0.0;
+    const bool enabled = prefs().flag("music/spinningRecord");
+    const bool spinning = enabled && m_player->isPlaying();
+    // Paused keeps the record out but still: disabling or stopping puts it away.
+    const qreal target = enabled && (spinning || m_player->state() == Player::Paused) ? 1.0 : 0.0;
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const qreal dt = m_vinylStep > 0 ? qBound(0.0, (now - m_vinylStep) / 1000.0, 0.2) : 0.0;
     m_vinylStep = now;
@@ -658,6 +770,10 @@ void VideoWidget::paintVinyl(QPainter &p, const QRectF &art) const
 
 VideoWidget::Link VideoWidget::linkAt(const QPoint &pos) const
 {
+    if (m_visRect.contains(pos))
+        return VisualizerToggle;
+    if (m_vinylRect.contains(pos))
+        return VinylToggle;
     if (m_titleRect.contains(pos))
         return TitleLink;
     if (m_artistRect.contains(pos))
@@ -692,16 +808,27 @@ QImage VideoWidget::snapshot() const
 void VideoWidget::mousePressEvent(QMouseEvent *e)
 {
     m_pressPos = e->pos();
-    if (e->button() == Qt::RightButton)
+    if (e->button() == Qt::RightButton) {
+        if (linkAt(e->pos()) == VisualizerToggle) {
+            showVisualizerMenu(e->globalPosition().toPoint());
+            return;
+        }
         emit contextMenuRequested(e->globalPosition().toPoint());
+    }
 }
 
 void VideoWidget::mouseReleaseEvent(QMouseEvent *e)
 {
     if (e->button() != Qt::LeftButton || (e->pos() - m_pressPos).manhattanLength() >= 6)
         return;
-    // A link under the pointer opens its page instead of toggling the controls.
+    // A link or music toggle under the pointer acts directly instead of toggling controls.
     switch (linkAt(e->pos())) {
+    case VisualizerToggle:
+        toggleVisualizer();
+        return;
+    case VinylToggle:
+        prefs().set("music/spinningRecord", !prefs().flag("music/spinningRecord"));
+        return;
     case TitleLink:
     case AlbumLink:
         emit albumClicked();
@@ -717,7 +844,7 @@ void VideoWidget::mouseReleaseEvent(QMouseEvent *e)
 
 void VideoWidget::mouseDoubleClickEvent(QMouseEvent *e)
 {
-    if (e->button() == Qt::LeftButton)
+    if (e->button() == Qt::LeftButton && linkAt(e->pos()) == NoLink)
         emit doubleClicked();
 }
 
@@ -726,11 +853,19 @@ void VideoWidget::mouseMoveEvent(QMouseEvent *e)
     const Link link = linkAt(e->pos());
     if (link != m_hoverLink) {
         m_hoverLink = link;
-        if (link == NoLink)
+        if (link == NoLink) {
             unsetCursor();
-        else
+            setToolTip({});
+        } else {
             setCursor(Qt::PointingHandCursor);
-        update(); // the underline follows the pointer
+            if (link == VisualizerToggle)
+                setToolTip(tr("Toggle audio visualizer (right-click to choose style)"));
+            else if (link == VinylToggle)
+                setToolTip(tr("Toggle spinning record animation"));
+            else
+                setToolTip({});
+        }
+        update(); // the hover state / underline follows the pointer
     }
     emit mouseMoved(e->pos());
 }

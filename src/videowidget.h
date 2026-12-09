@@ -62,10 +62,13 @@ protected:
     void wheelEvent(QWheelEvent *) override;
 
 private:
-    // What the pointer is on in the now-playing view: the title (which opens
-    // the album) or one of the two links under it.
-    enum Link { NoLink, TitleLink, ArtistLink, AlbumLink };
+    // What the pointer is on in the now-playing view: the title/artist/album
+    // links or the music player's visualizer / spinning-record toggle pills.
+    enum Link { NoLink, TitleLink, ArtistLink, AlbumLink, VisualizerToggle, VinylToggle };
     Link linkAt(const QPoint &pos) const;
+    void paintMusicToggles(class QPainter &p, qreal topY, bool overlayCorner);
+    void toggleVisualizer();
+    void showVisualizerMenu(const QPoint &globalPos);
     void stepVinyl();
     void updateVinylTimer();
     void loadArtwork();
@@ -95,8 +98,8 @@ private:
     QString m_artPath;
     QPoint m_pressPos;
 
-    // Where the title, artist and album were last painted (the links).
-    QRectF m_titleRect, m_artistRect, m_albumRect;
+    // Where the title, artist, album, and music toggles were last painted.
+    QRectF m_titleRect, m_artistRect, m_albumRect, m_visRect, m_vinylRect;
     Link m_hoverLink = NoLink;
     // The record that slides out from behind the sleeve while music plays.
     class QTimer *m_vinylTimer = nullptr;

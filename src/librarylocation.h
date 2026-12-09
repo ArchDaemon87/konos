@@ -17,15 +17,16 @@ struct Location {
     QString music;    // Music view: "songs", "albums", "artists", "genres" or "folders"
     QString group;    // open album/artist/genre: "g:" + its key
     QString album;    // an album opened from an artist: "a:" + its key
+    QString videos;   // Videos view: "videos" (/home/<user>/Videos) or "drives" (mounted drives)
     Location(Section s = Section::Home, const QString &p = {}, const QString &pl = {}, const QString &m = {},
-             const QString &g = {}, const QString &a = {})
-        : section(s), path(p), playlist(pl), music(m), group(g), album(a)
+             const QString &g = {}, const QString &a = {}, const QString &v = {})
+        : section(s), path(p), playlist(pl), music(m), group(g), album(a), videos(v)
     {
     }
     bool operator==(const Location &o) const
     {
         return section == o.section && path == o.path && playlist == o.playlist && music == o.music &&
-               group == o.group && album == o.album;
+               group == o.group && album == o.album && videos == o.videos;
     }
 };
 

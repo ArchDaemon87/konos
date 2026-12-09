@@ -87,6 +87,11 @@ public:
     Section section() const { return m_loc.section; }
     void showSection(Section section);
     void showFolder(Section section, const QString &path);
+    // Videos → view ("videos", "drives").
+    void showVideos(const QString &view);
+    static QList<QPair<QString, QString>> videoMenuEntries();
+    static QString videoLabel(const QString &view);
+    QString videoView() const { return m_loc.videos; }
     // Music → view ("songs", "albums", "artists", "genres", "folders"), optionally one group in it.
     void showMusic(const QString &view, const QString &groupKey = QString(), const QString &albumKey = QString());
     // The Music section's views, in menu order: {view, icon name}. The root

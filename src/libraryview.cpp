@@ -1,5 +1,6 @@
 #include "libraryview.h"
 #include "collation.h"
+#include "drives.h"
 #include "librarydetails.h"
 #include "libraryroles.h"
 #include "homepage.h"
@@ -26,6 +27,7 @@
 #include <QDropEvent>
 #include <QMimeData>
 #include <QFile>
+#include <QStandardPaths>
 #include <QFileInfo>
 #include <QPointer>
 #include <QRegularExpression>
@@ -195,6 +197,18 @@ protected:
     }
 };
 } // namespace
+
+QList<QPair<QString, QString>> LibraryView::videoMenuEntries()
+{
+    return {{"videos", "videos"}, {"drives", "drive"}};
+}
+
+QString LibraryView::videoLabel(const QString &view)
+{
+    if (view == "drives")
+        return tr("Mounted Drives");
+    return tr("Videos");
+}
 
 QList<QPair<QString, QString>> LibraryView::musicMenuEntries()
 {
@@ -637,7 +651,23 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         }
     });
 
+    connect(&DriveMonitor::instance(), &DriveMonitor::changed, this, [this] {
+        if (m_loc.section == Section::Videos && m_loc.videos == "drives" && m_loc.path.isEmpty())
+            reload();
+    });
+
     navigate({Section::Home, {}, {}}, false);
+}
+
+void LibraryView::showVideos(const QString &view)
+{
+    if (view == "drives") {
+        navigate({Section::Videos, {}, {}, {}, {}, {}, "drives"});
+        return;
+    }
+    const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    const QString path = !movies.isEmpty() && QFileInfo(movies).isDir() ? movies : QString();
+    navigate({Section::Videos, path, {}, {}, {}, {}, "videos"});
 }
 
 void LibraryView::showSection(Section section)
@@ -888,6 +918,23 @@ void LibraryView::reload()
     case Section::Music: {
         if (m_loc.section == Section::Music && m_loc.music != "folders") {
             reloadMusic(order, empty);
+            break;
+        }
+        if (m_loc.section == Section::Videos && m_loc.videos == "drives") {
+            if (m_loc.path.isEmpty()) {
+                for (const MountedDrive &d : Drives::mountedDrives()) {
+                    LibraryEntry e;
+                    e.kind = EntryKind::Folder;
+                    e.path = d.path;
+                    e.name = d.name;
+                    addEntry(e, order++)->setData(QStringLiteral("drive"), IconRole);
+                }
+                empty = tr("No mounted drives found.\nPlug in a USB or external drive and it will appear here.");
+            } else {
+                for (const LibraryEntry &e : library().listFolder(m_loc.path, filterForSection()))
+                    addEntry(e, order++);
+                empty = tr("This folder has no %1.").arg(tr("videos"));
+            }
             break;
         }
         const QStringList rs = roots();
@@ -1267,6 +1314,10 @@ void LibraryView::rebuildHeader()
     QList<Location> targets;
     parts << sectionName(m_loc.section);
     targets << Location{m_loc.section, {}, {}};
+    if (m_loc.section == Section::Videos && m_loc.videos == "drives") {
+        parts << videoLabel("drives");
+        targets << Location{Section::Videos, {}, {}, {}, {}, {}, "drives"};
+    }
     if (m_loc.section == Section::Music && !m_loc.music.isEmpty()) {
         parts << musicViewName(m_loc.music);
         targets << Location{Section::Music, {}, {}, m_loc.music};
@@ -1297,23 +1348,37 @@ void LibraryView::rebuildHeader()
         targets << m_loc;
     } else if (!m_loc.path.isEmpty()) {
         QString root;
-        for (const QString &r : roots())
-            if (m_loc.path == r || m_loc.path.startsWith(r + "/"))
-                root = r;
+        QString rootName;
+        if (m_loc.section == Section::Videos && m_loc.videos == "drives") {
+            for (const MountedDrive &d : Drives::mountedDrives()) {
+                if (m_loc.path == d.path || m_loc.path.startsWith(d.path + "/")) {
+                    root = d.path;
+                    rootName = d.name;
+                    break;
+                }
+            }
+        } else {
+            for (const QString &r : roots())
+                if (m_loc.path == r || m_loc.path.startsWith(r + "/"))
+                    root = r;
+        }
         if (root.isEmpty()) {
             parts << QFileInfo(m_loc.path).fileName();
             targets << m_loc;
         } else {
             QString acc = root;
-            if (roots().size() > 1) {
+            if (m_loc.section == Section::Videos && m_loc.videos == "drives") {
+                parts << (rootName.isEmpty() ? QFileInfo(root).fileName() : rootName);
+                targets << Location{Section::Videos, root, {}, {}, {}, {}, "drives"};
+            } else if (roots().size() > 1) {
                 parts << QFileInfo(root).fileName();
-                targets << Location{m_loc.section, root, {}};
+                targets << Location{m_loc.section, root, {}, m_loc.music, {}, {}, m_loc.videos};
             }
             const QString rel = m_loc.path.mid(root.size());
             for (const QString &seg : rel.split('/', Qt::SkipEmptyParts)) {
                 acc += "/" + seg;
                 parts << seg;
-                targets << Location{m_loc.section, acc, {}};
+                targets << Location{m_loc.section, acc, {}, m_loc.music, {}, {}, m_loc.videos};
             }
         }
     }

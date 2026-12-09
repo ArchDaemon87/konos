@@ -265,7 +265,8 @@ void LibraryView::activate(const QModelIndex &index)
         Section target = m_loc.section;
         if (m_loc.section == Section::Home)
             target = prefs().list("library/musicFolders").contains(path) ? Section::Music : Section::Videos;
-        navigate({target, path, {}});
+        const QString videoView = target == Section::Videos ? m_loc.videos : QString();
+        navigate({target, path, {}, {}, {}, {}, videoView});
         break;
     }
     case EntryKind::Playlist:

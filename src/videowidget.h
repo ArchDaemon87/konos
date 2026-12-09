@@ -111,6 +111,7 @@ private:
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
     QMetaObject::Connection m_glDestroyConn;
     int m_locScaleY = -1, m_locScaleC = -1, m_locCoef = -1, m_locHdr = -1;
+    int m_locVisMode = -1, m_locVisBase = -1, m_locVisTop = -1, m_locVisPeak = -1;
     GLuint m_textures[3] = {0, 0, 0};
     QSize m_planeSizes[3];
     quint64 m_uploaded = 0; // serial of the frame currently in the textures

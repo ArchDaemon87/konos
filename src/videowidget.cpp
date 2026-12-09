@@ -74,9 +74,10 @@ void VideoWidget::hideEvent(QHideEvent *e)
 
 void VideoWidget::updateVinylTimer()
 {
-    if (!isVisible() || m_player->hasVideo()) {
+    const bool playingVideo = m_player->hasVideo() && !m_player->visualizerActive();
+    if (!isVisible() || playingVideo) {
         m_vinylTimer->stop();
-        if (m_player->hasVideo()) {
+        if (playingVideo) {
             m_vinylOut = 0.0;
             m_vinylAngle = 0.0;
         }
@@ -153,6 +154,10 @@ uniform vec2 scaleY;
 uniform vec2 scaleC;
 uniform vec4 coef; // r = v, g = u, g = v, b = u
 uniform float hdr;  // 1: the picture is PQ / BT.2020, tone-map it to SDR
+uniform float visMode; // 0: normal video, 1: bar/wave visualizer, 2: Goom
+uniform vec3 visBase;  // active theme accent (bottom of bars)
+uniform vec3 visTop;   // active theme secondary accent (upper bars)
+uniform vec3 visPeak;  // active theme foreground (peak caps)
 vec3 pqToLinear(vec3 e)
 {
     vec3 p = pow(clamp(e, 1e-6, 1.0), vec3(1.0 / 78.84375));
@@ -165,7 +170,27 @@ void main()
     float u = texture2D(planeU, c).r - 0.5;
     float v = texture2D(planeV, c).r - 0.5;
     y = 1.164383 * (y - 0.062745);
-    vec3 rgb = vec3(y + coef.x * v, y - coef.y * u - coef.z * v, y + coef.w * u);
+    vec3 rgb = clamp(vec3(y + coef.x * v, y - coef.y * u - coef.z * v, y + coef.w * u), 0.0, 1.0);
+    if (visMode > 0.5) {
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        float alpha = smoothstep(0.05, 0.16, peak);
+        if (alpha < 0.01)
+            discard;
+        float h = clamp(1.0 - uv.y, 0.0, 1.0);
+        float warmth = clamp((rgb.r - rgb.g * 0.65) * 1.4, 0.0, 1.0);
+        vec3 col;
+        if (visMode < 1.5) {
+            float grad = clamp(h * 1.75 + warmth * 0.45, 0.0, 1.0);
+            col = mix(visBase, visTop, grad);
+            float isCap = smoothstep(0.65, 0.92, rgb.r) * smoothstep(0.55, 0.85, rgb.g);
+            col = mix(col, visPeak, isCap * 0.55);
+        } else {
+            col = mix(visBase, visTop, clamp(rgb.r * 0.6 + rgb.b * 0.4, 0.0, 1.0)) * (0.45 + 0.55 * peak);
+            alpha *= 0.85;
+        }
+        gl_FragColor = vec4(col, alpha);
+        return;
+    }
     if (hdr > 0.5) {
         // PQ to light (1.0 = 203 nit reference white), BT.2020 to BT.709
         // primaries, then a soft roll-off for highlights up to ~1000 nits.
@@ -201,6 +226,10 @@ void VideoWidget::initializeGL()
     m_locScaleC = m_program->uniformLocation("scaleC");
     m_locCoef = m_program->uniformLocation("coef");
     m_locHdr = m_program->uniformLocation("hdr");
+    m_locVisMode = m_program->uniformLocation("visMode");
+    m_locVisBase = m_program->uniformLocation("visBase");
+    m_locVisTop = m_program->uniformLocation("visTop");
+    m_locVisPeak = m_program->uniformLocation("visPeak");
     m_program->release();
 
     m_vbo.create();
@@ -269,19 +298,26 @@ bool VideoWidget::paintVideo()
             m_uploaded = f.serial;
         }
 
-        // Crop and aspect work in display coordinates; texture coordinates are 0..1.
-        const QRectF src = sourceRect(f.displaySize);
-        const QRectF target = videoRect(orientedSize(src.size()));
+        const bool isVis = m_player->visualizerActive();
         const qreal w = width(), h = height();
-        const GLfloat l = GLfloat(2 * target.left() / w - 1), r = GLfloat(2 * target.right() / w - 1);
-        const GLfloat t = GLfloat(1 - 2 * target.top() / h), b = GLfloat(1 - 2 * target.bottom() / h);
-        // Each screen corner (top-left, top-right, bottom-left, bottom-right)
-        // samples the source corner that rotation and flips bring there.
-        GLfloat texcoord[8];
-        for (int i = 0; i < 4; ++i) {
-            const QPointF s = sourceCorner(QPointF(i % 2, i / 2));
-            texcoord[2 * i] = GLfloat((src.left() + s.x() * src.width()) / f.displaySize.width());
-            texcoord[2 * i + 1] = GLfloat((src.top() + s.y() * src.height()) / f.displaySize.height());
+        // Visualizers span the full width of the stage flush with the bottom
+        // control bar (no black letterbox square); normal video honours aspect/crop.
+        GLfloat l = -1.0f, r = 1.0f, t = 1.0f, b = -1.0f;
+        GLfloat texcoord[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+        if (!isVis) {
+            const QRectF src = sourceRect(f.displaySize);
+            const QRectF target = videoRect(orientedSize(src.size()));
+            l = GLfloat(2 * target.left() / w - 1);
+            r = GLfloat(2 * target.right() / w - 1);
+            t = GLfloat(1 - 2 * target.top() / h);
+            b = GLfloat(1 - 2 * target.bottom() / h);
+            // Each screen corner (top-left, top-right, bottom-left, bottom-right)
+            // samples the source corner that rotation and flips bring there.
+            for (int i = 0; i < 4; ++i) {
+                const QPointF s = sourceCorner(QPointF(i % 2, i / 2));
+                texcoord[2 * i] = GLfloat((src.left() + s.x() * src.width()) / f.displaySize.width());
+                texcoord[2 * i + 1] = GLfloat((src.top() + s.y() * src.height()) / f.displaySize.height());
+            }
         }
 
         const GLfloat verts[16] = {
@@ -300,20 +336,41 @@ bool VideoWidget::paintVideo()
         const float wy = float(f.size.width()), wc = float(f.size.width() / 2);
         m_program->setUniformValue(m_locScaleY, wy / f.pitches[0], (wy - 0.5f) / f.pitches[0]);
         m_program->setUniformValue(m_locScaleC, wc / f.pitches[1], (wc - 0.5f) / f.pitches[1]);
-        m_program->setUniformValue(m_locHdr, m_hdr ? 1.0f : 0.0f);
-        if (m_hdr) // BT.2020 non-constant luminance
-            m_program->setUniformValue(m_locCoef, 1.678674f, 0.187326f, 0.650424f, 2.141772f);
-        else if (f.bt709)
+        m_program->setUniformValue(m_locHdr, (!isVis && m_hdr) ? 1.0f : 0.0f);
+        if (isVis) {
+            const float mode = m_player->visualizer() == "goom" ? 2.0f : 1.0f;
+            const QColor base = theme().accent();
+            QColor top = theme().omarchyColor("magenta");
+            if (!top.isValid() || top == base)
+                top = theme().omarchyColor("cyan");
+            if (!top.isValid() || top == base)
+                top = base.lighter(125);
+            const QColor peak = theme().pal().text;
+            m_program->setUniformValue(m_locVisMode, mode);
+            m_program->setUniformValue(m_locVisBase, float(base.redF()), float(base.greenF()), float(base.blueF()));
+            m_program->setUniformValue(m_locVisTop, float(top.redF()), float(top.greenF()), float(top.blueF()));
+            m_program->setUniformValue(m_locVisPeak, float(peak.redF()), float(peak.greenF()), float(peak.blueF()));
+        } else {
+            m_program->setUniformValue(m_locVisMode, 0.0f);
+        }
+        if (f.bt709)
             m_program->setUniformValue(m_locCoef, 1.792741f, 0.213249f, 0.532909f, 2.112402f);
         else
             m_program->setUniformValue(m_locCoef, 1.596027f, 0.391762f, 0.812968f, 2.017232f);
+        if (!isVis && m_hdr) // BT.2020 non-constant luminance
+            m_program->setUniformValue(m_locCoef, 1.678674f, 0.187326f, 0.650424f, 2.141772f);
         m_vbo.bind();
         m_vbo.write(0, verts, int(sizeof(verts)));
         m_program->enableAttributeArray(0);
         m_program->enableAttributeArray(1);
         m_program->setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * int(sizeof(GLfloat)));
         m_program->setAttributeBuffer(1, GL_FLOAT, 2 * int(sizeof(GLfloat)), 2, 4 * int(sizeof(GLfloat)));
-        glDisable(GL_BLEND);
+        if (isVis) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         m_program->disableAttributeArray(0);
         m_program->disableAttributeArray(1);
@@ -429,18 +486,20 @@ std::optional<QPointF> VideoWidget::framePoint(const QPoint &pos) const
 
 void VideoWidget::paintGL()
 {
-    // Fullscreen: pure black around the picture, whatever the theme's colour.
-    const QColor bg = window()->isFullScreen() ? QColor(Qt::black) : theme().pal().videoBg;
+    // Fullscreen: pure black around a video, theme backdrop for music & visualizer.
+    const bool isVis = m_player->visualizerActive();
+    const QColor bg = (window()->isFullScreen() && !isVis) ? QColor(Qt::black) : theme().pal().videoBg;
     glClearColor(GLfloat(bg.redF()), GLfloat(bg.greenF()), GLfloat(bg.blueF()), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     m_titleRect = m_artistRect = m_albumRect = m_visRect = m_vinylRect = QRectF();
     if (paintVideo()) {
-        if (m_player->visualizerActive()) {
+        if (isVis) {
+            // Bars rise transparently off the bottom bar behind the album art and toggles.
             glBindTexture(GL_TEXTURE_2D, 0);
             glEnable(GL_BLEND);
             QPainter p(this);
-            p.setRenderHint(QPainter::Antialiasing);
-            paintMusicToggles(p, 16, true);
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            paintAudio(p);
         }
         return;
     }
@@ -652,7 +711,7 @@ void VideoWidget::paintIdle(QPainter &p)
 
 void VideoWidget::stepVinyl()
 {
-    if (m_player->hasVideo()) { // a video: no sleeve to slide out of
+    if (m_player->hasVideo() && !m_player->visualizerActive()) { // a video: no sleeve to slide out of
         m_vinylTimer->stop();
         m_vinylOut = 0.0;
         m_vinylAngle = 0.0;

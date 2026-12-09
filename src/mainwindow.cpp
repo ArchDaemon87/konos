@@ -129,8 +129,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_hideTimer.setSingleShot(true);
     connect(&m_hideTimer, &QTimer::timeout, this, [this] {
         if (!(m_fullscreen || m_pip) || (m_quick && m_quick->isVisible()) || QApplication::activePopupWidget() ||
-            m_controls->underMouse() || m_title->underMouse() || m_timeline->underMouse())
+            QApplication::mouseButtons() != Qt::NoButton)
             return;
+        m_nearTop = false;
+        m_nearBottom = false;
         m_controls->setVisible(false);
         m_title->hide();
         m_video->setCursor(Qt::BlankCursor);
@@ -346,7 +348,7 @@ void MainWindow::showPlayer()
     // is the point — and the panel opens on Artists, its first view. A panel you
     // closed stays closed (m_sidePanelDismissed); one you left open keeps what
     // it was showing. Video takes the window as before.
-    if (!m_player->hasVideo()) {
+    if (!m_player->hasVideo() || m_player->visualizerActive()) {
         m_sidebar = true;
         if (!m_sidePanelDismissed && (!m_sidePanel || m_side->section() == Section::Home)) {
             m_sidePanel = true;
@@ -376,11 +378,14 @@ void MainWindow::updateLayout()
                      : player ? (m_sidebar || m_fullscreen ? TitleBar::PlayerMode : TitleBar::MinimalMode)
                               : TitleBar::LibraryMode);
     m_title->setSidebarActive(m_sidebar);
+    // Music (including with the audio visualizer on) keeps the sidebar —
+    // browsing while it plays is the point — and the panel you had open stays
+    // open beside it. Real video wants the room, so it keeps the icon rail.
+    const bool realVideo = m_player->hasVideo() && !m_player->visualizerActive();
+    const bool music = player && !realVideo;
+    if (player && realVideo && m_side->section() == Section::Music)
+        m_side->showVideos("videos");
     m_title->setLocation(m_side->section());
-    // Music keeps the sidebar — browsing while it plays is the point — and the
-    // panel you had open stays open beside it. Video wants the room, so it keeps
-    // the icon rail and no labels.
-    const bool music = player && !m_player->hasVideo();
     m_navHolder->setVisible(!chromeHidden && (!player || (music && m_sidebar)));
     m_rail->setVisible(player && !music && m_sidebar && !chromeHidden);
     m_side->setVisible(player && m_sidebar && m_sidePanel && !chromeHidden);
@@ -581,6 +586,9 @@ void MainWindow::setFullscreen(bool on)
     if (on == m_fullscreen)
         return;
     m_fullscreen = on;
+    m_nearTop = false;
+    m_nearBottom = false;
+    m_awayTimer.stop();
     if (on) {
         m_wasMaximized = isMaximized();
         if (m_view != View::Player)
@@ -592,18 +600,22 @@ void MainWindow::setFullscreen(bool on)
         m_controls->setParent(m_videoArea);
         m_controls->setOverlay(true);
         setTitleOverlay(true);
-        showFullScreen();
+        if (!isFullScreen())
+            showFullScreen();
     } else {
+        m_hideTimer.stop();
         setTitleOverlay(false);
         m_controls->setParent(centralWidget());
         m_controls->setOverlay(false);
         m_rootLayout->addWidget(m_controls);
         m_controls->show();
         m_video->unsetCursor();
-        if (m_wasMaximized)
-            showMaximized();
-        else
-            showNormal();
+        if (isFullScreen()) {
+            if (m_wasMaximized)
+                showMaximized();
+            else
+                showNormal();
+        }
     }
     m_actFullscreen->setText(on ? tr("Exit Fullscreen") : tr("Fullscreen"));
     updateLayout();
@@ -1285,6 +1297,15 @@ void MainWindow::playDisc(const Disc::Drive &drive)
                      "then use Open Folder.").arg(drive.name()));
         return;
     }
+    if (drive.type != Disc::Type::AudioCd) {
+        // Playing a video disc while Music was focused moves sidebar focus to Videos.
+        m_side->showVideos("videos");
+        if (m_view == View::Library)
+            m_library->showVideos("videos");
+        m_nav->setCurrent(Section::Videos);
+        m_nav->setVideoView("videos");
+        m_rail->setCurrent(Section::Videos, m_sidePanel);
+    }
     m_toast->show(tr("Opening %1…").arg(drive.name()), {}, {}, 2500);
     playItems(items, 0);
 }
@@ -1781,8 +1802,16 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
             }
         }
     }
-    if (event->type() == QEvent::Leave && obj == this && QApplication::overrideCursor())
-        QApplication::restoreOverrideCursor();
+    if (event->type() == QEvent::Leave && obj == this) {
+        if (QApplication::overrideCursor())
+            QApplication::restoreOverrideCursor();
+        if (m_fullscreen || m_pip) {
+            m_nearTop = false;
+            m_nearBottom = false;
+            if (!m_awayTimer.isActive())
+                m_awayTimer.start();
+        }
+    }
     if (event->type() == QEvent::MouseMove && (m_fullscreen || m_pip) && obj->isWidgetType() &&
         static_cast<QWidget *>(obj)->window() == this)
         overlayHover(m_videoArea->mapFromGlobal(static_cast<QMouseEvent *>(event)->globalPosition().toPoint()));
@@ -1797,6 +1826,8 @@ void MainWindow::changeEvent(QEvent *e)
             m_player->pause();
         if (!isFullScreen() && m_fullscreen)
             setFullscreen(false); // left fullscreen through the compositor
+        else if (isFullScreen() && !m_fullscreen)
+            setFullscreen(true); // entered fullscreen through the compositor
     }
     QMainWindow::changeEvent(e);
 }

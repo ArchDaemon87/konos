@@ -208,6 +208,7 @@ static const QHash<QString, QString> &iconSources()
         {"album-art", R"(<rect x="5" y="8" width="14" height="12.5" rx="2.4"/><path d="M8 4.5h8"/><circle cx="10.4" cy="15.6" r="1.9" fill="currentColor" stroke="none"/><path d="M12.3 15.2V10.4" stroke-width="1.8"/><path d="M12.3 10.6c1.8.2 2.8 1.3 2.8 2.9"/>)"},
         {"genre", R"(<rect x="5.5" y="2.5" width="13" height="19" rx="2"/><circle cx="12" cy="14.5" r="3.5"/><circle cx="12" cy="7" r="1.2"/>)"},
         {"disc", R"(<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/><path d="M12 6.5a5.5 5.5 0 0 0-5.5 5.5"/>)"},
+        {"drive", R"(<rect x="3.5" y="6" width="17" height="12" rx="2.5"/><path d="M3.5 13.5h17"/><circle cx="16.5" cy="15.8" r=".8" fill="currentColor" stroke="none"/><circle cx="13.5" cy="15.8" r=".8" fill="currentColor" stroke="none"/>)"},
         {"chapters", R"(<path d="M5 6.5h14M5 12h14M5 17.5h9"/>)"},
         {"menu-disc", R"(<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 9.5h9M7.5 12.5h9M7.5 15.5h5"/>)"},
         {"film", R"(<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3.5 9h4M3.5 15h4M16.5 9h4M16.5 15h4"/>)"},

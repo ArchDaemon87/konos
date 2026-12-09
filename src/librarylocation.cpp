@@ -38,5 +38,7 @@ Location normalized(const Location &target)
     // A music folder (e.g. from Home) opens under Music → Folders.
     if (loc.section == Section::Music && !loc.path.isEmpty())
         loc.music = "folders";
+    if (loc.section == Section::Videos && loc.videos.isEmpty())
+        loc.videos = "videos";
     return loc;
 }

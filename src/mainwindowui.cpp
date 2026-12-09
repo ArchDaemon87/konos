@@ -3,6 +3,7 @@
 // building the window and running playback have nothing to do with each other.
 
 #include "mainwindow.h"
+#include "drives.h"
 #include "mediadialogs.h"
 #include "shortcuts.h"
 #include "datafile.h"
@@ -211,6 +212,32 @@ void MainWindow::buildUi()
             openSidePanel(section);
         else
             showLibrary(section);
+    });
+    // Videos' views live in its own fold in the bar; picking one opens it.
+    connect(m_nav, &NavBar::videoViewClicked, this, [this](const QString &view) {
+        if (m_view == View::Player) {
+            m_side->showVideos(view);
+            m_sidePanel = true;
+            m_sidePanelDismissed = false;
+            m_sidebar = true;
+            updateLayout();
+            return;
+        }
+        m_library->showVideos(view);
+        setView(View::Library);
+    });
+    connect(m_nav, &NavBar::discClicked, this, [this] {
+        const QList<Disc::Drive> discs = Drives::insertedVideoDiscs();
+        if (discs.isEmpty())
+            return;
+        if (discs.size() == 1) {
+            playDisc(discs.first());
+            return;
+        }
+        QMenu menu(this);
+        for (const Disc::Drive &d : discs)
+            menu.addAction(theme().icon("disc", theme().accent()), d.name(), this, [this, d] { playDisc(d); });
+        menu.exec(QCursor::pos());
     });
     // Music's views live in its own fold in the bar; picking one opens it.
     connect(m_nav, &NavBar::musicViewClicked, this, [this](const QString &view) {

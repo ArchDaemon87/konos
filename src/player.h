@@ -133,6 +133,7 @@ public:
     // from the next item opened.
     void setVisualizer(const QString &mode) { m_visualizer = mode; }
     QString visualizer() const { return m_visualizer; }
+    bool visualizerActive() const { return m_visualActive; }
 
     int stereoMode() const;
     void setStereoMode(int mode);

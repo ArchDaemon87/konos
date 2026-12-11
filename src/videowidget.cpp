@@ -56,6 +56,10 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(m_spectrumTimer, &QTimer::timeout, this, &VideoWidget::stepSpectrum);
     connect(player, &Player::stateChanged, this, &VideoWidget::updateSpectrumTimer);
     connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateSpectrumTimer);
+    connect(player, &Player::visualizerChanged, this, [this] {
+        updateSpectrumTimer();
+        update();
+    });
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
         if (g == Effects::Crop)
             update();
@@ -65,7 +69,6 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
             updateVinylTimer();
             update();
         } else if (key == "audio/visualizer") {
-            updateSpectrumTimer();
             update();
         }
     });

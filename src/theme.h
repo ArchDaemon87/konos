@@ -63,6 +63,8 @@ public:
     QColor accentFill() const;
     // Readable text/icon colour drawn on top of an accent background (WCAG luminance).
     QColor onAccent() const;
+    QColor dangerColor() const;
+    QColor onDanger() const;
     QColor volumeColor() const;
 
     int accentIndex() const { return m_accent; }

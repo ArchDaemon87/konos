@@ -25,6 +25,8 @@ signals:
     void enqueueRequested(const QString &path);
     void playNowRequested(const QString &path);
     void playAfterRequested(const QString &path);
+    void removeFromLibraryRequested(const QString &path, const QString &title);
+    void deletePermanentlyRequested(const QString &path, const QString &title);
 
 protected:
     void paintEvent(QPaintEvent *) override;

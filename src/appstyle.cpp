@@ -1,6 +1,7 @@
 #include "appstyle.h"
 #include "theme.h"
 
+#include <QAction>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
@@ -73,10 +74,13 @@ void AppStyle::drawControl(ControlElement element, const QStyleOption *option, Q
 
     const bool enabled = mi->state & State_Enabled;
     const bool selected = (mi->state & State_Selected) && enabled;
+    const auto *menu = qobject_cast<const QMenu *>(widget);
+    const QAction *action = menu ? menu->actionAt(r.center()) : nullptr;
+    const bool destructive = action && action->property("destructive").toBool();
     if (selected) {
         QPainterPath path;
         path.addRoundedRect(QRectF(r.adjusted(6, 1, -6, -1)), 6, 6);
-        p->fillPath(path, c.hover);
+        p->fillPath(path, destructive ? mixColor(c.hover, theme().dangerColor(), 0.22) : c.hover);
     }
 
     // Icon (already coloured by whoever created the action).
@@ -103,8 +107,12 @@ void AppStyle::drawControl(ControlElement element, const QStyleOption *option, Q
     f.setPixelSize(15);
     p->setFont(f);
     QColor textColor = selected ? c.text : c.textDim;
-    if (!enabled)
+    if (destructive && enabled) {
+        const QColor red = theme().dangerColor();
+        textColor = selected ? (theme().isDark() ? red.lighter(112) : red.darker(110)) : red;
+    } else if (!enabled) {
         textColor = c.textMuted;
+    }
     p->setPen(textColor);
     // Dropdown lists reserve an icon column even when no item has an icon.
     const bool noIcons = mi->icon.isNull() && (mi->maxIconWidth == 0 || qobject_cast<const QComboBox *>(widget));

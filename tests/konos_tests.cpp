@@ -21,6 +21,7 @@
 #include "libraryview.h"
 #include "locations.h"
 #include "mainwindow.h"
+#include "musicindex.h"
 #include "player.h"
 #include "portalfilepicker.h"
 #include "prefs.h"
@@ -238,6 +239,8 @@ private slots:
     void playerOpenPausedDoesNotStartPlayback();
     void mountedDriveFiltering();
     void videosDropdownDefaultsAndViews();
+    void deleteFilesFromDriveSafelyCleansEmptySubdirs();
+    void musicExclusionAndLibraryForget();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -939,6 +942,116 @@ void KonosTests::videosDropdownDefaultsAndViews()
 
     QVERIFY(prefs().flag("music/spinningRecord"));
     QCOMPARE(prefs().string("audio/visualizerMode"), QString("spectrum"));
+}
+
+void KonosTests::deleteFilesFromDriveSafelyCleansEmptySubdirs()
+{
+    QTemporaryDir rootDir;
+    QVERIFY(rootDir.isValid());
+    const QString musicRoot = rootDir.path() + "/Music";
+    QVERIFY(QDir().mkpath(musicRoot + "/ArtistA/Album1"));
+    QVERIFY(QDir().mkpath(musicRoot + "/ArtistB/Album2"));
+
+    auto touch = [](const QString &p) {
+        QFile f(p);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("data");
+    };
+    const QString a1 = musicRoot + "/ArtistA/Album1/01.mp3";
+    const QString a2 = musicRoot + "/ArtistA/Album1/02.mp3";
+    const QString b1 = musicRoot + "/ArtistB/Album2/01.mp3";
+    const QString keep = musicRoot + "/ArtistB/Album2/notes.txt";
+    touch(a1);
+    touch(a2);
+    touch(b1);
+    touch(keep);
+
+    // Deleting an entire artist deletes all songs and prunes now-empty album
+    // and artist directories, while leaving the configured music root intact.
+    const auto r1 = MusicIndex::deleteFilesFromDrive({a1, a2, "https://example.com/stream.mp3"}, {musicRoot});
+    QCOMPARE(r1.deleted.size(), 2);
+    QVERIFY(r1.failed.isEmpty());
+    QVERIFY(!QFile::exists(a1));
+    QVERIFY(!QFile::exists(a2));
+    QVERIFY(!QDir(musicRoot + "/ArtistA/Album1").exists());
+    QVERIFY(!QDir(musicRoot + "/ArtistA").exists());
+    QVERIFY(QDir(musicRoot).exists());
+
+    // Deleting a song in a directory with unrelated files leaves those files
+    // and their directories untouched.
+    const auto r2 = MusicIndex::deleteFilesFromDrive({b1}, {musicRoot});
+    QCOMPARE(r2.deleted, QStringList{b1});
+    QVERIFY(r2.failed.isEmpty());
+    QVERIFY(!QFile::exists(b1));
+    QVERIFY(QFile::exists(keep));
+    QVERIFY(QDir(musicRoot + "/ArtistB/Album2").exists());
+}
+
+void KonosTests::musicExclusionAndLibraryForget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = dir.path() + "/data";
+    const QString musicDir = dir.path() + "/music";
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(musicDir));
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_CONFIG_HOME", dataDir.toUtf8());
+    qputenv("XDG_DATA_HOME", dataDir.toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+        if (oldConfig.isNull())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", oldConfig);
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    const QString song1 = musicDir + "/01.mp3";
+    const QString song2 = musicDir + "/02.mp3";
+    for (const QString &p : {song1, song2}) {
+        QFile f(p);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("mp3");
+    }
+
+    const int before = musicIndex().excludedCount();
+    musicIndex().excludeTracks({song1});
+    auto cleanup = qScopeGuard([&] {
+        musicIndex().removeTracks({song1});
+    });
+
+    QVERIFY(musicIndex().isExcluded(song1));
+    QVERIFY(!musicIndex().isExcluded(song2));
+    QCOMPARE(musicIndex().excludedCount(), before + 1);
+
+    // Music folder listing hides excluded tracks while keeping other files visible.
+    const auto listed = library().listFolder(musicDir, 1);
+    QCOMPARE(listed.size(), 1);
+    QCOMPARE(listed.first().path, song2);
+
+    // Library::forgetLocations prunes recents, playlists, and pins cleanly.
+    prefs().set("privacy/history", true);
+    library().addRecent(song1);
+    const QString pl = library().createPlaylist("TestCleanup");
+    library().addToPlaylist(pl, {song1, song2});
+    library().pin({"file", song1, "01", int(Section::Music)});
+    QVERIFY(library().recent().contains(song1));
+    QVERIFY(library().isPinned("file", song1));
+
+    library().forgetLocations({song1});
+    QVERIFY(!library().recent().contains(song1));
+    QCOMPARE(library().playlist(pl), QStringList{song2});
+    QVERIFY(!library().isPinned("file", song1));
+    library().deletePlaylist(pl);
+
+    // Destructive actions always render with a red danger colour.
+    const QColor danger = theme().dangerColor();
+    QVERIFY(danger.isValid());
+    QVERIFY(danger.red() > danger.green());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

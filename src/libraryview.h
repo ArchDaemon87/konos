@@ -131,6 +131,8 @@ signals:
     void queueMoveRequested(QList<int> rows, int at);       // dragged within the queue; at = position before the drag
     void queueInsertRequested(const QStringList &items, int at); // dropped on the queue (-1: at the end)
     void sectionShown(Section section);
+    void filesRemoved(const QStringList &paths);
+    void statusMessage(const QString &text);
 
 protected:
     void resizeEvent(QResizeEvent *) override;
@@ -180,6 +182,10 @@ private:
     // Edit → Edit Metadata / Download Album Art for album or artist tiles
     // (one or several): false if they aren't albums or artists.
     bool addEditMenu(QMenu &menu, const QModelIndexList &tiles);
+    void addLibraryRemovalActions(QMenu &menu, const QStringList &files, const QString &label, bool isArtist = false,
+                                  bool isAlbum = false);
+    void removeFromLibrary(const QStringList &files, const QString &label = {});
+    void deletePermanently(const QStringList &files, const QString &label, bool isArtist = false, bool isAlbum = false);
     void openAlbumPanel(const QString &albumPath);
     void closeAlbumPanel(bool forget = true);
     int gridColumns() const;

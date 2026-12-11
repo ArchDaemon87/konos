@@ -230,9 +230,11 @@ QList<LibraryEntry> Library::listFolder(const QString &dir, int filter) const
             const QString p = fi.fileName();
             if (isVideoFile(p) && filter != 1)
                 e.kind = EntryKind::Video;
-            else if (isAudioFile(p) && filter != 0)
+            else if (isAudioFile(p) && filter != 0) {
+                if (filter == 1 && musicIndex().isExcluded(e.path))
+                    continue;
                 e.kind = EntryKind::Audio;
-            else
+            } else
                 continue;
             e.size = fi.size();
         }
@@ -395,6 +397,121 @@ void Library::clearRecent()
     m_folderVisits.clear();
     scheduleSave();
     emit recentChanged();
+}
+
+void Library::forgetLocations(const QStringList &locations)
+{
+    if (locations.isEmpty())
+        return;
+    QSet<QString> drop;
+    for (const QString &loc : locations) {
+        if (loc.isEmpty())
+            continue;
+        drop.insert(loc);
+        drop.insert(QDir::cleanPath(loc));
+    }
+    if (drop.isEmpty())
+        return;
+
+    auto matches = [&drop](const QString &p) { return drop.contains(p) || drop.contains(QDir::cleanPath(p)); };
+
+    bool any = false, recentDirty = false, posDirty = false, plDirty = false, pinsDirty = false, favDirty = false;
+
+    for (auto it = m_recent.begin(); it != m_recent.end();) {
+        if (matches(*it)) {
+            it = m_recent.erase(it);
+            recentDirty = any = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_positions.begin(); it != m_positions.end();) {
+        if (matches(it.key())) {
+            it = m_positions.erase(it);
+            posDirty = any = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_meta.begin(); it != m_meta.end();) {
+        if (matches(it.key())) {
+            it = m_meta.erase(it);
+            any = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_playlists.begin(); it != m_playlists.end(); ++it) {
+        QStringList &items = it.value();
+        for (auto jt = items.begin(); jt != items.end();) {
+            if (matches(*jt)) {
+                jt = items.erase(jt);
+                plDirty = any = true;
+            } else {
+                ++jt;
+            }
+        }
+    }
+    for (auto it = m_pins.begin(); it != m_pins.end();) {
+        bool stale = false;
+        if (it->kind == "file" && matches(it->target)) {
+            stale = true;
+        } else if (it->kind == "music") {
+            const QStringList parts = it->target.split('\n');
+            const QString view = parts.value(0);
+            const QString group = parts.value(1);
+            const QString album = parts.value(2);
+            if (album.startsWith("a:") && musicIndex().tracksIn(MusicIndex::Album, album.mid(2)).isEmpty())
+                stale = true;
+            else if (group.startsWith("g:") && view == "albums" &&
+                     musicIndex().tracksIn(MusicIndex::Album, group.mid(2)).isEmpty())
+                stale = true;
+            else if (group.startsWith("g:") && view == "artists" &&
+                     musicIndex().tracksIn(MusicIndex::AlbumArtist, group.mid(2)).isEmpty() &&
+                     musicIndex().tracksIn(MusicIndex::Artist, group.mid(2)).isEmpty())
+                stale = true;
+        }
+        if (stale) {
+            it = m_pins.erase(it);
+            pinsDirty = any = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_favorites.begin(); it != m_favorites.end();) {
+        if (it->kind != "album" && matches(it->target)) {
+            it = m_favorites.erase(it);
+            favDirty = any = true;
+        } else if (it->kind == "album") {
+            const auto remaining = musicIndex().tracksIn(MusicIndex::Album, it->target);
+            if (remaining.isEmpty()) {
+                it = m_favorites.erase(it);
+                favDirty = any = true;
+            } else {
+                if (matches(it->art)) {
+                    it->art = remaining.first().path;
+                    favDirty = any = true;
+                }
+                ++it;
+            }
+        } else {
+            ++it;
+        }
+    }
+
+    if (!any)
+        return;
+    scheduleSave();
+    if (recentDirty)
+        emit recentChanged();
+    if (posDirty)
+        emit positionsChanged();
+    if (plDirty)
+        emit playlistsChanged();
+    if (pinsDirty)
+        emit pinsChanged();
+    if (favDirty)
+        emit favoritesChanged();
 }
 
 qint64 Library::resumeTime(const QString &location) const

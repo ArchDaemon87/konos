@@ -1,4 +1,5 @@
 #include "albumpanel.h"
+#include "library.h"
 #include "musicindex.h"
 #include "theme.h"
 #include "widgets.h"
@@ -224,11 +225,20 @@ void AlbumTracksPanel::mousePressEvent(QMouseEvent *e)
 void AlbumTracksPanel::showMenu(int i, const QPoint &globalPos)
 {
     const QString path = m_songs[i].path;
+    const QString title = m_songs[i].title;
     const QColor accent = theme().accent();
     QMenu menu(this);
     menu.addAction(theme().icon("play-fill", accent), tr("Play Now"), this, [this, path] { emit playNowRequested(path); });
     menu.addAction(theme().icon("play-next", accent), tr("Play After"), this, [this, path] { emit playAfterRequested(path); })
         ->setToolTip(tr("After what's playing now"));
+    if (!Library::isUrl(path)) {
+        menu.addSeparator();
+        menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                       [this, path, title] { emit removeFromLibraryRequested(path, title); });
+        QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                                      [this, path, title] { emit deletePermanentlyRequested(path, title); });
+        del->setProperty("destructive", true);
+    }
     m_hover = i;
     menu.exec(globalPos);
     m_hover = songAt(mapFromGlobal(QCursor::pos()));

@@ -4,6 +4,7 @@
 #include <QList>
 #include <QObject>
 #include <QQueue>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 
@@ -71,6 +72,22 @@ public:
     const Track *track(const QString &path) const;
     static QString fieldName(Field field);
 
+    // Hide tracks from the library without touching the files on disk.
+    void excludeTracks(const QStringList &paths);
+    // Drop tracks that were deleted from disk.
+    void removeTracks(const QStringList &paths);
+    bool isExcluded(const QString &path) const;
+    int excludedCount() const { return int(m_excluded.size()); }
+    void clearExcluded();
+
+    // Permanently deletes local files from disk and removes any now-empty
+    // parent directories strictly inside protectedRoots.
+    struct DeleteResult {
+        QStringList deleted;
+        QStringList failed;
+    };
+    static DeleteResult deleteFilesFromDrive(const QStringList &paths, const QStringList &protectedRoots);
+
 signals:
     void changed();
 
@@ -89,6 +106,7 @@ private:
 
     libvlc_instance_t *m_vlc = nullptr;
     QHash<QString, Track> m_tracks;
+    QSet<QString> m_excluded;
     QQueue<QPair<QString, qint64>> m_queue;
     QHash<libvlc_media_t *, QPair<QString, qint64>> m_parsing;
     int m_inFlight = 0;

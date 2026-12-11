@@ -3,6 +3,7 @@
 
 #include "libraryview.h"
 #include "collation.h"
+#include "disc.h"
 #include "libraryroles.h"
 #include "homepage.h"
 #include "albumpanel.h"
@@ -38,8 +39,11 @@
 #include <QLineEdit>
 #include <QListView>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
+#include <QQueue>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
@@ -191,6 +195,10 @@ void LibraryView::openAlbumPanel(const QString &albumPath)
     connect(panel, &AlbumTracksPanel::enqueueRequested, this, [this](const QString &p) { emit enqueueRequested({p}); });
     connect(panel, &AlbumTracksPanel::playNowRequested, this, [this](const QString &p) { emit enqueueAndPlayRequested({p}); });
     connect(panel, &AlbumTracksPanel::playAfterRequested, this, [this](const QString &p) { emit playNextRequested({p}); });
+    connect(panel, &AlbumTracksPanel::removeFromLibraryRequested, this,
+            [this](const QString &p, const QString &title) { removeFromLibrary({p}, title); });
+    connect(panel, &AlbumTracksPanel::deletePermanentlyRequested, this,
+            [this](const QString &p, const QString &title) { deletePermanently({p}, title); });
     // The same right-hand gap as the tiles, and some room below.
     auto *host = new QWidget;
     auto *lay = new QHBoxLayout(host);
@@ -525,6 +533,174 @@ void LibraryView::addFavoriteAction(QMenu &menu, const QModelIndex &index, bool 
                    });
 }
 
+static QStringList localAudioFiles(const QStringList &files)
+{
+    QStringList out;
+    QSet<QString> seen;
+    for (const QString &p : files) {
+        if (p.isEmpty() || Library::isUrl(p) || Disc::isDiscLocation(p) || !Library::isAudioFile(p))
+            continue;
+        const QString clean = QDir::cleanPath(p);
+        if (seen.contains(clean))
+            continue;
+        seen.insert(clean);
+        out << p;
+    }
+    return out;
+}
+
+static QStringList audioFilesInFolderRecursive(const QString &rootDir)
+{
+    QStringList out;
+    QSet<QString> visitedDirs;
+    QQueue<QString> pending;
+    const QString rootCanon = QFileInfo(rootDir).canonicalFilePath();
+    if (rootCanon.isEmpty())
+        return out;
+    visitedDirs.insert(rootCanon);
+    pending.enqueue(rootDir);
+    while (!pending.isEmpty()) {
+        QDir dir(pending.dequeue());
+        const QFileInfoList entries =
+            dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable);
+        for (const QFileInfo &fi : entries) {
+            if (fi.isDir()) {
+                const QString canon = fi.canonicalFilePath();
+                if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
+                    visitedDirs.insert(canon);
+                    pending.enqueue(fi.absoluteFilePath());
+                }
+            } else {
+                const QString p = fi.absoluteFilePath();
+                if (Library::isAudioFile(p) && !musicIndex().isExcluded(p))
+                    out << p;
+            }
+        }
+    }
+    return out;
+}
+
+void LibraryView::addLibraryRemovalActions(QMenu &menu, const QStringList &files, const QString &label, bool isArtist,
+                                           bool isAlbum)
+{
+    const QStringList local = localAudioFiles(files);
+    if (local.isEmpty())
+        return;
+    const auto actions = menu.actions();
+    if (!actions.isEmpty() && !actions.last()->isSeparator())
+        menu.addSeparator();
+    menu.addAction(theme().icon("eye-off", theme().accent()), tr("Remove from Library"), this,
+                   [this, local, label] { removeFromLibrary(local, label); });
+    QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                                  [this, local, label, isArtist, isAlbum] {
+                                      deletePermanently(local, label, isArtist, isAlbum);
+                                  });
+    del->setProperty("destructive", true);
+}
+
+void LibraryView::removeFromLibrary(const QStringList &files, const QString &label)
+{
+    const QStringList local = localAudioFiles(files);
+    if (local.isEmpty())
+        return;
+    emit filesRemoved(local);
+    musicIndex().excludeTracks(local);
+    library().forgetLocations(local);
+    if (!m_openAlbum.isEmpty() && tracksFor(m_openAlbum).isEmpty())
+        closeAlbumPanel();
+    reload();
+    const QString msg = !label.isEmpty()
+                            ? tr("Removed “%1” from library").arg(label)
+                            : (local.size() == 1 ? tr("Removed 1 song from library")
+                                                 : tr("Removed %1 songs from library").arg(local.size()));
+    emit statusMessage(msg);
+}
+
+void LibraryView::deletePermanently(const QStringList &files, const QString &label, bool isArtist, bool isAlbum)
+{
+    const QStringList local = localAudioFiles(files);
+    if (local.isEmpty())
+        return;
+
+    QString question;
+    if (isArtist) {
+        question = local.size() == 1
+                       ? tr("Permanently delete artist “%1” (1 song) from your drive?").arg(label)
+                       : tr("Permanently delete artist “%1” (%2 songs) from your drive?").arg(label).arg(local.size());
+    } else if (isAlbum) {
+        question = local.size() == 1
+                       ? tr("Permanently delete album “%1” (1 song) from your drive?").arg(label)
+                       : tr("Permanently delete album “%1” (%2 songs) from your drive?").arg(label).arg(local.size());
+    } else if (local.size() == 1) {
+        const QString name = label.isEmpty() ? QFileInfo(local.first()).fileName() : label;
+        question = tr("Permanently delete “%1” from your drive?").arg(name);
+    } else {
+        question = tr("Permanently delete %1 songs from your drive?").arg(local.size());
+    }
+
+    QMessageBox box(window());
+    box.setWindowTitle(tr("Delete Permanently"));
+    box.setIcon(QMessageBox::Warning);
+    box.setText(question);
+    box.setInformativeText(
+        local.size() == 1
+            ? tr("This permanently deletes the file from your drive and cannot be undone. Use “Remove from Library” "
+                 "to hide it without deleting the file.")
+            : tr("This permanently deletes the files from your drive and cannot be undone. Use “Remove from Library” "
+                 "to hide them without deleting the files."));
+    QPushButton *cancelBtn = box.addButton(QMessageBox::Cancel);
+    QPushButton *deleteBtn = box.addButton(tr("Delete Permanently"), QMessageBox::DestructiveRole);
+    deleteBtn->setProperty("role", "danger");
+    deleteBtn->setCursor(Qt::PointingHandCursor);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+    box.setDefaultButton(cancelBtn);
+    box.setEscapeButton(cancelBtn);
+    box.exec();
+    if (box.clickedButton() != deleteBtn)
+        return;
+
+    // Release any active playback handles and purge from the play queue before unlinking.
+    emit filesRemoved(local);
+
+    const QStringList protectedRoots = prefs().list("library/musicFolders") + prefs().list("library/videoFolders");
+    const MusicIndex::DeleteResult result = MusicIndex::deleteFilesFromDrive(local, protectedRoots);
+    if (!result.deleted.isEmpty()) {
+        for (const QString &p : result.deleted)
+            Thumbnailer::instance().forget(p);
+        musicIndex().removeTracks(result.deleted);
+        library().forgetLocations(result.deleted);
+    }
+    if (!m_openAlbum.isEmpty() && tracksFor(m_openAlbum).isEmpty())
+        closeAlbumPanel();
+    reload();
+
+    if (!result.failed.isEmpty()) {
+        if (result.failed.size() == 1) {
+            QMessageBox::warning(window(), tr("Could Not Delete Files"),
+                                 tr("Could not delete “%1”. Check file permissions and try again.")
+                                     .arg(QFileInfo(result.failed.first()).fileName()));
+        } else {
+            QStringList names;
+            for (int i = 0; i < qMin<qsizetype>(result.failed.size(), 5); ++i)
+                names << QFileInfo(result.failed.at(i)).fileName();
+            if (result.failed.size() > 5)
+                names << QStringLiteral("…");
+            QMessageBox::warning(window(), tr("Could Not Delete Files"),
+                                 tr("Could not delete %1 files:\n%2").arg(result.failed.size()).arg(names.join('\n')));
+        }
+    }
+    if (!result.deleted.isEmpty()) {
+        const QString msg = !result.failed.isEmpty()
+                                ? tr("Deleted %1 of %2 songs permanently").arg(result.deleted.size()).arg(local.size())
+                                : (!label.isEmpty()
+                                       ? tr("Deleted “%1” permanently").arg(label)
+                                       : (result.deleted.size() == 1
+                                              ? tr("Deleted 1 song permanently")
+                                              : tr("Deleted %1 songs permanently").arg(result.deleted.size())));
+        emit statusMessage(msg);
+    }
+}
+
 void LibraryView::showContextMenu(const QPoint &pos)
 {
     // At the pointer, or under a tile's ⋯ button when that opened it.
@@ -631,6 +807,13 @@ void LibraryView::showContextMenu(const QPoint &pos)
             menu.addAction(theme().icon("trash", accent), tr("Remove %1 from playlist").arg(sel.size()), this,
                            [pl = m_loc.playlist, orders] { library().removeFromPlaylist(pl, orders); });
         addEditMenu(menu, sel); // albums or artists: edit them all at once
+        QStringList removableAudio = localAudioFiles(files);
+        if (m_loc.section == Section::Music) {
+            for (const QModelIndex &i : sel)
+                if (EntryKind(i.data(KindRole).toInt()) == EntryKind::Folder)
+                    removableAudio << audioFilesInFolderRecursive(i.data(PathRole).toString());
+        }
+        addLibraryRemovalActions(menu, removableAudio, QString());
         menu.exec(menuAt);
         return;
     }
@@ -676,6 +859,8 @@ void LibraryView::showContextMenu(const QPoint &pos)
             menu.addAction(theme().icon("folder", accent), tr("Show in Folder"), this, [dir = QFileInfo(first->path).absolutePath()] {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
             });
+        if (album || artist)
+            addLibraryRemovalActions(menu, items, name, artist, album);
         menu.exec(menuAt);
         return;
     }
@@ -756,6 +941,8 @@ void LibraryView::showContextMenu(const QPoint &pos)
         menu.addAction(theme().icon("info", accent), tr("Info…"), this, [this, path] { emit infoRequested(path); });
         menu.addAction(theme().icon("external", accent), tr("Open in file manager"), this,
                        [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
+        if (m_loc.section == Section::Music)
+            addLibraryRemovalActions(menu, audioFilesInFolderRecursive(path), index.data(Qt::DisplayRole).toString());
         menu.exec(menuAt);
         return;
     }
@@ -806,6 +993,8 @@ void LibraryView::showContextMenu(const QPoint &pos)
     if (m_loc.section == Section::Network)
         menu.addAction(theme().icon("trash", accent), tr("Forget stream"), this,
                        [path] { library().removeStream(path); });
+    if (kind == EntryKind::Audio)
+        addLibraryRemovalActions(menu, {path}, index.data(Qt::DisplayRole).toString());
     menu.exec(menuAt);
 }
 

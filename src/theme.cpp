@@ -629,6 +629,21 @@ QColor Theme::onAccent() const
     return m_cachedOnAccent;
 }
 
+QColor Theme::dangerColor() const
+{
+    if (omarchyActive()) {
+        const QColor r = omarchyColor("red");
+        if (r.isValid())
+            return r;
+    }
+    return isDark() ? QColor(0xf7, 0x76, 0x8e) : QColor(0xd2, 0x0f, 0x39);
+}
+
+QColor Theme::onDanger() const
+{
+    return relativeLuminance(dangerColor()) > 0.179 ? QColor(0x16, 0x16, 0x16) : QColor(0xf5, 0xf5, 0xf5);
+}
+
 QColor Theme::volumeColor() const
 {
     return omarchyActive() ? m_omGreen : QColor(0x9c, 0xc4, 0x1e);
@@ -800,6 +815,9 @@ QPushButton[role="link"] { background: transparent; color: %dim; font-weight: 40
 QPushButton[role="link"]:hover { color: %text; }
 QPushButton[role="accent"] { background: %acc; color: %onAcc; }
 QPushButton[role="accent"]:hover { background: %accHover; }
+QPushButton[role="danger"] { background: %danger; color: %onDanger; }
+QPushButton[role="danger"]:hover { background: %dangerHover; }
+QPushButton[role="danger"]:disabled { background: %surface; color: %muted; }
 QPushButton[role="homeHeader"] { background: transparent; padding: 0; font-size: %fs16; font-weight: 400;
     color: %text; text-align: left; }
 QPushButton[role="homeHeader"]:hover { background: transparent; color: %acc; }
@@ -857,6 +875,9 @@ QWidget#Toast QLabel { color: #e6e6e6; }
         .replace("%onAcc", onAccent().name())
         .replace("%accHover", accent().lighter(112).name())
         .replace("%accFill", accFill)
-        .replace("%acc", acc);
+        .replace("%acc", acc)
+        .replace("%onDanger", onDanger().name())
+        .replace("%dangerHover", (isDark() ? dangerColor().lighter(112) : dangerColor().darker(110)).name())
+        .replace("%danger", dangerColor().name());
     return css;
 }

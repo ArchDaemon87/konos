@@ -183,6 +183,12 @@ void MusicIndex::load()
     const QJsonObject root = DataFile::readJson(indexFile());
     // Version 1 didn't store years: keep showing it, but read every file again.
     const bool stale = root.value("version").toInt() < 2;
+    m_excluded.clear();
+    for (const QJsonValue &v : root.value("excluded").toArray()) {
+        const QString p = QDir::cleanPath(v.toString());
+        if (!p.isEmpty())
+            m_excluded.insert(p);
+    }
     const QJsonArray arr = root.value("tracks").toArray();
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
@@ -198,7 +204,7 @@ void MusicIndex::load()
         t.year = o.value("y").toInt();
         t.duration = qint64(o.value("d").toDouble());
         t.mtime = stale ? -1 : qint64(o.value("m").toDouble());
-        if (!t.path.isEmpty())
+        if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
             m_tracks.insert(t.path, t);
     }
     resolveAlbumArtists();
@@ -227,7 +233,12 @@ void MusicIndex::save() const
             o.insert("d", double(t.duration));
         arr.append(o);
     }
-    DataFile::write(indexFile(), QJsonDocument(QJsonObject{{"version", 2}, {"tracks", arr}}).toJson(QJsonDocument::Compact));
+    QStringList excluded = m_excluded.values();
+    excluded.sort();
+    QJsonObject root{{"version", 2}, {"tracks", arr}};
+    if (!excluded.isEmpty())
+        root.insert("excluded", QJsonArray::fromStringList(excluded));
+    DataFile::write(indexFile(), QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
 void MusicIndex::rescan()
@@ -283,7 +294,7 @@ void MusicIndex::scanned(const QHash<QString, qint64> &files)
     m_scanning = false;
     bool dropped = false;
     for (auto it = m_tracks.begin(); it != m_tracks.end();) {
-        if (!files.contains(it.key())) {
+        if (!files.contains(it.key()) || m_excluded.contains(QDir::cleanPath(it.key()))) {
             it = m_tracks.erase(it);
             dropped = true;
         } else {
@@ -292,6 +303,8 @@ void MusicIndex::scanned(const QHash<QString, qint64> &files)
     }
     m_queue.clear();
     for (auto it = files.begin(); it != files.end(); ++it) {
+        if (m_excluded.contains(QDir::cleanPath(it.key())))
+            continue;
         const auto known = m_tracks.constFind(it.key());
         if (known == m_tracks.constEnd() || known->mtime != it.value())
             m_queue.enqueue({it.key(), it.value()});
@@ -391,16 +404,176 @@ void MusicIndex::parsed(libvlc_media_t *media)
     libvlc_media_release(media); // table ref
     libvlc_media_release(media); // retain from onParsed
 
-    const Track old = m_tracks.value(t.path);
-    m_tracks.insert(t.path, t);
-    if (old.art != t.art)
-        Thumbnailer::instance().forget(t.path);
-    m_save.start();
-    if (!m_notify.isActive())
-        m_notify.start();
+    if (!m_excluded.contains(QDir::cleanPath(t.path))) {
+        const Track old = m_tracks.value(t.path);
+        m_tracks.insert(t.path, t);
+        if (old.art != t.art)
+            Thumbnailer::instance().forget(t.path);
+        m_save.start();
+        if (!m_notify.isActive())
+            m_notify.start();
+    }
     pump();
     if (!isScanning())
         m_notify.start(50);
+}
+
+void MusicIndex::excludeTracks(const QStringList &paths)
+{
+    bool modified = false;
+    QSet<QString> drop;
+    for (const QString &p : paths) {
+        if (p.isEmpty())
+            continue;
+        const QString clean = QDir::cleanPath(p);
+        if (!m_excluded.contains(clean)) {
+            m_excluded.insert(clean);
+            modified = true;
+        }
+        drop.insert(p);
+        drop.insert(clean);
+        if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
+            modified = true;
+    }
+    if (!drop.isEmpty() && !m_queue.isEmpty()) {
+        QQueue<QPair<QString, qint64>> kept;
+        while (!m_queue.isEmpty()) {
+            const auto job = m_queue.dequeue();
+            if (!drop.contains(job.first) && !drop.contains(QDir::cleanPath(job.first)))
+                kept.enqueue(job);
+        }
+        m_queue = kept;
+    }
+    if (modified) {
+        resolveAlbumArtists();
+        save();
+        emit changed();
+    }
+}
+
+void MusicIndex::removeTracks(const QStringList &paths)
+{
+    bool modified = false;
+    QSet<QString> drop;
+    for (const QString &p : paths) {
+        if (p.isEmpty())
+            continue;
+        const QString clean = QDir::cleanPath(p);
+        drop.insert(p);
+        drop.insert(clean);
+        if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
+            modified = true;
+        if (m_excluded.remove(clean))
+            modified = true;
+    }
+    if (!drop.isEmpty() && !m_queue.isEmpty()) {
+        QQueue<QPair<QString, qint64>> kept;
+        while (!m_queue.isEmpty()) {
+            const auto job = m_queue.dequeue();
+            if (!drop.contains(job.first) && !drop.contains(QDir::cleanPath(job.first)))
+                kept.enqueue(job);
+        }
+        m_queue = kept;
+    }
+    if (modified) {
+        resolveAlbumArtists();
+        save();
+        emit changed();
+    }
+}
+
+bool MusicIndex::isExcluded(const QString &path) const
+{
+    return !m_excluded.isEmpty() && m_excluded.contains(QDir::cleanPath(path));
+}
+
+void MusicIndex::clearExcluded()
+{
+    if (m_excluded.isEmpty())
+        return;
+    m_excluded.clear();
+    save();
+    emit changed();
+    rescan();
+}
+
+MusicIndex::DeleteResult MusicIndex::deleteFilesFromDrive(const QStringList &paths, const QStringList &protectedRoots)
+{
+    DeleteResult res;
+    QSet<QString> seen;
+    QSet<QString> candidateDirs;
+    for (const QString &raw : paths) {
+        if (raw.isEmpty() || Library::isUrl(raw))
+            continue;
+        const QString path = QDir::cleanPath(raw);
+        if (seen.contains(path))
+            continue;
+        seen.insert(path);
+        const QFileInfo fi(path);
+        if (!fi.exists() && !fi.isSymLink()) {
+            res.deleted << raw;
+            continue;
+        }
+        if (QFile::remove(path)) {
+            res.deleted << raw;
+            candidateDirs.insert(fi.absolutePath());
+        } else {
+            res.failed << raw;
+        }
+    }
+
+    QSet<QString> protectedDirs;
+    QStringList allowedRoots;
+    auto addProtected = [&](const QString &r, bool allowChildren) {
+        if (r.isEmpty())
+            return;
+        const QString clean = QDir::cleanPath(r);
+        protectedDirs.insert(clean);
+        const QString canon = QFileInfo(clean).canonicalFilePath();
+        if (!canon.isEmpty())
+            protectedDirs.insert(canon);
+        if (allowChildren) {
+            allowedRoots << clean;
+            if (!canon.isEmpty() && canon != clean)
+                allowedRoots << canon;
+        }
+    };
+    addProtected(QStringLiteral("/"), false);
+    addProtected(QDir::homePath(), false);
+    for (const QString &root : protectedRoots)
+        addProtected(root, true);
+
+    auto insideAllowedRoot = [&](const QString &dir) {
+        const QString clean = QDir::cleanPath(dir);
+        const QString canon = QFileInfo(clean).canonicalFilePath();
+        if (protectedDirs.contains(clean) || (!canon.isEmpty() && protectedDirs.contains(canon)))
+            return false;
+        for (const QString &root : allowedRoots) {
+            const QString prefix = root.endsWith('/') ? root : root + '/';
+            if (clean.startsWith(prefix) || (!canon.isEmpty() && canon.startsWith(prefix)))
+                return true;
+        }
+        return false;
+    };
+
+    // Prune now-empty subdirectories strictly below a configured library root,
+    // deepest first so empty artist directories clean up after empty album ones.
+    QStringList dirs = candidateDirs.values();
+    std::sort(dirs.begin(), dirs.end(), [](const QString &a, const QString &b) { return a.size() > b.size(); });
+    for (QString dir : dirs) {
+        while (!dir.isEmpty() && insideAllowedRoot(dir)) {
+            QDir d(dir);
+            if (!d.exists())
+                break;
+            if (!d.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty())
+                break;
+            const QString parent = QFileInfo(dir).absolutePath();
+            if (parent == dir || !QDir().rmdir(dir))
+                break;
+            dir = parent;
+        }
+    }
+    return res;
 }
 
 const MusicIndex::Track *MusicIndex::track(const QString &path) const

@@ -423,6 +423,45 @@ void MainWindow::buildUi()
             if (!folders.contains(dir))
                 prefs().set(key, folders << dir);
         });
+        connect(lv, &LibraryView::filesRemoved, this, [this](const QStringList &paths) {
+            if (paths.isEmpty())
+                return;
+            QSet<QString> drop;
+            for (const QString &p : paths) {
+                drop.insert(p);
+                drop.insert(QDir::cleanPath(p));
+            }
+            auto matches = [&drop](const QString &p) { return !p.isEmpty() && (drop.contains(p) || drop.contains(QDir::cleanPath(p))); };
+            bool stopCurrent = matches(m_current) || matches(m_player->location());
+            bool queueChanged = false;
+            for (int i = int(m_queue.size()) - 1; i >= 0; --i) {
+                if (!matches(m_queue.at(i)))
+                    continue;
+                m_queue.removeAt(i);
+                queueChanged = true;
+                if (i < m_index)
+                    --m_index;
+                else if (i == m_index)
+                    stopCurrent = true;
+            }
+            if (queueChanged)
+                m_shuffleHistory.clear();
+            if (stopCurrent) {
+                m_index = -1;
+                m_current.clear();
+                m_player->stop();
+                m_library->setNowPlaying({});
+                m_side->setNowPlaying({});
+            }
+            if (queueChanged || stopCurrent)
+                updateQueueViews();
+        });
+        connect(lv, &LibraryView::statusMessage, this, [this](const QString &text) {
+            if (text.isEmpty() || !m_updateToast)
+                return;
+            m_updateToast->raise();
+            m_updateToast->showAt(Toast::Bottom, text, {}, {}, 3000);
+        });
     }
     connect(m_side, &LibraryView::popOutRequested, this, [this] {
         showLibrary(m_side->section());

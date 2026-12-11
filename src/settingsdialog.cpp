@@ -4,6 +4,7 @@
 #include "filedialogs.h"
 #include "fxpanels.h"
 #include "library.h"
+#include "musicindex.h"
 #include "opensubtitles.h"
 #include "player.h"
 #include "prefs.h"
@@ -342,6 +343,8 @@ void SettingsOverlay::open(Page page)
 
 void SettingsOverlay::setPage(int page)
 {
+    if (page == Library)
+        musicIndex().ensureScanned();
     if (page == Extensions && !m_extensionsLoaded) {
         m_extensionsLoaded = true;
         // Filled lazily: enumerating modules spins up a temporary libVLC instance.
@@ -1014,6 +1017,21 @@ QWidget *SettingsOverlay::pageLibrary()
     v->addSpacing(8);
     v->addWidget(note(tr("Folders are browsed live; nothing is imported or copied. Thumbnails are generated with "
                          "ffmpegthumbnailer or ffmpeg when installed.")));
+
+    auto *restoreRemoved = new QPushButton;
+    restoreRemoved->setCursor(Qt::PointingHandCursor);
+    restoreRemoved->setFixedHeight(36);
+    auto syncRemoved = [restoreRemoved] {
+        const int n = musicIndex().excludedCount();
+        restoreRemoved->setEnabled(n > 0);
+        restoreRemoved->setText(n == 0 ? tr("None") : n == 1 ? tr("Restore 1 song") : tr("Restore %1 songs").arg(n));
+    };
+    syncRemoved();
+    connect(&musicIndex(), &MusicIndex::changed, restoreRemoved, syncRemoved);
+    connect(restoreRemoved, &QPushButton::clicked, this, [] { musicIndex().clearExcluded(); });
+    v->addSpacing(8);
+    v->addWidget(settingRow(tr("Removed from library"), restoreRemoved,
+                            tr("Songs hidden with “Remove from Library” stay on your drive and can be restored anytime.")));
 
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Artwork sources")));

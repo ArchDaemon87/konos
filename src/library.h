@@ -47,6 +47,9 @@ public:
     void removeRecent(const QString &location);
     void removeRecents(const QStringList &locations);
     void clearRecent();
+    // Drops removed or deleted media from recent history, positions, playlists,
+    // pins, and favorites.
+    void forgetLocations(const QStringList &locations);
 
     // Resume position (ms) and progress ratio for a location.
     qint64 resumeTime(const QString &location) const;

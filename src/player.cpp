@@ -982,11 +982,12 @@ void Player::setVisualizer(const QString &mode)
         const QUrl url(m_location);
         const bool isUrl = Library::isUrl(m_location);
         const bool audioMedia = Library::isAudioFile(isUrl ? url.path() : m_location) ||
-                                (m_visualActive && !Disc::isDiscLocation(m_location));
+                                (!hasVideo() && !Disc::isDiscLocation(m_location));
         m_visualActive = !m_visualizer.isEmpty() && audioMedia;
     } else {
         m_visualActive = false;
     }
+    emit visualizerChanged();
 }
 
 QList<Player::AudioDevice> Player::audioDevices() const

@@ -212,6 +212,7 @@ signals:
     void frameReady();
     void rendererChanged(const QString &name);
     void stateChanged(Player::State state);
+    void visualizerChanged();
     void timeChanged(qint64 ms);
     void seeked(qint64 ms);
     void lengthChanged(qint64 ms);

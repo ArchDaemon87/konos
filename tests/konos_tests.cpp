@@ -12,6 +12,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "audiospectrum.h"
 #include "collation.h"
 #include "datafile.h"
 #include "drives.h"
@@ -241,6 +242,7 @@ private slots:
     void videosDropdownDefaultsAndViews();
     void deleteFilesFromDriveSafelyCleansEmptySubdirs();
     void musicExclusionAndLibraryForget();
+    void nativeSpectrumFftSeparatesFrequencies();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1052,6 +1054,52 @@ void KonosTests::musicExclusionAndLibraryForget()
     const QColor danger = theme().dangerColor();
     QVERIFY(danger.isValid());
     QVERIFY(danger.red() > danger.green());
+}
+
+void KonosTests::nativeSpectrumFftSeparatesFrequencies()
+{
+    constexpr int N = AudioSpectrum::kFftSize;
+    constexpr int sr = AudioSpectrum::kSampleRate;
+    constexpr int bands = AudioSpectrum::kBandCount;
+
+    // Silence yields all zeros.
+    QVector<float> silence(N, 0.0f);
+    const QVector<float> silentBands = AudioSpectrum::computeBands(silence.constData(), N, sr, bands);
+    QCOMPARE(silentBands.size(), bands);
+    for (float v : silentBands)
+        QCOMPARE(v, 0.0f);
+
+    // Pure 220 Hz tone peaks in a lower band than a pure 4000 Hz tone.
+    auto sine = [](float freq) {
+        QVector<float> buf(N);
+        for (int i = 0; i < N; ++i)
+            buf[i] = 0.5f * std::sin(2.0f * 3.14159265f * freq * float(i) / float(sr));
+        return buf;
+    };
+    const auto lowBuf = sine(220.0f);
+    const auto highBuf = sine(4000.0f);
+    const auto lowBands = AudioSpectrum::computeBands(lowBuf.constData(), N, sr, bands);
+    const auto highBands = AudioSpectrum::computeBands(highBuf.constData(), N, sr, bands);
+
+    auto peakIndex = [](const QVector<float> &v) {
+        int best = 0;
+        for (int i = 1; i < v.size(); ++i)
+            if (v[i] > v[best])
+                best = i;
+        return best;
+    };
+    const int lowIdx = peakIndex(lowBands);
+    const int highIdx = peakIndex(highBands);
+    QVERIFY(lowBands[lowIdx] > 0.5f);
+    QVERIFY(highBands[highIdx] > 0.5f);
+    QVERIFY(lowIdx < highIdx);
+    // 220 Hz sits in the lower half; 4000 Hz sits in the upper half of 32..15500 Hz log bands.
+    QVERIFY(lowIdx > 5 && lowIdx < bands / 2);
+    QVERIFY(highIdx > bands / 2 && highIdx < bands - 2);
+
+    // Inactive spectrum stays at zero and step() reports no animation needed.
+    AudioSpectrum spec;
+    QVERIFY(!spec.step(1.0f / 60.0f));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

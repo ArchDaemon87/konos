@@ -129,11 +129,13 @@ public:
     // Subtitle position: pixels up from the bottom of the picture (applies live).
     void setSubtitleMargin(int px);
     // Audio-only media: a picture to show instead of the cover ("spectrum",
-    // "scope", "spectrometer", "vuMeter" or "goom"); empty for none. Applies
-    // from the next item opened.
-    void setVisualizer(const QString &mode) { m_visualizer = mode; }
+    // "scope", "spectrometer", "vuMeter" or "goom"); empty for none.
+    // "spectrum" is rendered natively at 60 FPS via FFT without restarting libVLC.
+    void setVisualizer(const QString &mode);
     QString visualizer() const { return m_visualizer; }
     bool visualizerActive() const { return m_visualActive; }
+    bool nativeVisualizerActive() const { return m_visualActive && m_visualizer == QLatin1String("spectrum"); }
+    bool vlcVisualizerActive() const { return m_visualActive && m_visualizer != QLatin1String("spectrum"); }
 
     int stereoMode() const;
     void setStereoMode(int mode);

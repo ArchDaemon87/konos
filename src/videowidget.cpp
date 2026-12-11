@@ -1,4 +1,5 @@
 #include "videowidget.h"
+#include "audiospectrum.h"
 #include "effects.h"
 #include "player.h"
 #include "prefs.h"
@@ -32,6 +33,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     });
     connect(player, &Player::mediaChanged, this, [this] {
         loadArtwork();
+        updateSpectrumTimer();
         update();
     });
     connect(player, &Player::stateChanged, this, qOverload<>(&QWidget::update));
@@ -46,6 +48,14 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(m_vinylTimer, &QTimer::timeout, this, &VideoWidget::stepVinyl);
     connect(player, &Player::stateChanged, this, &VideoWidget::updateVinylTimer);
     connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateVinylTimer);
+
+    m_spectrum = new AudioSpectrum(this);
+    m_spectrumTimer = new QTimer(this);
+    m_spectrumTimer->setTimerType(Qt::PreciseTimer);
+    m_spectrumTimer->setInterval(16); // ~60 FPS
+    connect(m_spectrumTimer, &QTimer::timeout, this, &VideoWidget::stepSpectrum);
+    connect(player, &Player::stateChanged, this, &VideoWidget::updateSpectrumTimer);
+    connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateSpectrumTimer);
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
         if (g == Effects::Crop)
             update();
@@ -55,6 +65,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
             updateVinylTimer();
             update();
         } else if (key == "audio/visualizer") {
+            updateSpectrumTimer();
             update();
         }
     });
@@ -64,11 +75,14 @@ void VideoWidget::showEvent(QShowEvent *e)
 {
     QOpenGLWidget::showEvent(e);
     updateVinylTimer();
+    updateSpectrumTimer();
 }
 
 void VideoWidget::hideEvent(QHideEvent *e)
 {
     m_vinylTimer->stop();
+    m_spectrumTimer->stop();
+    m_spectrum->setActive(false);
     QOpenGLWidget::hideEvent(e);
 }
 
@@ -506,10 +520,13 @@ void VideoWidget::paintGL()
 
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    if (m_player->hasMedia() && m_player->state() != Player::Error)
+    if (m_player->hasMedia() && m_player->state() != Player::Error) {
+        if (m_spectrumVisible)
+            paintSpectrum(p);
         paintAudio(p);
-    else
+    } else {
         paintIdle(p);
+    }
 }
 
 void VideoWidget::paintAudio(QPainter &p)
@@ -704,6 +721,104 @@ void VideoWidget::paintIdle(QPainter &p)
                              ? tr("This media couldn't be played.")
                              : tr("Drop media here, or press Ctrl+O to open a file");
     p.drawText(QRectF(0, logo.bottom() + 28, width(), 24), Qt::AlignCenter, text);
+}
+
+void VideoWidget::updateSpectrumTimer()
+{
+    const bool want = isVisible() && m_player->nativeVisualizerActive() && m_player->isPlaying();
+    m_spectrum->setActive(want);
+    if (want) {
+        m_spectrumVisible = true;
+        if (!m_spectrumTimer->isActive()) {
+            m_spectrumStep = 0;
+            m_spectrumTimer->start();
+        }
+    } else if (m_spectrumVisible && !m_spectrumTimer->isActive()) {
+        // Let the bars glide smoothly down to zero before stopping.
+        m_spectrumStep = 0;
+        m_spectrumTimer->start();
+    }
+}
+
+void VideoWidget::stepSpectrum()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const float dt = m_spectrumStep > 0 ? qBound(0.004f, float(now - m_spectrumStep) / 1000.0f, 0.1f) : (1.0f / 60.0f);
+    m_spectrumStep = now;
+    const bool alive = m_spectrum->step(dt);
+    m_spectrumVisible = m_spectrum->isActive() || alive;
+    update();
+    if (!m_spectrumVisible)
+        m_spectrumTimer->stop();
+}
+
+void VideoWidget::paintSpectrum(QPainter &p) const
+{
+    const QVector<float> &bars = m_spectrum->bars();
+    const QVector<float> &peaks = m_spectrum->peaks();
+    const int n = int(bars.size());
+    if (n <= 0 || width() <= 0 || height() <= 0)
+        return;
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const qreal marginX = 8.0;
+    const qreal usableW = qMax(1.0, width() - 2.0 * marginX);
+    const qreal slotW = usableW / n;
+    const qreal gap = qBound(2.0, slotW * 0.24, 6.0);
+    const qreal barW = qMax(2.0, slotW - gap);
+    const qreal maxH = qMin(height() * 0.42, 340.0);
+    const qreal bottom = height();
+    const qreal radius = qMin(barW * 0.42, 4.0);
+
+    const QColor base = theme().accent();
+    QColor top = theme().omarchyColor("magenta");
+    if (!top.isValid() || top == base)
+        top = theme().omarchyColor("cyan");
+    if (!top.isValid() || top == base)
+        top = base.lighter(125);
+    QColor baseGrad = base;
+    baseGrad.setAlpha(225);
+    QColor midGrad = mixColor(base, top, 0.45);
+    midGrad.setAlpha(245);
+    QColor topGrad = top;
+    topGrad.setAlpha(255);
+
+    QLinearGradient grad(0.0, bottom, 0.0, bottom - maxH);
+    grad.setColorAt(0.0, baseGrad);
+    grad.setColorAt(0.55, midGrad);
+    grad.setColorAt(1.0, topGrad);
+
+    QColor peakColor = theme().pal().text;
+    peakColor.setAlpha(225);
+
+    p.setPen(Qt::NoPen);
+    for (int i = 0; i < n; ++i) {
+        const qreal x = marginX + i * slotW + gap * 0.5;
+        const qreal h = qBound(0.0, qreal(bars[i]), 1.0) * maxH;
+        if (h > 1.0) {
+            const qreal y = bottom - h;
+            const qreal r = qMin(radius, h * 0.5);
+            QPainterPath path;
+            path.moveTo(x, bottom);
+            path.lineTo(x, y + r);
+            path.quadTo(x, y, x + r, y);
+            path.lineTo(x + barW - r, y);
+            path.quadTo(x + barW, y, x + barW, y + r);
+            path.lineTo(x + barW, bottom);
+            path.closeSubpath();
+            p.fillPath(path, grad);
+        }
+        const qreal pk = qBound(0.0, qreal(peaks[i]), 1.0) * maxH;
+        if (pk > 2.5) {
+            const qreal capH = 3.0;
+            const qreal capY = bottom - pk - capH - 2.0;
+            p.setBrush(peakColor);
+            p.drawRoundedRect(QRectF(x, capY, barW, capH), 1.5, 1.5);
+        }
+    }
+    p.restore();
 }
 
 // ---------------------------------------------------------------------------

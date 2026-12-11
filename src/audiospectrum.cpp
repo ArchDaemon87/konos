@@ -1,0 +1,462 @@
+#include "audiospectrum.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#ifdef KONOS_HAS_PULSE
+#include <pulse/pulseaudio.h>
+#endif
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+
+// Iterative in-place radix-2 Cooley-Tukey FFT. n must be a power of two.
+void fftRadix2(float *re, float *im, int n)
+{
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1)
+            j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const float ang = -2.0f * kPi / float(len);
+        const float wlenRe = std::cos(ang);
+        const float wlenIm = std::sin(ang);
+        const int half = len >> 1;
+        for (int i = 0; i < n; i += len) {
+            float wRe = 1.0f;
+            float wIm = 0.0f;
+            for (int j = 0; j < half; ++j) {
+                const float uRe = re[i + j];
+                const float uIm = im[i + j];
+                const float vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+                const float vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+                re[i + j] = uRe + vRe;
+                im[i + j] = uIm + vIm;
+                re[i + j + half] = uRe - vRe;
+                im[i + j + half] = uIm - vIm;
+                const float nextRe = wRe * wlenRe - wIm * wlenIm;
+                wIm = wRe * wlenIm + wIm * wlenRe;
+                wRe = nextRe;
+            }
+        }
+    }
+}
+
+} // namespace
+
+#ifdef KONOS_HAS_PULSE
+struct AudioSpectrum::Capture {
+    AudioSpectrum *owner = nullptr;
+    pa_threaded_mainloop *ml = nullptr;
+    pa_context *ctx = nullptr;
+    pa_stream *stream = nullptr;
+    uint32_t monitoredIdx = PA_INVALID_INDEX;
+    bool usingFallback = false;
+    uint32_t foundIdx = PA_INVALID_INDEX;
+    bool foundUncorked = false;
+    QByteArray pidStr;
+
+    void closeStream()
+    {
+        if (!stream)
+            return;
+        pa_stream_set_read_callback(stream, nullptr, nullptr);
+        pa_stream_set_state_callback(stream, nullptr, nullptr);
+        pa_stream_disconnect(stream);
+        pa_stream_unref(stream);
+        stream = nullptr;
+        monitoredIdx = PA_INVALID_INDEX;
+        usingFallback = false;
+    }
+
+    static void onRead(pa_stream *s, size_t nbytes, void *userdata)
+    {
+        auto *cap = static_cast<Capture *>(userdata);
+        const void *data = nullptr;
+        size_t len = nbytes;
+        while (pa_stream_peek(s, &data, &len) >= 0 && len > 0) {
+            if (data) {
+                const int samples = int(len / sizeof(float));
+                if (samples > 0)
+                    cap->owner->pushSamples(static_cast<const float *>(data), samples);
+            }
+            pa_stream_drop(s);
+            len = 0;
+        }
+    }
+
+    static void onStreamState(pa_stream *s, void *userdata)
+    {
+        auto *cap = static_cast<Capture *>(userdata);
+        const pa_stream_state_t st = pa_stream_get_state(s);
+        if (st == PA_STREAM_FAILED && s == cap->stream) {
+            const bool wasMonitored = !cap->usingFallback;
+            cap->closeStream();
+            if (wasMonitored && cap->ctx && pa_context_get_state(cap->ctx) == PA_CONTEXT_READY)
+                cap->openStream(PA_INVALID_INDEX); // fall back to default monitor
+        }
+    }
+
+    void openStream(uint32_t sinkInputIdx)
+    {
+        if (!ctx || pa_context_get_state(ctx) != PA_CONTEXT_READY)
+            return;
+        if (stream && ((sinkInputIdx != PA_INVALID_INDEX && !usingFallback && monitoredIdx == sinkInputIdx) ||
+                       (sinkInputIdx == PA_INVALID_INDEX && usingFallback)))
+            return;
+        closeStream();
+
+        pa_sample_spec ss{};
+        ss.format = PA_SAMPLE_FLOAT32LE;
+        ss.rate = AudioSpectrum::kSampleRate;
+        ss.channels = 1;
+
+        pa_proplist *props = pa_proplist_new();
+        pa_proplist_sets(props, PA_PROP_APPLICATION_NAME, "Konos");
+        pa_proplist_sets(props, PA_PROP_MEDIA_ROLE, "analysis");
+        stream = pa_stream_new_with_proplist(ctx, "Visualizer", &ss, nullptr, props);
+        pa_proplist_free(props);
+        if (!stream)
+            return;
+
+        pa_stream_set_read_callback(stream, onRead, this);
+        pa_stream_set_state_callback(stream, onStreamState, this);
+
+        pa_buffer_attr attr{};
+        attr.maxlength = UINT32_MAX;
+        attr.tlength = UINT32_MAX;
+        attr.prebuf = UINT32_MAX;
+        attr.minreq = UINT32_MAX;
+        attr.fragsize = 512 * sizeof(float); // ~11.6 ms low-latency chunks
+
+        const auto flags = pa_stream_flags_t(PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND);
+        if (sinkInputIdx != PA_INVALID_INDEX && pa_stream_set_monitor_stream(stream, sinkInputIdx) == 0) {
+            monitoredIdx = sinkInputIdx;
+            usingFallback = false;
+            if (pa_stream_connect_record(stream, nullptr, &attr, flags) != 0) {
+                closeStream();
+                openStream(PA_INVALID_INDEX);
+            }
+        } else {
+            monitoredIdx = PA_INVALID_INDEX;
+            usingFallback = true;
+            if (pa_stream_connect_record(stream, "@DEFAULT_MONITOR@", &attr, flags) != 0)
+                closeStream();
+        }
+    }
+
+    static void onSinkInputInfo(pa_context *, const pa_sink_input_info *info, int eol, void *userdata)
+    {
+        auto *cap = static_cast<Capture *>(userdata);
+        if (eol < 0)
+            return;
+        if (eol > 0) {
+            if (cap->foundIdx != PA_INVALID_INDEX)
+                cap->openStream(cap->foundIdx);
+            else if (!cap->stream)
+                cap->openStream(PA_INVALID_INDEX);
+            return;
+        }
+        if (!info || !info->proplist)
+            return;
+        const char *pid = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
+        if (pid && cap->pidStr == pid) {
+            const bool uncorked = !info->corked;
+            if (cap->foundIdx == PA_INVALID_INDEX || (uncorked && !cap->foundUncorked)) {
+                cap->foundIdx = info->index;
+                cap->foundUncorked = uncorked;
+            }
+        }
+    }
+
+    void querySinkInputs()
+    {
+        if (!ctx || pa_context_get_state(ctx) != PA_CONTEXT_READY)
+            return;
+        foundIdx = PA_INVALID_INDEX;
+        foundUncorked = false;
+        if (pa_operation *op = pa_context_get_sink_input_info_list(ctx, onSinkInputInfo, this))
+            pa_operation_unref(op);
+    }
+
+    static void onSubscribe(pa_context *, pa_subscription_event_type_t t, uint32_t idx, void *userdata)
+    {
+        auto *cap = static_cast<Capture *>(userdata);
+        const auto facility = t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+        const auto kind = t & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
+        if (facility == PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
+            if (kind == PA_SUBSCRIPTION_EVENT_REMOVE && idx == cap->monitoredIdx) {
+                cap->closeStream();
+                cap->querySinkInputs();
+            } else if (kind == PA_SUBSCRIPTION_EVENT_NEW || kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+                cap->querySinkInputs();
+            }
+        }
+    }
+
+    static void onContextState(pa_context *c, void *userdata)
+    {
+        auto *cap = static_cast<Capture *>(userdata);
+        if (pa_context_get_state(c) == PA_CONTEXT_READY) {
+            pa_context_set_subscribe_callback(c, onSubscribe, cap);
+            if (pa_operation *op = pa_context_subscribe(c, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr))
+                pa_operation_unref(op);
+            cap->querySinkInputs();
+        }
+    }
+};
+#else
+struct AudioSpectrum::Capture {};
+#endif
+
+AudioSpectrum::AudioSpectrum(QObject *parent)
+    : QObject(parent),
+      m_bars(kBandCount, 0.0f),
+      m_peaks(kBandCount, 0.0f),
+      m_peakHold(kBandCount, 0.0f),
+      m_peakVel(kBandCount, 0.0f)
+{
+}
+
+AudioSpectrum::~AudioSpectrum()
+{
+    stopCapture();
+}
+
+void AudioSpectrum::setActive(bool active)
+{
+    if (m_active == active)
+        return;
+    m_active = active;
+    if (active)
+        startCapture();
+    else
+        stopCapture();
+}
+
+void AudioSpectrum::startCapture()
+{
+#ifdef KONOS_HAS_PULSE
+    if (m_capture)
+        return;
+    auto *cap = new Capture;
+    cap->owner = this;
+    cap->pidStr = QByteArray::number(QCoreApplication::applicationPid());
+    cap->ml = pa_threaded_mainloop_new();
+    if (!cap->ml) {
+        delete cap;
+        return;
+    }
+    pa_mainloop_api *api = pa_threaded_mainloop_get_api(cap->ml);
+    cap->ctx = pa_context_new(api, "Konos");
+    if (!cap->ctx) {
+        pa_threaded_mainloop_free(cap->ml);
+        delete cap;
+        return;
+    }
+    pa_context_set_state_callback(cap->ctx, Capture::onContextState, cap);
+    if (pa_context_connect(cap->ctx, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0 ||
+        pa_threaded_mainloop_start(cap->ml) < 0) {
+        pa_context_set_state_callback(cap->ctx, nullptr, nullptr);
+        pa_context_unref(cap->ctx);
+        pa_threaded_mainloop_free(cap->ml);
+        delete cap;
+        return;
+    }
+    m_capture = cap;
+#endif
+}
+
+void AudioSpectrum::stopCapture()
+{
+#ifdef KONOS_HAS_PULSE
+    if (!m_capture)
+        return;
+    Capture *cap = m_capture;
+    m_capture = nullptr;
+    pa_threaded_mainloop_lock(cap->ml);
+    cap->closeStream();
+    if (cap->ctx) {
+        pa_context_set_subscribe_callback(cap->ctx, nullptr, nullptr);
+        pa_context_set_state_callback(cap->ctx, nullptr, nullptr);
+        pa_context_disconnect(cap->ctx);
+        pa_context_unref(cap->ctx);
+        cap->ctx = nullptr;
+    }
+    pa_threaded_mainloop_unlock(cap->ml);
+    pa_threaded_mainloop_stop(cap->ml);
+    pa_threaded_mainloop_free(cap->ml);
+    delete cap;
+#endif
+}
+
+void AudioSpectrum::pushSamples(const float *samples, int count)
+{
+    if (!samples || count <= 0)
+        return;
+    QMutexLocker lock(&m_ringMutex);
+    if (count >= kFftSize) {
+        std::memcpy(m_ring.data(), samples + (count - kFftSize), size_t(kFftSize) * sizeof(float));
+        m_ringPos = 0;
+    } else {
+        const int first = qMin(count, kFftSize - m_ringPos);
+        std::memcpy(m_ring.data() + m_ringPos, samples, size_t(first) * sizeof(float));
+        if (count > first)
+            std::memcpy(m_ring.data(), samples + first, size_t(count - first) * sizeof(float));
+        m_ringPos = (m_ringPos + count) % kFftSize;
+    }
+    m_lastAudioMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
+}
+
+QVector<float> AudioSpectrum::computeBands(const float *samples, int count, int sampleRate, int bandCount)
+{
+    QVector<float> bands(qMax(1, bandCount), 0.0f);
+    if (!samples || count < 64 || sampleRate <= 0 || bandCount <= 0)
+        return bands;
+
+    // Largest power of two <= count (capped at kFftSize).
+    int n = 64;
+    while ((n << 1) <= count && (n << 1) <= kFftSize)
+        n <<= 1;
+
+    std::array<float, kFftSize> re{};
+    std::array<float, kFftSize> im{};
+    const float invDenom = 1.0f / float(n - 1);
+    const float *src = samples + (count - n);
+    float energy = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float w = 0.5f * (1.0f - std::cos(2.0f * kPi * float(i) * invDenom));
+        const float s = src[i] * w;
+        re[i] = s;
+        energy += s * s;
+    }
+    if (energy < 1e-10f)
+        return bands;
+
+    fftRadix2(re.data(), im.data(), n);
+
+    const int half = n / 2;
+    const float binHz = float(sampleRate) / float(n);
+    const float fMin = 32.0f;
+    const float fMax = qMin(15500.0f, float(sampleRate) * 0.45f);
+    const float logRatio = std::log(fMax / fMin);
+    const float norm = 2.0f / float(n); // compensate FFT length + Hann window (~0.5)
+
+    for (int b = 0; b < bandCount; ++b) {
+        const float t0 = float(b) / float(bandCount);
+        const float t1 = float(b + 1) / float(bandCount);
+        const float f0 = fMin * std::exp(logRatio * t0);
+        const float f1 = fMin * std::exp(logRatio * t1);
+
+        const float fb0 = f0 / binHz;
+        const float fb1 = f1 / binHz;
+        int bin0 = qBound(1, int(std::floor(fb0)), half - 1);
+        int bin1 = qBound(bin0, int(std::ceil(fb1)), half - 1);
+
+        float mag = 0.0f;
+        if (bin0 == bin1) {
+            // Interpolate smoothly across narrow low-frequency bins.
+            const float center = qBound(1.0f, 0.5f * (fb0 + fb1), float(half - 1));
+            const int i0 = int(std::floor(center));
+            const int i1 = qMin(i0 + 1, half - 1);
+            const float frac = center - float(i0);
+            const float m0 = std::hypot(re[i0], im[i0]) * norm;
+            const float m1 = std::hypot(re[i1], im[i1]) * norm;
+            mag = m0 + (m1 - m0) * frac;
+        } else {
+            float sumSq = 0.0f;
+            float peak = 0.0f;
+            for (int k = bin0; k <= bin1; ++k) {
+                const float m = std::hypot(re[k], im[k]) * norm;
+                sumSq += m * m;
+                peak = qMax(peak, m);
+            }
+            const float rms = std::sqrt(sumSq / float(bin1 - bin0 + 1));
+            mag = 0.65f * rms + 0.35f * peak;
+        }
+
+        // Gentle treble lift + perceptual log compression so bass and cymbals both read clearly.
+        const float tilt = 1.0f + 2.2f * std::pow(t0, 1.35f);
+        bands[b] = std::log1p(mag * tilt * 22.0f);
+    }
+    return bands;
+}
+
+bool AudioSpectrum::step(float dt)
+{
+    dt = qBound(0.001f, dt, 0.1f);
+    QVector<float> target(kBandCount, 0.0f);
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool fresh = m_active && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
+    if (fresh) {
+        std::array<float, kFftSize> linear{};
+        {
+            QMutexLocker lock(&m_ringMutex);
+            const int tail = kFftSize - m_ringPos;
+            std::memcpy(linear.data(), m_ring.data() + m_ringPos, size_t(tail) * sizeof(float));
+            if (m_ringPos > 0)
+                std::memcpy(linear.data() + tail, m_ring.data(), size_t(m_ringPos) * sizeof(float));
+        }
+
+        const QVector<float> raw = computeBands(linear.data(), kFftSize, kSampleRate, kBandCount);
+        float frameMax = 0.0f;
+        for (float v : raw)
+            frameMax = qMax(frameMax, v);
+
+        if (frameMax > 0.015f) {
+            // Smooth automatic gain control: quick to avoid clipping, slow to relax on quiet passages.
+            if (frameMax > m_agcPeak)
+                m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-dt / 0.08f));
+            else
+                m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-dt / 1.8f));
+            const float scale = 1.0f / qMax(0.28f, m_agcPeak * 1.08f);
+            for (int i = 0; i < kBandCount; ++i) {
+                const float prev = i > 0 ? raw[i - 1] : raw[i];
+                const float next = i + 1 < kBandCount ? raw[i + 1] : raw[i];
+                const float smoothed = 0.15f * prev + 0.70f * raw[i] + 0.15f * next;
+                target[i] = qBound(0.0f, smoothed * scale, 1.0f);
+            }
+        }
+    }
+
+    const float attackAlpha = 1.0f - std::exp(-dt / 0.020f);
+    const float decayAlpha = 1.0f - std::exp(-dt / 0.115f);
+    bool anyVisible = false;
+
+    for (int i = 0; i < kBandCount; ++i) {
+        const float t = target[i];
+        float &b = m_bars[i];
+        b += (t - b) * (t > b ? attackAlpha : decayAlpha);
+        if (b < 0.002f)
+            b = 0.0f;
+
+        float &pk = m_peaks[i];
+        if (b >= pk) {
+            pk = b;
+            m_peakHold[i] = 0.22f;
+            m_peakVel[i] = 0.0f;
+        } else if (m_peakHold[i] > 0.0f) {
+            m_peakHold[i] -= dt;
+        } else {
+            m_peakVel[i] += 2.6f * dt;
+            pk = qMax(b, pk - m_peakVel[i] * dt);
+            if (pk < 0.002f)
+                pk = 0.0f;
+        }
+        if (b > 0.0f || pk > 0.0f)
+            anyVisible = true;
+    }
+    return anyVisible;
+}

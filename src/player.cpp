@@ -611,12 +611,14 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     // Adaptive streams (YouTube-style, DASH/HLS): the quality to pick.
     if (const int res = prefs().integer("video/streamResolution"); res > 0 && isUrl && !url.isLocalFile())
         libvlc_media_add_option(m_media, QString(":preferred-resolution=%1").arg(res).toUtf8().constData());
-    // Audio-only files: a visualization takes the place of the cover. The
-    // audio output belongs to the player (not the media), so these are set
-    // on the player, and cleared for everything else.
-    m_visualActive = !m_visualizer.isEmpty() && Library::isAudioFile(isUrl ? url.path() : location);
-    VlcVars::setString(m_mp, "audio-visual", m_visualActive ? (m_visualizer == "goom" ? "goom" : "visual") : "");
-    VlcVars::setString(m_mp, "effect-list", m_visualActive && m_visualizer != "goom" ? m_visualizer : "spectrum");
+    // Audio-only files: a visualization accompanies the cover. "spectrum" is
+    // rendered natively at 60 FPS via FFT; the other presets use libVLC's
+    // audio-visual plugins.
+    const bool audioMedia = Library::isAudioFile(isUrl ? url.path() : location);
+    m_visualActive = !m_visualizer.isEmpty() && audioMedia;
+    const bool useVlcVis = vlcVisualizerActive();
+    VlcVars::setString(m_mp, "audio-visual", useVlcVis ? (m_visualizer == "goom" ? "goom" : "visual") : "");
+    VlcVars::setString(m_mp, "effect-list", useVlcVis && m_visualizer != "goom" ? m_visualizer : "spectrum");
     for (const QString &slave : m_slaves) // "audio:" marks extra audio tracks
         if (slave.startsWith("audio:"))
             libvlc_media_slaves_add(m_media, libvlc_media_slave_type_audio, 4, slave.mid(6).toUtf8().constData());
@@ -971,6 +973,20 @@ void Player::setSubtitleMargin(int px)
     for (void *v : vouts)
         VlcVars::setInt(v, "sub-margin", px);
     VlcVars::release(vouts);
+}
+
+void Player::setVisualizer(const QString &mode)
+{
+    m_visualizer = mode;
+    if (hasMedia() && !m_location.isEmpty()) {
+        const QUrl url(m_location);
+        const bool isUrl = Library::isUrl(m_location);
+        const bool audioMedia = Library::isAudioFile(isUrl ? url.path() : m_location) ||
+                                (m_visualActive && !Disc::isDiscLocation(m_location));
+        m_visualActive = !m_visualizer.isEmpty() && audioMedia;
+    } else {
+        m_visualActive = false;
+    }
 }
 
 QList<Player::AudioDevice> Player::audioDevices() const
@@ -1478,8 +1494,9 @@ void Player::applyAll()
         // The output outlives items: switch its visualization per item.
         // Setting "audio-visual" on it rebuilds its filters (and the
         // visualization's picture output).
-        const QString module = !m_visualActive ? QString("none") : m_visualizer == "goom" ? QString("goom") : QString("visual");
-        if (m_visualActive && m_visualizer != "goom")
+        const bool useVlcVis = vlcVisualizerActive();
+        const QString module = !useVlcVis ? QString("none") : m_visualizer == "goom" ? QString("goom") : QString("visual");
+        if (useVlcVis && m_visualizer != "goom")
             VlcVars::setString(a, "effect-list", m_visualizer);
         if (VlcVars::getString(a, "audio-visual") != module)
             VlcVars::setString(a, "audio-visual", module);

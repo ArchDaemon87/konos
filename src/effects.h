@@ -43,30 +43,13 @@ struct EffectsData {
 
     bool normalize = false;
 
-    // Image adjust
+    // Image adjust (applied in the OpenGL video shader, keeping VA-API HW decode active)
     float hue = 0.0f;        // -180..180
     float brightness = 1.0f; // 0..2
     float contrast = 1.0f;   // 0..2
     float saturation = 1.0f; // 0..3
     float gamma = 1.0f;      // 0.01..10
     float sharpen = 0.0f;    // 0..2, 0 = off
-    int debandRadius = 0;    // 0 = off, 4..32
-    float grain = 0.0f;      // 0..10, 0 = off
-
-    // Colour effects
-    bool extractEnabled = false;
-    QColor extractColor = QColor(0xff, 0, 0);
-    bool thresholdEnabled = false;
-    QColor thresholdColor = QColor(0xff, 0, 0);
-    int thresholdSaturation = 20; // 0..255
-    int thresholdSimilarity = 15; // 0..255
-    bool negate = false;
-    bool posterize = false;
-    bool gradient = false;
-    int gradientMode = 0; // 0 gradient, 1 edge, 2 hough
-    bool gradientColor = false;
-    bool gradientCartoon = false;
-    int sepia = 0; // 0..255, 0 = off
 
     // Crop in source pixels
     int cropTop = 0, cropBottom = 0, cropLeft = 0, cropRight = 0;
@@ -90,7 +73,7 @@ struct EffectsData {
 class Effects : public QObject {
     Q_OBJECT
 public:
-    enum Group { Equalizer, AudioFilters, VideoAdjust, VideoFilters, Crop, SubtitleStyle };
+    enum Group { Equalizer, AudioFilters, VideoAdjust, Crop, SubtitleStyle };
     Q_ENUM(Group)
 
     static Effects &instance();

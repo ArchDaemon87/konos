@@ -1100,6 +1100,16 @@ void KonosTests::nativeSpectrumFftSeparatesFrequencies()
     // Inactive spectrum stays at zero and step() reports no animation needed.
     AudioSpectrum spec;
     QVERIFY(!spec.step(1.0f / 60.0f));
+    QCOMPARE(spec.waveform().size(), AudioSpectrum::kWavePoints);
+
+    // Legacy VLC visualizer names normalize cleanly onto native 60 FPS modes.
+    QCOMPARE(AudioSpectrum::normalizeMode(""), QString());
+    QCOMPARE(AudioSpectrum::normalizeMode("spectrum"), QString("spectrum"));
+    QCOMPARE(AudioSpectrum::normalizeMode("mirror"), QString("mirror"));
+    QCOMPARE(AudioSpectrum::normalizeMode("wave"), QString("wave"));
+    QCOMPARE(AudioSpectrum::normalizeMode("scope"), QString("wave"));
+    QCOMPARE(AudioSpectrum::normalizeMode("goom"), QString("spectrum"));
+    QCOMPARE(AudioSpectrum::normalizeMode("spectrometer"), QString("spectrum"));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

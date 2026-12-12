@@ -82,23 +82,6 @@ void Effects::resetGroup(Group group)
         m_data.saturation = defaults.saturation;
         m_data.gamma = defaults.gamma;
         m_data.sharpen = defaults.sharpen;
-        m_data.debandRadius = defaults.debandRadius;
-        m_data.grain = defaults.grain;
-        break;
-    case VideoFilters:
-        m_data.extractEnabled = false;
-        m_data.extractColor = defaults.extractColor;
-        m_data.thresholdEnabled = false;
-        m_data.thresholdColor = defaults.thresholdColor;
-        m_data.thresholdSaturation = defaults.thresholdSaturation;
-        m_data.thresholdSimilarity = defaults.thresholdSimilarity;
-        m_data.negate = false;
-        m_data.posterize = false;
-        m_data.gradient = false;
-        m_data.gradientMode = defaults.gradientMode;
-        m_data.gradientColor = defaults.gradientColor;
-        m_data.gradientCartoon = defaults.gradientCartoon;
-        m_data.sepia = 0;
         break;
     case Crop:
         m_data.cropTop = m_data.cropBottom = m_data.cropLeft = m_data.cropRight = 0;
@@ -162,11 +145,8 @@ void Effects::applyEqPreset(int index)
     X(spatialEnabled); X(spatialMode); X(reverbSize); X(reverbWidth); X(reverbWet); X(reverbDry);         \
     X(reverbDamp); X(widenEnabled); X(widenDelay); X(widenFeedback); X(widenCrossfeed); X(widenDry);      \
     X(normalize); X(hue); X(brightness); X(contrast); X(saturation); X(gamma); X(sharpen);               \
-    X(debandRadius); X(grain); X(extractEnabled); X(extractColor); X(thresholdEnabled);                  \
-    X(thresholdColor); X(thresholdSaturation); X(thresholdSimilarity); X(negate); X(posterize);          \
-    X(gradient); X(gradientMode); X(gradientColor); X(gradientCartoon); X(sepia); X(cropTop);            \
-    X(cropBottom); X(cropLeft); X(cropRight); X(cropLinkVertical); X(cropLinkHorizontal); X(subFont);    \
-    X(subColor); X(subOutline); X(subSize); X(subSizePixels); X(subOutlineThickness);                   \
+    X(cropTop); X(cropBottom); X(cropLeft); X(cropRight); X(cropLinkVertical); X(cropLinkHorizontal);    \
+    X(subFont); X(subColor); X(subOutline); X(subSize); X(subSizePixels); X(subOutlineThickness);        \
     X(subBackgroundOpacity); X(subMargin); X(subEmbeddedStyle)
 
 void Effects::load()

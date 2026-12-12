@@ -17,6 +17,11 @@ public:
     static constexpr int kFftSize = 2048;
     static constexpr int kSampleRate = 44100;
     static constexpr int kBandCount = 64;
+    static constexpr int kWavePoints = 192;
+
+    // Maps legacy VLC visualizer names onto the native 60 FPS modes
+    // ("", "spectrum", "mirror", "wave").
+    static QString normalizeMode(const QString &mode);
 
     explicit AudioSpectrum(QObject *parent = nullptr);
     ~AudioSpectrum() override;
@@ -32,6 +37,7 @@ public:
 
     const QVector<float> &bars() const { return m_bars; }
     const QVector<float> &peaks() const { return m_peaks; }
+    const QVector<float> &waveform() const { return m_wave; }
 
     // Pure FFT + Hann window + logarithmic frequency band mapping.
     // Returns bandCount non-negative magnitudes (before AGC/smoothing).
@@ -48,7 +54,9 @@ private:
     QVector<float> m_peaks;
     QVector<float> m_peakHold;
     QVector<float> m_peakVel;
+    QVector<float> m_wave;
     float m_agcPeak = 0.5f;
+    float m_wavePeak = 0.25f;
 
     mutable QMutex m_ringMutex;
     std::array<float, kFftSize> m_ring{};

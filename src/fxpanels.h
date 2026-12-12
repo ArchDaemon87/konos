@@ -15,6 +15,5 @@ QWidget *reverb(QWidget *parent);
 QWidget *stereoWiden(QWidget *parent);
 QWidget *imageAdjust(QWidget *parent);
 QWidget *crop(QWidget *parent);
-QWidget *colorEffects(QWidget *parent);
 
 } // namespace FxPanels

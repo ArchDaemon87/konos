@@ -128,14 +128,11 @@ public:
 
     // Subtitle position: pixels up from the bottom of the picture (applies live).
     void setSubtitleMargin(int px);
-    // Audio-only media: a picture to show instead of the cover ("spectrum",
-    // "scope", "spectrometer", "vuMeter" or "goom"); empty for none.
-    // "spectrum" is rendered natively at 60 FPS via FFT without restarting libVLC.
+    // Audio-only media: native 60 FPS visualizer mode ("spectrum", "mirror",
+    // "wave"); empty for none. Applies live without restarting libVLC.
     void setVisualizer(const QString &mode);
     QString visualizer() const { return m_visualizer; }
     bool visualizerActive() const { return m_visualActive; }
-    bool nativeVisualizerActive() const { return m_visualActive && m_visualizer == QLatin1String("spectrum"); }
-    bool vlcVisualizerActive() const { return m_visualActive && m_visualizer != QLatin1String("spectrum"); }
 
     int stereoMode() const;
     void setStereoMode(int mode);
@@ -241,7 +238,6 @@ private:
     void readMeta();
     void applyEffects(Effects::Group group);
     void applyAudioEffects(void *target, bool setChain);
-    void applyVideoEffects(void *target, bool setChain);
     void applySubtitleStyle(void *target);
     void applySubtitleFilter(void *target);
     void applyAll();
@@ -249,7 +245,6 @@ private:
     QString audioChain() const;
     bool needsSoftwareDecoding() const;
     void checkOverlayDecoding();
-    QString videoChain() const;
 
     static void handleEvent(const libvlc_event_t *event, void *opaque);
     static unsigned vmemSetup(void **opaque, char *chroma, unsigned *width, unsigned *height,

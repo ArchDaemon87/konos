@@ -61,7 +61,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         update();
     });
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
-        if (g == Effects::Crop)
+        if (g == Effects::Crop || g == Effects::VideoAdjust)
             update();
     });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
@@ -157,8 +157,10 @@ void main()
     gl_Position = vec4(position, 0.0, 1.0);
 })";
 
-// Limited-range YUV to RGB. Textures are as wide as the buffer pitch, so the
-// horizontal coordinate is scaled into the visible part (x) and clamped (y).
+// Limited-range YUV to RGB with optional HDR tone-mapping and GPU image
+// adjustments (sharpen, brightness, contrast, saturation, hue, gamma).
+// Textures are as wide as the buffer pitch, so the horizontal coordinate is
+// scaled into the visible part (x) and clamped (y).
 static const char *fragmentShader = R"(
 #ifdef GL_ES
 precision mediump float;
@@ -169,12 +171,11 @@ uniform sampler2D planeU;
 uniform sampler2D planeV;
 uniform vec2 scaleY;
 uniform vec2 scaleC;
-uniform vec4 coef; // r = v, g = u, g = v, b = u
-uniform float hdr;  // 1: the picture is PQ / BT.2020, tone-map it to SDR
-uniform float visMode; // 0: normal video, 1: bar/wave visualizer, 2: Goom
-uniform vec3 visBase;  // active theme accent (bottom of bars)
-uniform vec3 visTop;   // active theme secondary accent (upper bars)
-uniform vec3 visPeak;  // active theme foreground (peak caps)
+uniform vec4 coef;   // r = v, g = u, g = v, b = u
+uniform float hdr;   // 1: the picture is PQ / BT.2020, tone-map it to SDR
+uniform vec4 adj1;   // brightness, contrast, saturation, gamma
+uniform vec2 adj2;   // hueRadians, sharpen
+uniform vec2 texelY; // 1 pixel step in Y texture coordinates
 vec3 pqToLinear(vec3 e)
 {
     vec3 p = pow(clamp(e, 1e-6, 1.0), vec3(1.0 / 78.84375));
@@ -182,32 +183,20 @@ vec3 pqToLinear(vec3 e)
 }
 void main()
 {
-    float y = texture2D(planeY, vec2(min(uv.x * scaleY.x, scaleY.y), uv.y)).r;
+    vec2 yuv = vec2(min(uv.x * scaleY.x, scaleY.y), uv.y);
+    float y = texture2D(planeY, yuv).r;
+    if (adj2.y > 0.001) {
+        float n = texture2D(planeY, vec2(min(yuv.x + texelY.x, scaleY.y), yuv.y)).r
+                + texture2D(planeY, vec2(max(yuv.x - texelY.x, 0.0), yuv.y)).r
+                + texture2D(planeY, vec2(yuv.x, min(yuv.y + texelY.y, 1.0))).r
+                + texture2D(planeY, vec2(yuv.x, max(yuv.y - texelY.y, 0.0))).r;
+        y = clamp(y + (y - 0.25 * n) * adj2.y * 1.6, 0.0, 1.0);
+    }
     vec2 c = vec2(min(uv.x * scaleC.x, scaleC.y), uv.y);
     float u = texture2D(planeU, c).r - 0.5;
     float v = texture2D(planeV, c).r - 0.5;
     y = 1.164383 * (y - 0.062745);
     vec3 rgb = clamp(vec3(y + coef.x * v, y - coef.y * u - coef.z * v, y + coef.w * u), 0.0, 1.0);
-    if (visMode > 0.5) {
-        float peak = max(rgb.r, max(rgb.g, rgb.b));
-        float alpha = smoothstep(0.05, 0.16, peak);
-        if (alpha < 0.01)
-            discard;
-        float h = clamp(1.0 - uv.y, 0.0, 1.0);
-        float warmth = clamp((rgb.r - rgb.g * 0.65) * 1.4, 0.0, 1.0);
-        vec3 col;
-        if (visMode < 1.5) {
-            float grad = clamp(h * 1.75 + warmth * 0.45, 0.0, 1.0);
-            col = mix(visBase, visTop, grad);
-            float isCap = smoothstep(0.65, 0.92, rgb.r) * smoothstep(0.55, 0.85, rgb.g);
-            col = mix(col, visPeak, isCap * 0.55);
-        } else {
-            col = mix(visBase, visTop, clamp(rgb.r * 0.6 + rgb.b * 0.4, 0.0, 1.0)) * (0.45 + 0.55 * peak);
-            alpha *= 0.85;
-        }
-        gl_FragColor = vec4(col, alpha);
-        return;
-    }
     if (hdr > 0.5) {
         // PQ to light (1.0 = 203 nit reference white), BT.2020 to BT.709
         // primaries, then a soft roll-off for highlights up to ~1000 nits.
@@ -218,6 +207,20 @@ void main()
         l = l * (1.0 + l / (white * white)) / (1.0 + l);
         rgb = pow(l, vec3(1.0 / 2.2));
     }
+    rgb = ((rgb - 0.5) * adj1.y + 0.5) * adj1.x;
+    if (abs(adj1.z - 1.0) > 0.001) {
+        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = mix(vec3(luma), rgb, adj1.z);
+    }
+    if (abs(adj2.x) > 0.001) {
+        float cs = cos(adj2.x);
+        float sn = sin(adj2.x);
+        vec3 k = vec3(0.57735027);
+        rgb = rgb * cs + cross(k, rgb) * sn + k * dot(k, rgb) * (1.0 - cs);
+    }
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (abs(adj1.w - 1.0) > 0.001)
+        rgb = pow(rgb, vec3(1.0 / max(adj1.w, 0.01)));
     gl_FragColor = vec4(rgb, 1.0);
 })";
 
@@ -243,10 +246,9 @@ void VideoWidget::initializeGL()
     m_locScaleC = m_program->uniformLocation("scaleC");
     m_locCoef = m_program->uniformLocation("coef");
     m_locHdr = m_program->uniformLocation("hdr");
-    m_locVisMode = m_program->uniformLocation("visMode");
-    m_locVisBase = m_program->uniformLocation("visBase");
-    m_locVisTop = m_program->uniformLocation("visTop");
-    m_locVisPeak = m_program->uniformLocation("visPeak");
+    m_locAdj1 = m_program->uniformLocation("adj1");
+    m_locAdj2 = m_program->uniformLocation("adj2");
+    m_locTexelY = m_program->uniformLocation("texelY");
     m_program->release();
 
     m_vbo.create();
@@ -315,26 +317,20 @@ bool VideoWidget::paintVideo()
             m_uploaded = f.serial;
         }
 
-        const bool isVis = m_player->visualizerActive();
         const qreal w = width(), h = height();
-        // Visualizers span the full width of the stage flush with the bottom
-        // control bar (no black letterbox square); normal video honours aspect/crop.
-        GLfloat l = -1.0f, r = 1.0f, t = 1.0f, b = -1.0f;
-        GLfloat texcoord[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
-        if (!isVis) {
-            const QRectF src = sourceRect(f.displaySize);
-            const QRectF target = videoRect(orientedSize(src.size()));
-            l = GLfloat(2 * target.left() / w - 1);
-            r = GLfloat(2 * target.right() / w - 1);
-            t = GLfloat(1 - 2 * target.top() / h);
-            b = GLfloat(1 - 2 * target.bottom() / h);
-            // Each screen corner (top-left, top-right, bottom-left, bottom-right)
-            // samples the source corner that rotation and flips bring there.
-            for (int i = 0; i < 4; ++i) {
-                const QPointF s = sourceCorner(QPointF(i % 2, i / 2));
-                texcoord[2 * i] = GLfloat((src.left() + s.x() * src.width()) / f.displaySize.width());
-                texcoord[2 * i + 1] = GLfloat((src.top() + s.y() * src.height()) / f.displaySize.height());
-            }
+        const QRectF src = sourceRect(f.displaySize);
+        const QRectF target = videoRect(orientedSize(src.size()));
+        const GLfloat l = GLfloat(2 * target.left() / w - 1);
+        const GLfloat r = GLfloat(2 * target.right() / w - 1);
+        const GLfloat t = GLfloat(1 - 2 * target.top() / h);
+        const GLfloat b = GLfloat(1 - 2 * target.bottom() / h);
+        GLfloat texcoord[8];
+        // Each screen corner (top-left, top-right, bottom-left, bottom-right)
+        // samples the source corner that rotation and flips bring there.
+        for (int i = 0; i < 4; ++i) {
+            const QPointF s = sourceCorner(QPointF(i % 2, i / 2));
+            texcoord[2 * i] = GLfloat((src.left() + s.x() * src.width()) / f.displaySize.width());
+            texcoord[2 * i + 1] = GLfloat((src.top() + s.y() * src.height()) / f.displaySize.height());
         }
 
         const GLfloat verts[16] = {
@@ -351,30 +347,19 @@ bool VideoWidget::paintVideo()
         }
         glActiveTexture(GL_TEXTURE0);
         const float wy = float(f.size.width()), wc = float(f.size.width() / 2);
+        const float hy = float(qMax(1, f.size.height()));
         m_program->setUniformValue(m_locScaleY, wy / f.pitches[0], (wy - 0.5f) / f.pitches[0]);
         m_program->setUniformValue(m_locScaleC, wc / f.pitches[1], (wc - 0.5f) / f.pitches[1]);
-        m_program->setUniformValue(m_locHdr, (!isVis && m_hdr) ? 1.0f : 0.0f);
-        if (isVis) {
-            const float mode = m_player->visualizer() == "goom" ? 2.0f : 1.0f;
-            const QColor base = theme().accent();
-            QColor top = theme().omarchyColor("magenta");
-            if (!top.isValid() || top == base)
-                top = theme().omarchyColor("cyan");
-            if (!top.isValid() || top == base)
-                top = base.lighter(125);
-            const QColor peak = theme().pal().text;
-            m_program->setUniformValue(m_locVisMode, mode);
-            m_program->setUniformValue(m_locVisBase, float(base.redF()), float(base.greenF()), float(base.blueF()));
-            m_program->setUniformValue(m_locVisTop, float(top.redF()), float(top.greenF()), float(top.blueF()));
-            m_program->setUniformValue(m_locVisPeak, float(peak.redF()), float(peak.greenF()), float(peak.blueF()));
-        } else {
-            m_program->setUniformValue(m_locVisMode, 0.0f);
-        }
+        m_program->setUniformValue(m_locHdr, m_hdr ? 1.0f : 0.0f);
+        const EffectsData &ed = fx().data();
+        m_program->setUniformValue(m_locAdj1, ed.brightness, ed.contrast, ed.saturation, ed.gamma);
+        m_program->setUniformValue(m_locAdj2, ed.hue * (3.14159265f / 180.0f), ed.sharpen);
+        m_program->setUniformValue(m_locTexelY, 1.0f / float(qMax(1, f.pitches[0])), 1.0f / hy);
         if (f.bt709)
             m_program->setUniformValue(m_locCoef, 1.792741f, 0.213249f, 0.532909f, 2.112402f);
         else
             m_program->setUniformValue(m_locCoef, 1.596027f, 0.391762f, 0.812968f, 2.017232f);
-        if (!isVis && m_hdr) // BT.2020 non-constant luminance
+        if (m_hdr) // BT.2020 non-constant luminance
             m_program->setUniformValue(m_locCoef, 1.678674f, 0.187326f, 0.650424f, 2.141772f);
         m_vbo.bind();
         m_vbo.write(0, verts, int(sizeof(verts)));
@@ -382,12 +367,7 @@ bool VideoWidget::paintVideo()
         m_program->enableAttributeArray(1);
         m_program->setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * int(sizeof(GLfloat)));
         m_program->setAttributeBuffer(1, GL_FLOAT, 2 * int(sizeof(GLfloat)), 2, 4 * int(sizeof(GLfloat)));
-        if (isVis) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else {
-            glDisable(GL_BLEND);
-        }
+        glDisable(GL_BLEND);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         m_program->disableAttributeArray(0);
         m_program->disableAttributeArray(1);
@@ -509,17 +489,8 @@ void VideoWidget::paintGL()
     glClearColor(GLfloat(bg.redF()), GLfloat(bg.greenF()), GLfloat(bg.blueF()), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     m_titleRect = m_artistRect = m_albumRect = m_visRect = m_vinylRect = QRectF();
-    if (paintVideo()) {
-        if (isVis) {
-            // Bars rise transparently off the bottom bar behind the album art and toggles.
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glEnable(GL_BLEND);
-            QPainter p(this);
-            p.setRenderHint(QPainter::SmoothPixmapTransform);
-            paintAudio(p);
-        }
+    if (paintVideo())
         return;
-    }
 
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -684,7 +655,7 @@ void VideoWidget::paintMusicToggles(QPainter &p, qreal topY, bool overlayCorner)
 void VideoWidget::toggleVisualizer()
 {
     if (prefs().string("audio/visualizer").isEmpty()) {
-        const QString saved = prefs().string("audio/visualizerMode");
+        const QString saved = AudioSpectrum::normalizeMode(prefs().string("audio/visualizerMode"));
         prefs().set("audio/visualizer", saved.isEmpty() ? QStringLiteral("spectrum") : saved);
     } else {
         prefs().set("audio/visualizer", QString());
@@ -694,13 +665,11 @@ void VideoWidget::toggleVisualizer()
 void VideoWidget::showVisualizerMenu(const QPoint &globalPos)
 {
     QMenu menu(this);
-    const QString current = prefs().string("audio/visualizer");
+    const QString current = AudioSpectrum::normalizeMode(prefs().string("audio/visualizer"));
     for (const auto &[label, mode] : QList<QPair<QString, QString>>{{tr("Off (Cover Art)"), ""},
                                                                     {tr("Spectrum"), "spectrum"},
-                                                                    {tr("Oscilloscope"), "scope"},
-                                                                    {tr("Spectrometer"), "spectrometer"},
-                                                                    {tr("VU Meter"), "vuMeter"},
-                                                                    {tr("Goom"), "goom"}}) {
+                                                                    {tr("Mirror"), "mirror"},
+                                                                    {tr("Oscilloscope"), "wave"}}) {
         QAction *a = menu.addAction(label, this, [mode] { prefs().set("audio/visualizer", mode); });
         a->setCheckable(true);
         a->setChecked(current == mode);
@@ -728,7 +697,7 @@ void VideoWidget::paintIdle(QPainter &p)
 
 void VideoWidget::updateSpectrumTimer()
 {
-    const bool want = isVisible() && m_player->nativeVisualizerActive() && m_player->isPlaying();
+    const bool want = isVisible() && m_player->visualizerActive() && m_player->isPlaying();
     m_spectrum->setActive(want);
     if (want) {
         m_spectrumVisible = true;
@@ -757,33 +726,132 @@ void VideoWidget::stepSpectrum()
 
 void VideoWidget::paintSpectrum(QPainter &p) const
 {
-    const QVector<float> &bars = m_spectrum->bars();
-    const QVector<float> &peaks = m_spectrum->peaks();
-    const int n = int(bars.size());
-    if (n <= 0 || width() <= 0 || height() <= 0)
+    if (width() <= 0 || height() <= 0)
         return;
 
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    const qreal marginX = 8.0;
-    const qreal usableW = qMax(1.0, width() - 2.0 * marginX);
-    const qreal slotW = usableW / n;
-    const qreal gap = qBound(2.0, slotW * 0.24, 6.0);
-    const qreal barW = qMax(2.0, slotW - gap);
-    const qreal maxH = qMin(height() * 0.42, 340.0);
-    const qreal bottom = height();
-    const qreal radius = qMin(barW * 0.42, 4.0);
-
+    const QString mode = AudioSpectrum::normalizeMode(m_player->visualizer());
     const QColor base = theme().accent();
     QColor top = theme().omarchyColor("magenta");
     if (!top.isValid() || top == base)
         top = theme().omarchyColor("cyan");
     if (!top.isValid() || top == base)
         top = base.lighter(125);
+    const QColor mid = mixColor(base, top, 0.45);
+    QColor peakColor = theme().pal().text;
+    peakColor.setAlpha(225);
+
+    const qreal marginX = 8.0;
+    const qreal usableW = qMax(1.0, width() - 2.0 * marginX);
+    const qreal bottom = height();
+
+    if (mode == QLatin1String("wave")) {
+        const QVector<float> &wave = m_spectrum->waveform();
+        const int n = int(wave.size());
+        if (n >= 2) {
+            const qreal amp = qMin(height() * 0.16, 120.0);
+            const qreal centerY = bottom - amp - 18.0;
+            const qreal stepX = usableW / (n - 1);
+            QPainterPath strokePath;
+            for (int i = 0; i < n; ++i) {
+                const qreal x = marginX + i * stepX;
+                const qreal y = centerY - qBound(-1.0, qreal(wave[i]), 1.0) * amp;
+                if (i == 0) {
+                    strokePath.moveTo(x, y);
+                } else {
+                    const qreal px = marginX + (i - 1) * stepX;
+                    const qreal py = centerY - qBound(-1.0, qreal(wave[i - 1]), 1.0) * amp;
+                    const qreal cx = 0.5 * (px + x);
+                    strokePath.quadTo(px, py, cx, 0.5 * (py + y));
+                }
+            }
+            const qreal lastX = marginX + (n - 1) * stepX;
+            const qreal lastY = centerY - qBound(-1.0, qreal(wave.last()), 1.0) * amp;
+            strokePath.lineTo(lastX, lastY);
+
+            QPainterPath fillPath = strokePath;
+            fillPath.lineTo(lastX, bottom);
+            fillPath.lineTo(marginX, bottom);
+            fillPath.closeSubpath();
+
+            QLinearGradient fillGrad(0.0, centerY - amp, 0.0, bottom);
+            QColor fTop = top;
+            fTop.setAlpha(105);
+            QColor fMid = base;
+            fMid.setAlpha(55);
+            QColor fBot = base;
+            fBot.setAlpha(8);
+            fillGrad.setColorAt(0.0, fTop);
+            fillGrad.setColorAt(0.55, fMid);
+            fillGrad.setColorAt(1.0, fBot);
+            p.fillPath(fillPath, fillGrad);
+
+            QLinearGradient lineGrad(marginX, 0.0, marginX + usableW, 0.0);
+            lineGrad.setColorAt(0.0, base);
+            lineGrad.setColorAt(0.5, mid);
+            lineGrad.setColorAt(1.0, top);
+            QPen glowPen(QBrush(lineGrad), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            p.setOpacity(0.28);
+            p.strokePath(strokePath, glowPen);
+            p.setOpacity(1.0);
+            QPen mainPen(QBrush(lineGrad), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            p.strokePath(strokePath, mainPen);
+        }
+        p.restore();
+        return;
+    }
+
+    const QVector<float> &bars = m_spectrum->bars();
+    const QVector<float> &peaks = m_spectrum->peaks();
+    const int n = int(bars.size());
+    if (n <= 0) {
+        p.restore();
+        return;
+    }
+
+    const qreal slotW = usableW / n;
+    const qreal gap = qBound(2.0, slotW * 0.24, 6.0);
+    const qreal barW = qMax(2.0, slotW - gap);
+    const qreal radius = qMin(barW * 0.42, 4.0);
+
+    if (mode == QLatin1String("mirror")) {
+        const qreal halfMax = qMin(height() * 0.18, 140.0);
+        const qreal midY = bottom - halfMax - 12.0;
+        QLinearGradient grad(0.0, midY - halfMax, 0.0, midY + halfMax);
+        QColor edge = top;
+        edge.setAlpha(245);
+        QColor center = base;
+        center.setAlpha(215);
+        grad.setColorAt(0.0, edge);
+        grad.setColorAt(0.5, center);
+        grad.setColorAt(1.0, edge);
+        p.setPen(Qt::NoPen);
+        for (int i = 0; i < n; ++i) {
+            const qreal x = marginX + i * slotW + gap * 0.5;
+            const qreal hh = qBound(0.0, qreal(bars[i]), 1.0) * halfMax;
+            if (hh > 1.0) {
+                const qreal r = qMin(radius, hh);
+                p.setBrush(grad);
+                p.drawRoundedRect(QRectF(x, midY - hh, barW, hh * 2.0), r, r);
+            }
+            const qreal pk = qBound(0.0, qreal(peaks[i]), 1.0) * halfMax;
+            if (pk > 2.5) {
+                p.setBrush(peakColor);
+                p.drawRoundedRect(QRectF(x, midY - pk - 5.0, barW, 2.5), 1.25, 1.25);
+                p.drawRoundedRect(QRectF(x, midY + pk + 2.5, barW, 2.5), 1.25, 1.25);
+            }
+        }
+        p.restore();
+        return;
+    }
+
+    // Default: "spectrum" bars rising flush off the bottom playback bar.
+    const qreal maxH = qMin(height() * 0.42, 340.0);
     QColor baseGrad = base;
     baseGrad.setAlpha(225);
-    QColor midGrad = mixColor(base, top, 0.45);
+    QColor midGrad = mid;
     midGrad.setAlpha(245);
     QColor topGrad = top;
     topGrad.setAlpha(255);
@@ -792,9 +860,6 @@ void VideoWidget::paintSpectrum(QPainter &p) const
     grad.setColorAt(0.0, baseGrad);
     grad.setColorAt(0.55, midGrad);
     grad.setColorAt(1.0, topGrad);
-
-    QColor peakColor = theme().pal().text;
-    peakColor.setAlpha(225);
 
     p.setPen(Qt::NoPen);
     for (int i = 0; i < n; ++i) {

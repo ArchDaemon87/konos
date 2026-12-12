@@ -186,11 +186,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
             const QString mode = prefs().string(key);
             if (!mode.isEmpty())
                 prefs().set("audio/visualizerMode", mode);
-            const bool wasVlcVis = m_player->vlcVisualizerActive();
             m_player->setVisualizer(mode);
-            const bool needVlcVis = m_player->vlcVisualizerActive();
-            if (m_player->hasMedia() && (wasVlcVis || needVlcVis))
-                m_player->restart();
         }
         if (key == "playback/subTimeline" || key == "playback/metadata") {
             if (key == "playback/metadata" && prefs().flag(key))

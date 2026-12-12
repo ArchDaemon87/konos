@@ -1,36 +1,25 @@
 #include "datafile.h"
-#include "player.h"
 #include "durations.h"
 #include "library.h"
 #include "musicindex.h"
 #include "taglibopen.h"
 
 #include <QCoreApplication>
-#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
 #include <QThreadPool>
-#include <taglib/audioproperties.h>
-#include <taglib/fileref.h>
-#include <vlc/vlc.h>
+
+extern "C" {
+#include <libavformat/avformat.h>
+}
 
 namespace {
 QString storeFile()
 {
     return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/durations.json";
-}
-
-void onParsed(const libvlc_event_t *event, void *opaque)
-{
-    if (event->u.media_parsed_changed.new_status == 0)
-        return;
-    auto *media = static_cast<libvlc_media_t *>(event->p_obj);
-    libvlc_media_retain(media);
-    QMetaObject::invokeMethod(static_cast<Durations *>(opaque), "onParsedQueued", Qt::QueuedConnection,
-                              Q_ARG(void *, media));
 }
 } // namespace
 
@@ -67,10 +56,30 @@ Durations::Durations()
     }
 }
 
-QString Durations::key(const QString &location) const
+qint64 Durations::probeDurationMs(const QString &path)
 {
-    const QFileInfo fi(location);
-    return location + '\n' + QString::number(fi.lastModified().toSecsSinceEpoch());
+    if (path.isEmpty())
+        return -1;
+    if (Library::isAudioFile(path)) {
+        TagLib::FileRef ref = openTagLibFile(path, true);
+        if (!ref.isNull() && ref.audioProperties()) {
+            const qint64 ms = qint64(ref.audioProperties()->lengthInMilliseconds());
+            if (ms > 0)
+                return ms;
+        }
+    }
+    AVFormatContext *fmt = nullptr;
+    const QByteArray encoded = QFile::encodeName(path);
+    if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
+        return -1;
+    qint64 ms = -1;
+    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        ms = fmt->duration / (AV_TIME_BASE / 1000);
+    } else if (avformat_find_stream_info(fmt, nullptr) >= 0 && fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        ms = fmt->duration / (AV_TIME_BASE / 1000);
+    }
+    avformat_close_input(&fmt);
+    return ms;
 }
 
 qint64 Durations::duration(const QString &location)
@@ -93,72 +102,24 @@ qint64 Durations::duration(const QString &location)
 
 void Durations::pump()
 {
-    while (m_parsing.size() < 2 && !m_queue.isEmpty()) {
+    while (m_inFlight < 4 && !m_queue.isEmpty()) {
         const QString path = m_queue.dequeue();
-        if (Library::isAudioFile(path)) {
-            QThreadPool::globalInstance()->start([this, path] {
-                TagLib::FileRef ref = openTagLibFile(path, true);
-                const qint64 ms = (!ref.isNull() && ref.audioProperties())
-                                      ? qint64(ref.audioProperties()->lengthInMilliseconds())
-                                      : -1;
-                const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
-                QMetaObject::invokeMethod(this, [this, path, ms, mtime] {
-                    m_queued.remove(path);
-                    if (ms >= 0) {
-                        m_byPath.insert(path, {mtime, ms});
-                        m_saveTimer.start();
-                    }
-                    emit ready(path);
-                    pump();
-                }, Qt::QueuedConnection);
-            });
-            continue;
-        }
-        if (!m_vlc) {
-            m_vlc = Player::parserInstance();
-            if (!m_vlc) {
-                m_queue.clear();
-                return;
-            }
-        }
-        libvlc_media_t *media = libvlc_media_new_path(m_vlc, QFile::encodeName(path).constData());
-        if (!media) {
-            m_queued.remove(path);
-            continue;
-        }
-        m_parsing.insert(media, path);
-        libvlc_event_attach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-        if (libvlc_media_parse_with_options(media, libvlc_media_parse_local, 8000) != 0) {
-            libvlc_event_detach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-            m_parsing.remove(media);
-            m_queued.remove(path);
-            libvlc_media_release(media);
-        }
+        ++m_inFlight;
+        QThreadPool::globalInstance()->start([this, path] {
+            const qint64 ms = probeDurationMs(path);
+            const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
+            QMetaObject::invokeMethod(this, [this, path, ms, mtime] {
+                --m_inFlight;
+                m_queued.remove(path);
+                if (ms >= 0) {
+                    m_byPath.insert(path, {mtime, ms});
+                    m_saveTimer.start();
+                }
+                emit ready(path);
+                pump();
+            }, Qt::QueuedConnection);
+        });
     }
-}
-
-void Durations::onParsedQueued(void *p)
-{
-    auto *media = static_cast<libvlc_media_t *>(p);
-    const auto it = m_parsing.find(media);
-    if (it == m_parsing.end()) {
-        libvlc_media_release(media); // release the retain from onParsed
-        return; // already handled
-    }
-    const QString path = it.value();
-    m_parsing.erase(it);
-    libvlc_event_detach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-    const qint64 ms = libvlc_media_get_duration(media);
-    libvlc_media_release(media); // table ref
-    libvlc_media_release(media); // retain from onParsed
-    m_queued.remove(path);
-    if (ms >= 0) {
-        const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
-        m_byPath.insert(path, {mtime, ms});
-        m_saveTimer.start();
-    }
-    emit ready(path);
-    pump();
 }
 
 void Durations::save()

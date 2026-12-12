@@ -1585,27 +1585,13 @@ void Player::applyAll()
         libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
 }
 
-libvlc_instance_t *Player::parserInstance()
-{
-    static libvlc_instance_t *vlc = [] {
-        const char *args[] = {"--quiet", "--no-lua", "--no-video", "--no-audio"};
-        return libvlc_new(int(std::size(args)), args);
-    }();
-    return vlc;
-}
-
 QList<QPair<QString, QString>> Player::filterModules(bool audio)
 {
     QList<QPair<QString, QString>> out;
-    libvlc_instance_t *vlc = parserInstance();
-    if (!vlc)
-        return out;
-    libvlc_module_description_t *list = audio ? libvlc_audio_filter_list_get(vlc) : libvlc_video_filter_list_get(vlc);
-    for (auto *m = list; m; m = m->p_next)
-        out.append({QString::fromUtf8(m->psz_shortname ? m->psz_shortname : m->psz_name),
-                    QString::fromUtf8(m->psz_longname ? m->psz_longname : "")});
-    if (list)
-        libvlc_module_description_list_release(list);
+    const QString cap = audio ? QStringLiteral("audio filter") : QStringLiteral("video filter");
+    for (const VlcVars::Module &m : VlcVars::modules())
+        if (m.capability == cap)
+            out.append({m.name.isEmpty() ? m.object : m.name, m.longName});
     return out;
 }
 

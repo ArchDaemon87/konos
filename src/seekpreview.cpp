@@ -1,109 +1,232 @@
 #include "seekpreview.h"
 #include "theme.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QMutex>
 #include <QPainter>
 #include <QPainterPath>
-#include <QThreadPool>
+#include <QThread>
 #include <QUrl>
-#include <atomic>
-#include <cstring>
-#include <new>
-#include <vlc/vlc.h>
+#include <QWaitCondition>
 
-// One hidden player for one file. Lives until stopped in the background;
-// libVLC's video callbacks get a pointer to it.
-struct SeekPreviewer::Session {
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
+}
+
+struct SeekPreviewer::Worker : public QThread {
     SeekPreviewer *owner = nullptr;
-    int id = 0;
-    QString location;
-    QSize size;
-    unsigned pitch = 0;
-    QMutex bufMutex;
-    uchar *buffers[2]{nullptr, nullptr};
-    int lockedIdx = -1;
-    int readyIdx = 0;
-    libvlc_media_player_t *mp = nullptr;
-    std::atomic<int> wantedRequest{0}; // >0: deliver next decoded frame for this request id
+    QMutex mutex;
+    QWaitCondition wake;
+    bool quit = false;
+    bool closeRequested = false;
+    bool hasJob = false;
+    QString jobPath;
+    QSize jobSize;
+    qint64 jobTimeMs = 0;
 
-    ~Session()
+    // Owned exclusively by run().
+    QString openPath;
+    AVFormatContext *fmt = nullptr;
+    AVCodecContext *ctx = nullptr;
+    SwsContext *sws = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *frame = nullptr;
+    int videoStream = -1;
+    int swsSrcW = 0, swsSrcH = 0, swsSrcFmt = -1;
+    QSize swsDstSize;
+
+    void closeDecoder()
     {
-        for (uchar *p : buffers)
-            if (p)
-                ::operator delete(p, std::align_val_t{32});
+        sws_freeContext(sws);
+        sws = nullptr;
+        swsSrcW = swsSrcH = 0;
+        swsSrcFmt = -1;
+        swsDstSize = {};
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        videoStream = -1;
+        openPath.clear();
+    }
+
+    bool openDecoder(const QString &path)
+    {
+        if (openPath == path && fmt && ctx)
+            return true;
+        closeDecoder();
+        const QByteArray encoded = QFile::encodeName(path);
+        if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0) {
+            closeDecoder();
+            return false;
+        }
+        if (avformat_find_stream_info(fmt, nullptr) < 0) {
+            closeDecoder();
+            return false;
+        }
+        const AVCodec *codec = nullptr;
+        videoStream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        if (videoStream < 0 || !codec) {
+            closeDecoder();
+            return false;
+        }
+        for (unsigned i = 0; i < fmt->nb_streams; ++i)
+            if (int(i) != videoStream)
+                fmt->streams[i]->discard = AVDISCARD_ALL;
+        ctx = avcodec_alloc_context3(codec);
+        if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[videoStream]->codecpar) < 0) {
+            closeDecoder();
+            return false;
+        }
+        ctx->thread_count = 2;
+        if (avcodec_open2(ctx, codec, nullptr) < 0) {
+            closeDecoder();
+            return false;
+        }
+        pkt = av_packet_alloc();
+        frame = av_frame_alloc();
+        if (!pkt || !frame) {
+            closeDecoder();
+            return false;
+        }
+        openPath = path;
+        return true;
+    }
+
+    QImage decodeAt(const QString &path, qint64 timeMs, const QSize &size)
+    {
+        if (!openDecoder(path))
+            return {};
+        AVStream *st = fmt->streams[videoStream];
+        const int64_t targetTs = av_rescale_q(timeMs, AVRational{1, 1000}, st->time_base);
+        av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(ctx);
+
+        // Decode the first keyframe/frame at or near the seek point.
+        bool gotFrame = false;
+        int packetsRead = 0;
+        while (!gotFrame && packetsRead < 120 && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == videoStream) {
+                ++packetsRead;
+                if (avcodec_send_packet(ctx, pkt) == 0) {
+                    if (avcodec_receive_frame(ctx, frame) == 0)
+                        gotFrame = true;
+                }
+            }
+            av_packet_unref(pkt);
+        }
+        if (!gotFrame && avcodec_send_packet(ctx, nullptr) == 0)
+            gotFrame = avcodec_receive_frame(ctx, frame) == 0;
+        if (!gotFrame || frame->width <= 0 || frame->height <= 0) {
+            av_frame_unref(frame);
+            return {};
+        }
+
+        if (!sws || swsSrcW != frame->width || swsSrcH != frame->height || swsSrcFmt != frame->format ||
+            swsDstSize != size) {
+            sws = sws_getCachedContext(sws, frame->width, frame->height, AVPixelFormat(frame->format),
+                                       size.width(), size.height(), AV_PIX_FMT_BGRA, SWS_BILINEAR,
+                                       nullptr, nullptr, nullptr);
+            swsSrcW = frame->width;
+            swsSrcH = frame->height;
+            swsSrcFmt = frame->format;
+            swsDstSize = size;
+        }
+        QImage img;
+        if (sws) {
+            img = QImage(size, QImage::Format_ARGB32);
+            uint8_t *dstData[4] = {img.bits(), nullptr, nullptr, nullptr};
+            int dstLinesize[4] = {int(img.bytesPerLine()), 0, 0, 0};
+            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
+        }
+        av_frame_unref(frame);
+        return img;
+    }
+
+    void run() override
+    {
+        for (;;) {
+            QString path;
+            QSize size;
+            qint64 timeMs = 0;
+            bool doClose = false;
+            {
+                QMutexLocker lock(&mutex);
+                while (!quit && !hasJob && !closeRequested)
+                    wake.wait(&mutex);
+                if (quit)
+                    break;
+                if (closeRequested) {
+                    closeRequested = false;
+                    doClose = true;
+                } else if (hasJob) {
+                    hasJob = false;
+                    path = jobPath;
+                    size = jobSize;
+                    timeMs = jobTimeMs;
+                }
+            }
+            if (doClose) {
+                closeDecoder();
+                continue;
+            }
+            if (path.isEmpty())
+                continue;
+            const QImage img = decodeAt(path, timeMs, size);
+            if (!img.isNull()) {
+                QMetaObject::invokeMethod(owner, [owner = this->owner, path, timeMs, img] {
+                    if (owner->m_cacheFor != path)
+                        return;
+                    const qsizetype kb = qMax<qsizetype>(1, img.sizeInBytes() / 1024);
+                    owner->m_cache.insert(timeMs, new QImage(img), int(kb));
+                    emit owner->frameReady(timeMs, img);
+                }, Qt::QueuedConnection);
+            }
+        }
+        closeDecoder();
     }
 };
-
-static void *previewLock(void *opaque, void **planes)
-{
-    auto *s = static_cast<SeekPreviewer::Session *>(opaque);
-    QMutexLocker lock(&s->bufMutex);
-    const int idx = 1 - s->readyIdx;
-    s->lockedIdx = idx;
-    planes[0] = s->buffers[idx];
-    return reinterpret_cast<void *>(uintptr_t(idx + 1));
-}
-
-static void previewUnlock(void *opaque, void *picture, void *const *)
-{
-    auto *s = static_cast<SeekPreviewer::Session *>(opaque);
-    const int idx = int(reinterpret_cast<uintptr_t>(picture)) - 1;
-    QMutexLocker lock(&s->bufMutex);
-    if (idx == 0 || idx == 1)
-        s->readyIdx = idx;
-    s->lockedIdx = -1;
-}
-
-static void previewDisplay(void *opaque, void *picture)
-{
-    auto *s = static_cast<SeekPreviewer::Session *>(opaque);
-    const int reqId = s->wantedRequest.exchange(0);
-    if (reqId <= 0)
-        return;
-    const int idx = int(reinterpret_cast<uintptr_t>(picture)) - 1;
-    QImage image;
-    {
-        QMutexLocker lock(&s->bufMutex);
-        const int src = (idx == 0 || idx == 1) ? idx : s->readyIdx;
-        if (s->buffers[src])
-            image = QImage(s->buffers[src], s->size.width(), s->size.height(), int(s->pitch), QImage::Format_RGB32)
-                        .copy();
-    }
-    if (image.isNull())
-        return;
-    QMetaObject::invokeMethod(s->owner,
-                              [owner = s->owner, id = s->id, reqId, image] { owner->onFrame(id, reqId, image); },
-                              Qt::QueuedConnection);
-}
 
 SeekPreviewer::SeekPreviewer(QObject *parent) : QObject(parent)
 {
     m_idle.setSingleShot(true);
     m_idle.setInterval(15000);
     connect(&m_idle, &QTimer::timeout, this, [this] {
-        endSession();
+        if (m_worker) {
+            QMutexLocker lock(&m_worker->mutex);
+            m_worker->closeRequested = true;
+            m_worker->hasJob = false;
+            m_worker->wake.wakeOne();
+        }
         m_cache.clear();
-    });
-    m_stuck.setSingleShot(true);
-    connect(&m_stuck, &QTimer::timeout, this, [this] {
-        // No picture: past the last frame (the player has ended) or a broken
-        // file. Start over on the next request.
-        const QString location = m_session ? m_session->location : QString();
-        const QSize size = m_session ? m_session->size : QSize();
-        const qint64 pending = m_pending;
-        endSession();
-        if (pending >= 0 && !location.isEmpty())
-            startSession(location, size, pending);
     });
 }
 
 SeekPreviewer::~SeekPreviewer()
 {
-    endSession();
-    QThreadPool::globalInstance()->waitForDone();
-    if (m_vlc)
-        libvlc_release(m_vlc);
+    m_idle.stop();
+    if (m_worker) {
+        {
+            QMutexLocker lock(&m_worker->mutex);
+            m_worker->quit = true;
+            m_worker->wake.wakeOne();
+        }
+        m_worker->wait();
+        delete m_worker;
+        m_worker = nullptr;
+    }
+}
+
+void SeekPreviewer::ensureWorker()
+{
+    if (m_worker)
+        return;
+    m_worker = new Worker;
+    m_worker->owner = this;
+    m_worker->start(QThread::LowPriority);
 }
 
 bool SeekPreviewer::supports(const QString &location)
@@ -119,132 +242,34 @@ void SeekPreviewer::request(const QString &location, qint64 timeMs, const QSize 
     if (!supports(location) || aspect.isEmpty())
         return;
     m_idle.stop();
+    const QUrl url(location);
+    const QString path = url.isLocalFile() ? url.toLocalFile() : location;
     const qint64 key = bucket(qMax<qint64>(0, timeMs));
-    if (m_cacheFor != location) {
+    if (m_cacheFor != path) {
         m_cache.clear();
-        m_cacheFor = location;
+        m_cacheFor = path;
     }
     if (QImage *hit = m_cache.object(key)) {
         emit frameReady(key, *hit);
         return;
     }
-    // Even dimensions keep libVLC's scaler happy.
     const int w = qMax(2, width & ~1);
     const QSize size(w, qMax(2, int(qRound(double(w) * aspect.height() / aspect.width())) & ~1));
-    if (!m_session || m_session->location != location || m_session->size != size) {
-        startSession(location, size, key);
-        return;
+    ensureWorker();
+    {
+        QMutexLocker lock(&m_worker->mutex);
+        m_worker->closeRequested = false;
+        m_worker->jobPath = path;
+        m_worker->jobSize = size;
+        m_worker->jobTimeMs = key;
+        m_worker->hasJob = true;
+        m_worker->wake.wakeOne();
     }
-    m_pending = key;
-    if (!m_busy)
-        issue();
 }
 
 void SeekPreviewer::idle()
 {
-    m_pending = -1;
     m_idle.start();
-}
-
-void SeekPreviewer::startSession(const QString &location, const QSize &size, qint64 key)
-{
-    endSession();
-    if (!m_vlc) {
-        const char *args[] = {"--quiet", "--no-audio", "--no-spu", "--no-osd", "--no-video-title-show",
-                              "--no-sub-autodetect-file", "--no-stats", "--no-lua"};
-        m_vlc = libvlc_new(int(std::size(args)), args);
-        if (!m_vlc)
-            return;
-    }
-    const QUrl url(location);
-    const QString path = url.isLocalFile() ? url.toLocalFile() : location;
-    libvlc_media_t *media = libvlc_media_new_path(m_vlc, path.toUtf8().constData());
-    if (!media)
-        return;
-    // Software decoding: frames are tiny and copied out anyway. Seeks are exact
-    // (keyframe seeking can be seconds off): ~70 ms at 1080p, ~300 ms at 4K,
-    // and requests made meanwhile collapse into the latest one.
-    for (const char *opt : {":no-audio", ":no-spu", ":avcodec-hw=none"})
-        libvlc_media_add_option(media, opt);
-    libvlc_media_add_option(media, QStringLiteral(":start-time=%1").arg(key / 1000.0).toUtf8().constData());
-
-    auto *s = new Session;
-    s->owner = this;
-    s->id = m_nextId++;
-    s->location = location;
-    s->size = size;
-    s->pitch = (unsigned(size.width()) * 4 + 31) & ~31u;
-    const size_t bytes = size_t(s->pitch) * size_t(size.height() + 4);
-    for (uchar *&buf : s->buffers) {
-        buf = static_cast<uchar *>(::operator new(bytes, std::align_val_t{32}));
-        std::memset(buf, 0, bytes);
-    }
-    s->mp = libvlc_media_player_new_from_media(media);
-    libvlc_media_release(media);
-    if (!s->mp) {
-        delete s;
-        return;
-    }
-    libvlc_video_set_callbacks(s->mp, previewLock, previewUnlock, previewDisplay, s);
-    libvlc_video_set_format(s->mp, "RV32", unsigned(size.width()), unsigned(size.height()), s->pitch);
-    m_session = s;
-    m_inflight = key;
-    m_pending = -1;
-    m_busy = true;
-    s->wantedRequest.store(m_nextId++);
-    libvlc_media_player_play(s->mp);
-    m_stuck.start(5000); // opening takes longer than a seek
-}
-
-void SeekPreviewer::endSession()
-{
-    m_idle.stop();
-    m_stuck.stop();
-    m_busy = false;
-    m_pending = -1;
-    Session *s = std::exchange(m_session, nullptr);
-    if (!s)
-        return;
-    // Stopping blocks until libVLC's threads finish; after that no callback can
-    // reach the session, so it's freed there too.
-    QThreadPool::globalInstance()->start([s] {
-        libvlc_media_player_stop(s->mp);
-        libvlc_media_player_release(s->mp);
-        delete s;
-    });
-}
-
-void SeekPreviewer::issue()
-{
-    if (!m_session || m_pending < 0)
-        return;
-    m_inflight = std::exchange(m_pending, -1);
-    m_busy = true;
-    // Pause before seeking and arm wantedRequest *after* set_time so an
-    // already-queued frame from the previous timestamp can't poison the cache.
-    m_session->wantedRequest.store(0);
-    libvlc_media_player_set_pause(m_session->mp, 1);
-    libvlc_media_player_set_time(m_session->mp, m_inflight);
-    m_session->wantedRequest.store(m_nextId++);
-    libvlc_media_player_set_pause(m_session->mp, 0);
-    m_stuck.start(2500);
-}
-
-void SeekPreviewer::onFrame(int id, int /*requestId*/, const QImage &image)
-{
-    if (!m_session || id != m_session->id)
-        return;
-    m_stuck.stop();
-    m_busy = false;
-    const qsizetype kb = qMax<qsizetype>(1, image.sizeInBytes() / 1024);
-    m_cache.insert(m_inflight, new QImage(image), int(kb));
-    emit frameReady(m_inflight, image);
-    if (m_pending >= 0 && m_pending != m_inflight) {
-        issue();
-    } else {
-        m_pending = -1;
-        libvlc_media_player_set_pause(m_session->mp, 1);
-    }
 }
 
 // ---------------------------------------------------------------------------

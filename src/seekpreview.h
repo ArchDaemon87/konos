@@ -7,11 +7,9 @@
 #include <QTimer>
 #include <QWidget>
 
-struct libvlc_instance_t;
-
-// Thumbnails for the seek bar. A hidden libVLC player decodes small frames of
-// the current file at the hovered time: it seeks (to the nearest keyframe),
-// takes the first picture and pauses again until the next request.
+// Thumbnails for the seek bar. A lightweight background libavformat/libavcodec
+// worker seeks directly to the nearest keyframe and scales a small RGB preview
+// without spinning up a hidden libVLC player.
 class SeekPreviewer : public QObject {
     Q_OBJECT
 public:
@@ -25,32 +23,21 @@ public:
     // Asks for a frame near timeMs, `width` pixels wide. `aspect` is the
     // video's display size. frameReady() follows, at once if it's cached.
     void request(const QString &location, qint64 timeMs, const QSize &aspect, int width);
-    // Stops decoding soon (frames already made stay cached for the file).
+    // Releases the open decoder shortly after the pointer leaves the seek bar.
     void idle();
-
-    // Plumbing for libVLC's video callbacks.
-    struct Session;
-    void onFrame(int id, int requestId, const QImage &image);
 
 signals:
     void frameReady(qint64 timeMs, const QImage &image);
 
 private:
-    void startSession(const QString &location, const QSize &size, qint64 key);
-    void endSession();
-    void issue();
+    struct Worker;
+    void ensureWorker();
     static qint64 bucket(qint64 ms) { return ms / 1000 * 1000; }
 
-    libvlc_instance_t *m_vlc = nullptr;
-    Session *m_session = nullptr;
-    int m_nextId = 1;
-    bool m_busy = false;
-    qint64 m_inflight = -1;
-    qint64 m_pending = -1;
+    Worker *m_worker = nullptr;
     QString m_cacheFor;
     QCache<qint64, QImage> m_cache{32 * 1024}; // KB (~32 MB LRU)
-    QTimer m_idle;  // tears the hidden player down a while after the last hover
-    QTimer m_stuck; // gives up on a seek that produced no picture
+    QTimer m_idle;
 };
 
 // The card above the seek bar: thumbnail (when there is one) and the time.

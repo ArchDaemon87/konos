@@ -108,7 +108,7 @@ void Profiles::switchTo(const QString &name)
         emit prefs().changed(key);
     Theme::loadSaved();
     fx().load();
-    for (auto g : {Effects::Equalizer, Effects::AudioFilters, Effects::VideoAdjust, Effects::VideoFilters,
+    for (auto g : {Effects::Equalizer, Effects::AudioFilters, Effects::VideoAdjust,
                    Effects::Crop, Effects::SubtitleStyle})
         fx().commit(g);
     emit Shortcuts::instance().changed();

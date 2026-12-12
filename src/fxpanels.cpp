@@ -334,10 +334,6 @@ QWidget *imageAdjust(QWidget *parent)
                               [](double v) { return QString::number(v, 'f', 2); }, 10));
     body->addWidget(b->slider(QObject::tr("Sharpen Sigma"), 0, 2, &EffectsData::sharpen, a,
                               [](double v) { return v <= 0 ? QObject::tr("Off") : QString::number(v, 'f', 2); }, 4));
-    body->addWidget(b->intSlider(QObject::tr("Banding Removal Radius"), 0, 30, &EffectsData::debandRadius, a,
-                                 [](double v) { return v < 4 ? QObject::tr("Off") : QString::number(int(v)); }, 6));
-    body->addWidget(b->slider(QObject::tr("Film Grain Variance"), 0, 10, &EffectsData::grain, a,
-                              [](double v) { return v <= 0 ? QObject::tr("Off") : QString::number(v, 'f', 1); }, 10));
     panel->setExpanded(false);
     return panel;
 }
@@ -426,74 +422,6 @@ QWidget *crop(QWidget *parent)
     grid->addWidget(linkButton(&EffectsData::cropLinkVertical), 0, 2);
     grid->addWidget(linkButton(&EffectsData::cropLinkHorizontal), 1, 2);
     panelBody(panel)->addLayout(grid);
-    panel->setExpanded(false);
-    return panel;
-}
-
-QWidget *colorEffects(QWidget *parent)
-{
-    auto *panel = new CollapsiblePanel(parent);
-    panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Color Effects"));
-    auto *b = new Binder(panel, Effects::VideoFilters);
-    auto *body = panelBody(panel);
-    const auto g = Effects::VideoFilters;
-
-    auto colorRow = [&](const QString &label, QColor EffectsData::*color, bool EffectsData::*enabled) {
-        auto *row = new QWidget;
-        auto *h = new QHBoxLayout(row);
-        h->setContentsMargins(0, 0, 0, 0);
-        h->setSpacing(10);
-        auto *l = new QLabel(label);
-        l->setProperty("role", "dim");
-        l->setStyleSheet("font-size: 15px;");
-        h->addWidget(l);
-        h->addStretch();
-        auto *field = b->color(color, g);
-        field->setFixedWidth(160);
-        h->addWidget(field);
-        h->addWidget(b->toggle(enabled, g));
-        return row;
-    };
-    auto toggleRow = [&](const QString &label, bool EffectsData::*field) {
-        return settingRow(label, b->toggle(field, g));
-    };
-
-    body->addWidget(colorRow(QObject::tr("Color Extraction"), &EffectsData::extractColor, &EffectsData::extractEnabled));
-    body->addWidget(hline());
-    body->addWidget(colorRow(QObject::tr("Color Threshold"), &EffectsData::thresholdColor, &EffectsData::thresholdEnabled));
-    auto *satS = b->intSlider(QObject::tr("Saturation"), 0, 255, &EffectsData::thresholdSaturation, g,
-                              [](double v) { return QString::number(int(v)); });
-    auto *simS = b->intSlider(QObject::tr("Similarity"), 0, 255, &EffectsData::thresholdSimilarity, g,
-                              [](double v) { return QString::number(int(v)); });
-    body->addWidget(satS);
-    body->addWidget(simS);
-    auto neutral = [satS, simS] {
-        satS->slider()->setNeutral(!fx().data().thresholdEnabled);
-        simS->slider()->setNeutral(!fx().data().thresholdEnabled);
-    };
-    neutral();
-    b->add(neutral);
-    body->addWidget(hline());
-    body->addWidget(toggleRow(QObject::tr("Negate Colors"), &EffectsData::negate));
-    body->addWidget(hline());
-    body->addWidget(toggleRow(QObject::tr("Posterize"), &EffectsData::posterize));
-    body->addWidget(hline());
-    body->addWidget(toggleRow(QObject::tr("Gradient"), &EffectsData::gradient));
-    auto *mode = new Dropdown;
-    mode->addItems({QObject::tr("Gradient"), QObject::tr("Edge"), QObject::tr("Hough")});
-    mode->setCurrentIndex(fx().data().gradientMode);
-    QObject::connect(mode, &QComboBox::currentIndexChanged, b,
-                     [b](int i) { b->edit(Effects::VideoFilters, [&](EffectsData &d) { d.gradientMode = i; }); });
-    b->add([mode] {
-        const QSignalBlocker block(mode);
-        mode->setCurrentIndex(fx().data().gradientMode);
-    });
-    body->addWidget(mode);
-    body->addWidget(toggleRow(QObject::tr("Color"), &EffectsData::gradientColor));
-    body->addWidget(toggleRow(QObject::tr("Cartoon"), &EffectsData::gradientCartoon));
-    body->addWidget(hline());
-    body->addWidget(b->intSlider(QObject::tr("Sepia Intensity"), 0, 255, &EffectsData::sepia, g,
-                                 [](double v) { return v < 1 ? QObject::tr("Off") : QString::number(int(v)); }, 2));
     panel->setExpanded(false);
     return panel;
 }

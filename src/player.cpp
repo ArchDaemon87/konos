@@ -1,4 +1,5 @@
 #include "player.h"
+#include "audiospectrum.h"
 #include "library.h"
 #include "disc.h"
 #include "prefs.h"
@@ -596,12 +597,11 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     // With memory output, VLC's automatic choice ("any") ends up refusing VA-API;
     // naming the DRM variant decodes on the GPU and copies frames back. Where
     // VA-API is missing it falls back to software decoding on its own.
-    // VLC 3 can't blend subtitles or DVD menu highlights onto GPU frames in this
-    // mode, nor run its video filters on them, so discs and media with video
-    // effects decode in software, and checkOverlayDecoding() switches over when
-    // a subtitle track or an effect turns on.
-    m_hwDecode = prefs().flag("video/hw") && !Disc::isDiscLocation(location) && !m_forceSoftware &&
-                 videoChain().isEmpty();
+    // VLC 3 can't blend subtitles or DVD menu highlights onto VA-API frames
+    // in memory output mode, so discs and media with active subtitles decode
+    // in software. Video color adjustments run in Konos's OpenGL shader and
+    // keep hardware decoding active.
+    m_hwDecode = prefs().flag("video/hw") && !Disc::isDiscLocation(location) && !m_forceSoftware;
     libvlc_media_add_option(m_media, m_hwDecode ? ":avcodec-hw=vaapi_drm" : ":avcodec-hw=none");
     if (cdTrack > 0)
         libvlc_media_add_option(m_media, QString(":cdda-track=%1").arg(cdTrack).toUtf8().constData());
@@ -611,14 +611,10 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     // Adaptive streams (YouTube-style, DASH/HLS): the quality to pick.
     if (const int res = prefs().integer("video/streamResolution"); res > 0 && isUrl && !url.isLocalFile())
         libvlc_media_add_option(m_media, QString(":preferred-resolution=%1").arg(res).toUtf8().constData());
-    // Audio-only files: a visualization accompanies the cover. "spectrum" is
-    // rendered natively at 60 FPS via FFT; the other presets use libVLC's
-    // audio-visual plugins.
+    // Audio-only files: native 60 FPS visualization runs in VideoWidget; never
+    // spin up libVLC's legacy 20 FPS visual/goom video output modules.
     const bool audioMedia = Library::isAudioFile(isUrl ? url.path() : location);
     m_visualActive = !m_visualizer.isEmpty() && audioMedia;
-    const bool useVlcVis = vlcVisualizerActive();
-    VlcVars::setString(m_mp, "audio-visual", useVlcVis ? (m_visualizer == "goom" ? "goom" : "visual") : "");
-    VlcVars::setString(m_mp, "effect-list", useVlcVis && m_visualizer != "goom" ? m_visualizer : "spectrum");
     for (const QString &slave : m_slaves) // "audio:" marks extra audio tracks
         if (slave.startsWith("audio:"))
             libvlc_media_slaves_add(m_media, libvlc_media_slave_type_audio, 4, slave.mid(6).toUtf8().constData());
@@ -692,7 +688,7 @@ void Player::restoreSessionState()
 // onto them, and VLC's software video filters can't process them.
 bool Player::needsSoftwareDecoding() const
 {
-    return !videoChain().isEmpty() || (m_mp && libvlc_video_get_spu(m_mp) >= 0);
+    return m_mp && libvlc_video_get_spu(m_mp) >= 0;
 }
 
 void Player::checkOverlayDecoding()
@@ -977,7 +973,7 @@ void Player::setSubtitleMargin(int px)
 
 void Player::setVisualizer(const QString &mode)
 {
-    m_visualizer = mode;
+    m_visualizer = AudioSpectrum::normalizeMode(mode);
     if (hasMedia() && !m_location.isEmpty()) {
         const QUrl url(m_location);
         const bool isUrl = Library::isUrl(m_location);
@@ -1317,33 +1313,6 @@ QString Player::audioChain() const
     return chain.join(':');
 }
 
-QString Player::videoChain() const
-{
-    const EffectsData &e = fx().data();
-    QStringList chain;
-    if (e.adjustActive())
-        chain << "adjust";
-    if (e.sharpen > 0.0f)
-        chain << "sharpen";
-    if (e.debandRadius > 0)
-        chain << "gradfun";
-    if (e.grain > 0.0f)
-        chain << "grain";
-    if (e.extractEnabled)
-        chain << "extract";
-    if (e.thresholdEnabled)
-        chain << "colorthres";
-    if (e.negate)
-        chain << "invert";
-    if (e.posterize)
-        chain << "posterize";
-    if (e.gradient)
-        chain << "gradient";
-    if (e.sepia > 0)
-        chain << "sepia";
-    return chain.join(':');
-}
-
 void Player::applyAudioEffects(void *o, bool setChain)
 {
     using namespace VlcVars;
@@ -1380,36 +1349,6 @@ void Player::applyAudioEffects(void *o, bool setChain)
         const QString chain = audioChain();
         if (getString(o, "audio-filter") != chain)
             setString(o, "audio-filter", chain);
-    }
-}
-
-void Player::applyVideoEffects(void *o, bool setChain)
-{
-    using namespace VlcVars;
-    const EffectsData &e = fx().data();
-    setFloat(o, "hue", e.hue);
-    setFloat(o, "brightness", e.brightness);
-    setFloat(o, "contrast", e.contrast);
-    setFloat(o, "saturation", e.saturation);
-    setFloat(o, "gamma", e.gamma);
-    setFloat(o, "sharpen-sigma", qMax(0.01f, e.sharpen));
-    setInt(o, "gradfun-radius", qMax(4, e.debandRadius));
-    setFloat(o, "grain-variance", e.grain);
-    setInt(o, "extract-component", e.extractColor.rgb() & 0xffffff);
-    setInt(o, "colorthres-color", e.thresholdColor.rgb() & 0xffffff);
-    setInt(o, "colorthres-saturationthres", e.thresholdSaturation);
-    setInt(o, "colorthres-similaritythres", e.thresholdSimilarity);
-    setInt(o, "posterize-level", 6);
-    static const char *modes[] = {"gradient", "edge", "hough"};
-    setString(o, "gradient-mode", modes[qBound(0, e.gradientMode, 2)]);
-    setInt(o, "gradient-type", e.gradientColor ? 1 : 0);
-    setBool(o, "gradient-cartoon", e.gradientCartoon);
-    setInt(o, "sepia-intensity", e.sepia);
-
-    if (setChain) {
-        const QString chain = videoChain();
-        if (getString(o, "video-filter") != chain)
-            setString(o, "video-filter", chain);
     }
 }
 
@@ -1459,17 +1398,8 @@ void Player::applyEffects(Effects::Group group)
         break;
     }
     case Effects::VideoAdjust:
-    case Effects::VideoFilters: {
-        applyVideoEffects(m_mp, true);
-        const auto vouts = VlcVars::findObjects(m_mp, "video output");
-        for (void *v : vouts)
-            applyVideoEffects(v, true);
-        VlcVars::release(vouts);
-        checkOverlayDecoding();
-        break;
-    }
     case Effects::Crop:
-        emit frameReady(); // cropping happens when painting
+        emit frameReady(); // image adjustments & cropping happen on the GPU when painting
         break;
     case Effects::SubtitleStyle: {
         applySubtitleStyle(m_mp);
@@ -1486,27 +1416,12 @@ void Player::applyAll()
     if (!m_mp)
         return;
     applyAudioEffects(m_mp, true);
-    applyVideoEffects(m_mp, true);
     applySubtitleStyle(m_mp);
     applySubtitleFilter(m_mp);
     const auto aouts = VlcVars::findObjects(m_mp, "audio output");
-    for (void *a : aouts) {
+    for (void *a : aouts)
         applyAudioEffects(a, true);
-        // The output outlives items: switch its visualization per item.
-        // Setting "audio-visual" on it rebuilds its filters (and the
-        // visualization's picture output).
-        const bool useVlcVis = vlcVisualizerActive();
-        const QString module = !useVlcVis ? QString("none") : m_visualizer == "goom" ? QString("goom") : QString("visual");
-        if (useVlcVis && m_visualizer != "goom")
-            VlcVars::setString(a, "effect-list", m_visualizer);
-        if (VlcVars::getString(a, "audio-visual") != module)
-            VlcVars::setString(a, "audio-visual", module);
-    }
     VlcVars::release(aouts);
-    const auto vouts = VlcVars::findObjects(m_mp, "video output");
-    for (void *v : vouts)
-        applyVideoEffects(v, true);
-    VlcVars::release(vouts);
     if (m_deinterlace != "off" && !m_deinterlace.isEmpty())
         libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
 }

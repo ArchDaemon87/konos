@@ -220,12 +220,24 @@ struct AudioSpectrum::Capture {
 struct AudioSpectrum::Capture {};
 #endif
 
+QString AudioSpectrum::normalizeMode(const QString &mode)
+{
+    if (mode.isEmpty())
+        return {};
+    if (mode == QLatin1String("spectrum") || mode == QLatin1String("mirror") || mode == QLatin1String("wave"))
+        return mode;
+    if (mode == QLatin1String("scope"))
+        return QStringLiteral("wave");
+    return QStringLiteral("spectrum");
+}
+
 AudioSpectrum::AudioSpectrum(QObject *parent)
     : QObject(parent),
       m_bars(kBandCount, 0.0f),
       m_peaks(kBandCount, 0.0f),
       m_peakHold(kBandCount, 0.0f),
-      m_peakVel(kBandCount, 0.0f)
+      m_peakVel(kBandCount, 0.0f),
+      m_wave(kWavePoints, 0.0f)
 {
 }
 
@@ -397,6 +409,7 @@ bool AudioSpectrum::step(float dt)
 {
     dt = qBound(0.001f, dt, 0.1f);
     QVector<float> target(kBandCount, 0.0f);
+    QVector<float> waveTarget(kWavePoints, 0.0f);
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const bool fresh = m_active && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
@@ -408,6 +421,33 @@ bool AudioSpectrum::step(float dt)
             std::memcpy(linear.data(), m_ring.data() + m_ringPos, size_t(tail) * sizeof(float));
             if (m_ringPos > 0)
                 std::memcpy(linear.data() + tail, m_ring.data(), size_t(m_ringPos) * sizeof(float));
+        }
+
+        // Extract a rising-zero-crossing-aligned oscilloscope slice (~17 ms) with smooth AGC.
+        constexpr int kWaveSpan = 768;
+        int start = kFftSize - kWaveSpan;
+        for (int i = kFftSize - kWaveSpan - 1; i >= kFftSize - kWaveSpan - 512 && i > 0; --i) {
+            if (linear[i - 1] <= 0.0f && linear[i] > 0.0f) {
+                start = i;
+                break;
+            }
+        }
+        float wMax = 0.0f;
+        for (int i = 0; i < kWaveSpan; ++i)
+            wMax = qMax(wMax, std::abs(linear[start + i]));
+        if (wMax > 0.002f) {
+            if (wMax > m_wavePeak)
+                m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-dt / 0.06f));
+            else
+                m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-dt / 1.4f));
+            const float inv = 1.0f / qMax(0.06f, m_wavePeak * 1.15f);
+            for (int i = 0; i < kWavePoints; ++i) {
+                const float pos = float(i) * float(kWaveSpan - 1) / float(kWavePoints - 1);
+                const int idx = int(pos);
+                const float frac = pos - float(idx);
+                const float s = linear[start + idx] + (linear[start + qMin(idx + 1, kWaveSpan - 1)] - linear[start + idx]) * frac;
+                waveTarget[i] = qBound(-1.0f, s * inv, 1.0f);
+            }
         }
 
         const QVector<float> raw = computeBands(linear.data(), kFftSize, kSampleRate, kBandCount);
@@ -433,7 +473,16 @@ bool AudioSpectrum::step(float dt)
 
     const float attackAlpha = 1.0f - std::exp(-dt / 0.020f);
     const float decayAlpha = 1.0f - std::exp(-dt / 0.115f);
+    const float waveAlpha = 1.0f - std::exp(-dt / (fresh ? 0.018f : 0.09f));
     bool anyVisible = false;
+
+    for (int i = 0; i < kWavePoints; ++i) {
+        m_wave[i] += (waveTarget[i] - m_wave[i]) * waveAlpha;
+        if (std::abs(m_wave[i]) < 0.002f)
+            m_wave[i] = 0.0f;
+        else
+            anyVisible = true;
+    }
 
     for (int i = 0; i < kBandCount; ++i) {
         const float t = target[i];

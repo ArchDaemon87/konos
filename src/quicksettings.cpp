@@ -1,4 +1,5 @@
 #include "quicksettings.h"
+#include "audiospectrum.h"
 #include "showpresets.h"
 #include "effects.h"
 #include "fxpanels.h"
@@ -492,13 +493,11 @@ QWidget *QuickSettings::buildPlayback()
     vis->setFixedWidth(200);
     for (const auto &[label, mode] : QList<QPair<QString, QString>>{{tr("Off (Cover Art)"), ""},
                                                                     {tr("Spectrum"), "spectrum"},
-                                                                    {tr("Oscilloscope"), "scope"},
-                                                                    {tr("Spectrometer"), "spectrometer"},
-                                                                    {tr("VU Meter"), "vuMeter"},
-                                                                    {tr("Goom"), "goom"}})
+                                                                    {tr("Mirror"), "mirror"},
+                                                                    {tr("Oscilloscope"), "wave"}})
         vis->addItem(label, mode);
-    vis->setCurrentIndex(qMax(0, vis->findData(prefs().string("audio/visualizer"))));
-    b->addWidget(settingRow(tr("Audio Visualizer"), vis, tr("Show live audio visuals instead of album art")));
+    vis->setCurrentIndex(qMax(0, vis->findData(AudioSpectrum::normalizeMode(prefs().string("audio/visualizer")))));
+    b->addWidget(settingRow(tr("Audio Visualizer"), vis, tr("Show live 60 FPS audio visuals behind the album cover")));
     connect(vis, &QComboBox::currentIndexChanged, this, [vis](int i) {
         const QString mode = vis->itemData(i).toString();
         if (prefs().string("audio/visualizer") != mode)
@@ -506,7 +505,7 @@ QWidget *QuickSettings::buildPlayback()
     });
     connect(&prefs(), &Prefs::changed, vis, [vis](const QString &key) {
         if (key == "audio/visualizer") {
-            const int idx = qMax(0, vis->findData(prefs().string(key)));
+            const int idx = qMax(0, vis->findData(AudioSpectrum::normalizeMode(prefs().string(key))));
             if (vis->currentIndex() != idx) {
                 QSignalBlocker block(vis);
                 vis->setCurrentIndex(idx);
@@ -611,13 +610,11 @@ QWidget *QuickSettings::buildVideo()
     b->addWidget(sectionHeading(tr("Effects")));
     b->addWidget(FxPanels::imageAdjust(fxs));
     b->addWidget(FxPanels::crop(fxs));
-    b->addWidget(FxPanels::colorEffects(fxs));
     auto *reset = new QPushButton(tr("Reset Video Effects"));
     reset->setProperty("role", "link");
     reset->setCursor(Qt::PointingHandCursor);
     connect(reset, &QPushButton::clicked, this, [] {
         fx().resetGroup(Effects::VideoAdjust);
-        fx().resetGroup(Effects::VideoFilters);
         fx().resetGroup(Effects::Crop);
     });
     b->addWidget(reset, 0, Qt::AlignLeft);
@@ -1104,8 +1101,7 @@ QWidget *QuickSettings::buildFooter()
         if (i < 0 || i >= list.size())
             return;
         list[i].apply(fx().d());
-        for (auto g : {Effects::Equalizer, Effects::AudioFilters, Effects::VideoAdjust, Effects::VideoFilters,
-                       Effects::Crop})
+        for (auto g : {Effects::Equalizer, Effects::AudioFilters, Effects::VideoAdjust, Effects::Crop})
             fx().commit(g);
     });
     v->addWidget(m_preset);

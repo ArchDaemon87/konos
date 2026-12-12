@@ -764,7 +764,6 @@ QWidget *SettingsOverlay::pageVideo()
     v->addWidget(sectionHeading(tr("Effects")));
     v->addWidget(FxPanels::imageAdjust(page));
     v->addWidget(FxPanels::crop(page));
-    v->addWidget(FxPanels::colorEffects(page));
 
     QVBoxLayout *adv = advancedSection(v);
     adv->addWidget(settingRow(tr("Drop late frames to keep up"), prefToggle("video/dropLate", this),

@@ -56,11 +56,15 @@ Every shortcut can be viewed and customized in-app by pressing `?` (or via the m
 
 ```sh
 sudo pacman -S --needed base-devel cmake pkgconf qt6-base qt6-svg qt6-wayland \
-  taglib libvlc vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-ass \
-  vlc-plugin-freetype hicolor-icon-theme xdg-desktop-portal
+  ffmpeg libvlc libpulse taglib hicolor-icon-theme xdg-desktop-portal \
+  vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-dav1d vlc-plugin-matroska \
+  vlc-plugin-flac vlc-plugin-opus vlc-plugin-vorbis vlc-plugin-ogg \
+  vlc-plugin-pulse vlc-plugin-alsa vlc-plugin-ass vlc-plugin-freetype \
+  vlc-plugin-dvd vlc-plugin-bluray vlc-plugin-cddb \
+  vlc-plugin-smb vlc-plugin-sftp vlc-plugin-chromecast vlc-plugin-mdns
 ```
 
-Optional runtime packages: `ffmpeg`, `ffmpegthumbnailer`, `vlc-plugin-pulse`, `vlc-plugins-visualization`, `vlc-plugin-dvd`, `vlc-plugin-bluray`, `libdvdcss`, `vlc-plugin-x264`, `vlc-plugin-x265`, `vlc-plugin-ogg`, `vlc-plugin-theora`, `vlc-plugin-vorbis`, `vlc-plugin-flac`, `vlc-plugin-chromecast`, `vlc-plugin-mdns`.
+Optional runtime packages: `ffmpegthumbnailer`, `libdvdcss`, `vlc-plugin-x264`, `vlc-plugin-x265`.
 
 ### Build, test, and local install
 

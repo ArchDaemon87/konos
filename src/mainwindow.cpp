@@ -465,7 +465,7 @@ void MainWindow::updateMiniPlayer()
 // copy made from its text, which then takes the look from the settings.
 void MainWindow::usePlainSubtitles()
 {
-    if (fx().data().subEmbeddedStyle || !m_player->hasMedia())
+    if (fx().data().subEmbeddedStyle || !m_player->hasMedia() || m_player->isNativeSubtitleActive())
         return;
     const int current = m_player->subtitleTrack();
     if (current < 0)

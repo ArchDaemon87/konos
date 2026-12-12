@@ -73,10 +73,13 @@ private:
     void updateVinylTimer();
     void stepSpectrum();
     void updateSpectrumTimer();
+    int frameIntervalMs() const;
+    void syncRefreshRate();
     void loadArtwork();
     void ensureVinylCache(int radiusPx, qreal dpr) const;
     void paintVinyl(class QPainter &p, const QRectF &art) const;
     void paintSpectrum(class QPainter &p) const;
+    void paintSubtitles(class QPainter &p) const;
     bool paintVideo();
     void releaseGL();
     void paintAudio(class QPainter &p);
@@ -110,11 +113,12 @@ private:
     qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
     qint64 m_vinylStep = 0;   // when the last step ran
 
-    // Native 60 FPS vector FFT spectrum analyzer ("spectrum" visualizer mode).
+    // Native monitor-synced vector FFT spectrum analyzer.
     class AudioSpectrum *m_spectrum = nullptr;
     class QTimer *m_spectrumTimer = nullptr;
     qint64 m_spectrumStep = 0;
     bool m_spectrumVisible = false;
+    QMetaObject::Connection m_screenConn;
 
     QOpenGLShaderProgram *m_program = nullptr;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};

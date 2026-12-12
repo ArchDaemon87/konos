@@ -237,6 +237,7 @@ private:
     void setState(State state);
     void readMeta();
     void applyEffects(Effects::Group group);
+    void applyEqualizer();
     void applyAudioEffects(void *target, bool setChain);
     void applySubtitleStyle(void *target);
     void applySubtitleFilter(void *target);

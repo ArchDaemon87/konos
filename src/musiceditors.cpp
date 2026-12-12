@@ -6,6 +6,7 @@
 #include "library.h"
 #include "musicindex.h"
 #include "prefs.h"
+#include "taglibopen.h"
 #include "theme.h"
 #include "version.h"
 #include "widgets.h"
@@ -358,7 +359,7 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
     QStringList failed;
     QSet<QString> copies, folders;
     for (const QString &path : tracks) {
-        TagLib::FileRef file(QFile::encodeName(path).constData());
+        TagLib::FileRef file = openTagLibFile(path, false);
         TagLib::VariantMap cover;
         cover.insert("data", TagLib::ByteVector(data.constData(), uint(data.size())));
         cover.insert("mimeType", TagLib::String(mime.constData()));
@@ -880,7 +881,7 @@ void AlbumEditorOverlay::save()
     QThreadPool::globalInstance()->start([self, edits, shared, releaseId, wantCover, tracks] {
         QStringList failed;
         for (const TrackEdit &e : edits) {
-            TagLib::FileRef file(QFile::encodeName(e.path).constData());
+            TagLib::FileRef file = openTagLibFile(e.path, false);
             if (file.isNull() || !file.tag()) {
                 failed << QFileInfo(e.path).fileName();
                 continue;

@@ -1300,8 +1300,6 @@ QString Player::audioChain() const
 {
     const EffectsData &e = fx().data();
     QStringList chain;
-    if (e.eqEnabled)
-        chain << "equalizer";
     if (e.compEnabled)
         chain << "compressor";
     if (e.spatialEnabled)
@@ -1313,17 +1311,30 @@ QString Player::audioChain() const
     return chain.join(':');
 }
 
+void Player::applyEqualizer()
+{
+    if (!m_mp)
+        return;
+    const EffectsData &e = fx().data();
+    if (!e.eqEnabled) {
+        libvlc_media_player_set_equalizer(m_mp, nullptr);
+        return;
+    }
+    VlcVars::setBool(m_mp, "equalizer-2pass", e.eqTwoPass);
+    if (libvlc_equalizer_t *eq = libvlc_audio_equalizer_new()) {
+        libvlc_audio_equalizer_set_preamp(eq, e.eqPreamp);
+        const unsigned count = libvlc_audio_equalizer_get_band_count();
+        for (unsigned i = 0; i < count && int(i) < e.eqBands.size(); ++i)
+            libvlc_audio_equalizer_set_amp_at_index(eq, e.eqBands.at(int(i)), i);
+        libvlc_media_player_set_equalizer(m_mp, eq);
+        libvlc_audio_equalizer_release(eq);
+    }
+}
+
 void Player::applyAudioEffects(void *o, bool setChain)
 {
     using namespace VlcVars;
     const EffectsData &e = fx().data();
-    QStringList bands;
-    for (float b : e.eqBands)
-        bands << QString::number(b, 'f', 1);
-    setBool(o, "equalizer-vlcfreqs", true);
-    setBool(o, "equalizer-2pass", e.eqTwoPass);
-    setFloat(o, "equalizer-preamp", e.eqPreamp);
-    setString(o, "equalizer-bands", bands.join(' '));
 
     setFloat(o, "compressor-rms-peak", e.compRmsPeak);
     setFloat(o, "compressor-attack", e.compAttack);
@@ -1389,6 +1400,8 @@ void Player::applyEffects(Effects::Group group)
         return;
     switch (group) {
     case Effects::Equalizer:
+        applyEqualizer();
+        break;
     case Effects::AudioFilters: {
         applyAudioEffects(m_mp, true);
         const auto aouts = VlcVars::findObjects(m_mp, "audio output");
@@ -1415,6 +1428,7 @@ void Player::applyAll()
 {
     if (!m_mp)
         return;
+    applyEqualizer();
     applyAudioEffects(m_mp, true);
     applySubtitleStyle(m_mp);
     applySubtitleFilter(m_mp);

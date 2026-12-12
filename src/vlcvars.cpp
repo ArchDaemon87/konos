@@ -5,7 +5,7 @@
 #include <QVariant>
 
 #ifndef MODULE_STRING
-#define MODULE_STRING "vlcredesign"
+#define MODULE_STRING "konos"
 #endif
 #include <vlc_common.h>
 #include <vlc_variables.h>

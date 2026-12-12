@@ -279,6 +279,12 @@ private:
     QString m_deinterlace = "off";
     QString m_visualizer;
     bool m_visualActive = false; // the current item shows m_visualizer
+    bool m_sessionRestored = false;
+    bool m_eqSynced = false;
+    bool m_lastEqEnabled = false;
+    bool m_lastEqTwoPass = false;
+    float m_lastEqPreamp = 0.0f;
+    QVector<float> m_lastEqBands;
     int m_nativeSubTrack = -1;
     QString m_nativeSubKey;
     QStringList m_slaves;

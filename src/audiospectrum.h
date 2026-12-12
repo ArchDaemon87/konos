@@ -30,6 +30,10 @@ public:
     // audio server connection is held open.
     void setActive(bool active);
     bool isActive() const { return m_active; }
+    // When false (paused), bars glide smoothly to zero without tearing down
+    // the PipeWire/PulseAudio monitor stream.
+    void setPlaying(bool playing) { m_playing = playing; }
+    bool isPlaying() const { return m_playing; }
 
     // Advances bar and peak-hold physics by dt seconds (e.g. 1/60 s).
     // Returns true while any bar or peak is still visible (> 0).
@@ -50,6 +54,7 @@ private:
     void pushSamples(const float *samples, int count);
 
     bool m_active = false;
+    bool m_playing = false;
     QVector<float> m_bars;
     QVector<float> m_peaks;
     QVector<float> m_peakHold;

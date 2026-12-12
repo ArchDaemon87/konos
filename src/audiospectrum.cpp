@@ -138,9 +138,11 @@ struct AudioSpectrum::Capture {
         attr.tlength = UINT32_MAX;
         attr.prebuf = UINT32_MAX;
         attr.minreq = UINT32_MAX;
-        attr.fragsize = 512 * sizeof(float); // ~11.6 ms low-latency chunks
+        attr.fragsize = 1024 * sizeof(float);
 
-        const auto flags = pa_stream_flags_t(PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND);
+        // Omit PA_STREAM_ADJUST_LATENCY so PipeWire never forces a graph
+        // quantum renegotiation (which would glitch live audio playback).
+        const auto flags = pa_stream_flags_t(PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND);
         if (sinkInputIdx != PA_INVALID_INDEX && pa_stream_set_monitor_stream(stream, sinkInputIdx) == 0) {
             monitoredIdx = sinkInputIdx;
             usingFallback = false;
@@ -412,7 +414,7 @@ bool AudioSpectrum::step(float dt)
     QVector<float> waveTarget(kWavePoints, 0.0f);
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const bool fresh = m_active && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
+    const bool fresh = m_active && m_playing && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
     if (fresh) {
         std::array<float, kFftSize> linear{};
         {

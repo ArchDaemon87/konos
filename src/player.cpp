@@ -287,6 +287,7 @@ void Player::createInstance()
     libvlc_audio_set_volume(m_mp, m_volume);
     libvlc_audio_set_mute(m_mp, m_muted);
     libvlc_media_player_set_rate(m_mp, m_rate);
+    m_eqSynced = false;
     applyAll();
 }
 
@@ -592,6 +593,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_forceSoftware = false;
     }
     m_deferredPlay = false;
+    m_sessionRestored = false;
     m_nativeSubTrack = -1;
     m_nativeSubKey.clear();
     m_location = location;
@@ -681,8 +683,9 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
 
 void Player::restoreSessionState()
 {
-    if (!m_mp)
+    if (!m_mp || m_sessionRestored)
         return;
+    m_sessionRestored = true;
     libvlc_audio_set_volume(m_mp, m_volume);
     libvlc_audio_set_mute(m_mp, m_muted);
     libvlc_media_player_set_rate(m_mp, m_rate);
@@ -1448,6 +1451,17 @@ void Player::applyEqualizer()
     if (!m_mp)
         return;
     const EffectsData &e = fx().data();
+    // libvlc_media_player_set_equalizer() restarts the live audio output filter
+    // chain even when nothing changed; only call it when the EQ actually differs.
+    if (m_eqSynced && e.eqEnabled == m_lastEqEnabled &&
+        (!e.eqEnabled || (e.eqTwoPass == m_lastEqTwoPass && e.eqPreamp == m_lastEqPreamp && e.eqBands == m_lastEqBands)))
+        return;
+    m_eqSynced = true;
+    m_lastEqEnabled = e.eqEnabled;
+    m_lastEqTwoPass = e.eqTwoPass;
+    m_lastEqPreamp = e.eqPreamp;
+    m_lastEqBands = e.eqBands;
+
     if (!e.eqEnabled) {
         libvlc_media_player_set_equalizer(m_mp, nullptr);
         return;

@@ -815,9 +815,11 @@ void VideoWidget::paintIdle(QPainter &p)
 
 void VideoWidget::updateSpectrumTimer()
 {
-    const bool want = isVisible() && m_player->visualizerActive() && m_player->isPlaying();
-    m_spectrum->setActive(want);
-    if (want) {
+    const bool keepCapture = isVisible() && m_player->visualizerActive();
+    const bool wantAnim = keepCapture && m_player->isPlaying();
+    m_spectrum->setActive(keepCapture);
+    m_spectrum->setPlaying(wantAnim);
+    if (wantAnim) {
         m_spectrumVisible = true;
         if (!m_spectrumTimer->isActive()) {
             m_spectrumStep = 0;
@@ -836,7 +838,7 @@ void VideoWidget::stepSpectrum()
     const float dt = m_spectrumStep > 0 ? qBound(0.004f, float(now - m_spectrumStep) / 1000.0f, 0.1f) : (1.0f / 60.0f);
     m_spectrumStep = now;
     const bool alive = m_spectrum->step(dt);
-    m_spectrumVisible = m_spectrum->isActive() || alive;
+    m_spectrumVisible = (m_spectrum->isActive() && m_spectrum->isPlaying()) || alive;
     update();
     if (!m_spectrumVisible)
         m_spectrumTimer->stop();

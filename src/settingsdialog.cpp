@@ -9,7 +9,6 @@
 #include "player.h"
 #include "prefs.h"
 #include "theme.h"
-#include "updatecheck.h"
 #include "version.h"
 #include "videowidget.h"
 #include "widgets.h"
@@ -434,63 +433,6 @@ QWidget *SettingsOverlay::pageGeneral()
     v->addWidget(settingRow(tr("Reopen the last queue at launch"), prefToggle("startup/restoreSession", this),
                             tr("On: Konos opens with your queue and the song you were on, paused where you "
                                "stopped and ready to play. Off: Konos opens fresh every time.")));
-
-    v->addSpacing(16);
-    v->addWidget(sectionHeading(tr("Updates")));
-    v->addWidget(settingRow(tr("Check for updates"), prefToggle("updates/check", this),
-                            tr("Once a day, ask GitHub whether a newer Konos is out. Nothing else is sent.")));
-    auto *checkNow = new QPushButton(tr("Check Now"));
-    checkNow->setCursor(Qt::PointingHandCursor);
-    auto *updateStatus = note(UpdateCheck::updatedByPacman()
-                                  ? tr("You have %1. Updates install with your system: sudo pacman -Syu")
-                                        .arg(UpdateCheck::currentVersion())
-                                  : tr("You have %1.").arg(UpdateCheck::currentVersion()));
-    updateStatus->setTextFormat(Qt::RichText);
-    updateStatus->setOpenExternalLinks(true);
-    auto *updateNow = new QPushButton(tr("Update Now"));
-    updateNow->setCursor(Qt::PointingHandCursor);
-    updateNow->setProperty("role", "accent");
-    updateNow->hide();
-    auto *buttons = new QHBoxLayout;
-    buttons->addWidget(checkNow);
-    buttons->addWidget(updateNow);
-    buttons->addStretch();
-    v->addLayout(buttons);
-    v->addWidget(updateStatus);
-    connect(updateNow, &QPushButton::clicked, this, [updateNow, updateStatus] {
-        updateNow->setEnabled(false);
-        updateStatus->setText(tr("Downloading the update…"));
-        UpdateCheck::instance().installUpdate();
-    });
-    connect(&UpdateCheck::instance(), &UpdateCheck::progress, updateStatus,
-            [updateStatus](int percent) { updateStatus->setText(tr("Downloading the update… %1%").arg(percent)); });
-    connect(&UpdateCheck::instance(), &UpdateCheck::installed, updateStatus,
-            [updateNow, updateStatus](bool ok, const QString &error) {
-                updateNow->setEnabled(!ok);
-                updateNow->setVisible(!ok);
-                updateStatus->setText(ok ? tr("Update installed. It starts the next time you open Konos.")
-                                         : error.toHtmlEscaped());
-            });
-    connect(checkNow, &QPushButton::clicked, this, [checkNow, updateStatus] {
-        checkNow->setEnabled(false);
-        updateStatus->setText(tr("Checking…"));
-        UpdateCheck::instance().checkNow();
-    });
-    connect(&UpdateCheck::instance(), &UpdateCheck::finished, updateStatus,
-            [checkNow, updateNow, updateStatus](bool newer, const QString &version, const QString &page, const QString &error, bool) {
-                checkNow->setEnabled(true);
-                updateNow->setVisible(newer && UpdateCheck::canSelfUpdate() && !UpdateCheck::instance().appImageUrl().isEmpty());
-                if (!error.isEmpty())
-                    updateStatus->setText(error.toHtmlEscaped());
-                else if (!newer)
-                    updateStatus->setText(tr("Konos %1 is the latest version.").arg(UpdateCheck::currentVersion()));
-                else
-                    updateStatus->setText(
-                        (UpdateCheck::updatedByPacman() ? tr("Konos %1 is out. Update with: sudo pacman -Syu")
-                                                        : tr("Konos %1 is out."))
-                            .arg(version.toHtmlEscaped()) +
-                        QString(" · <a href=\"%1\">%2</a>").arg(page.toHtmlEscaped(), tr("What's new")));
-            });
 
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Diagnostics")));

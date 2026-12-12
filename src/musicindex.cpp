@@ -1,30 +1,37 @@
 #include "datafile.h"
-#include "player.h"
 #include "musicindex.h"
 #include "library.h"
 #include "collation.h"
 #include "prefs.h"
+#include "taglibopen.h"
 
 #include <QCollator>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QQueue>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
-#include <QUrl>
 #include <algorithm>
-#include <vlc/vlc.h>
+#include <taglib/audioproperties.h>
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+#include <taglib/tpropertymap.h>
+#include <taglib/tvariant.h>
 
 namespace {
-const int kMaxInFlight = 4;
-
 bool before(const QString &a, const QString &b) { return textBefore(a, b); }
+
+QString artCacheFolder()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/art";
+}
 
 QString indexFile()
 {
@@ -241,6 +248,84 @@ void MusicIndex::save() const
     DataFile::write(indexFile(), QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
+MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, const QString &artCacheDir)
+{
+    Track t;
+    t.path = path;
+    t.mtime = mtime;
+
+    auto fromTl = [](const TagLib::String &s) { return QString::fromUtf8(s.toCString(true)).trimmed(); };
+
+    TagLib::FileRef ref = openTagLibFile(path, true);
+    if (ref.isNull())
+        return t;
+
+    if (const TagLib::Tag *tag = ref.tag()) {
+        t.title = fromTl(tag->title());
+        t.artist = fromTl(tag->artist());
+        t.album = fromTl(tag->album());
+        t.genre = fromTl(tag->genre());
+        t.number = int(tag->track());
+        t.year = int(tag->year());
+    }
+
+    const TagLib::PropertyMap props = ref.properties();
+    auto firstProp = [&](const char *key) -> QString {
+        const auto it = props.find(key);
+        if (it == props.end() || it->second.isEmpty())
+            return {};
+        return fromTl(it->second.front());
+    };
+    t.albumArtist = firstProp("ALBUMARTIST");
+    if (t.albumArtist.isEmpty())
+        t.albumArtist = firstProp("ALBUM ARTIST");
+    if (t.year == 0) {
+        static const QRegularExpression yearRe("(\\d{4})");
+        const QString date = firstProp("DATE");
+        const auto ym = yearRe.match(date.isEmpty() ? firstProp("ORIGINALDATE") : date);
+        if (ym.hasMatch() && ym.captured(1).toInt() > 1000)
+            t.year = ym.captured(1).toInt();
+    }
+
+    if (const TagLib::AudioProperties *ap = ref.audioProperties())
+        t.duration = qMax<qint64>(0, qint64(ap->lengthInMilliseconds()));
+
+    if (!artCacheDir.isEmpty()) {
+        const auto pics = ref.complexProperties("PICTURE");
+        if (!pics.isEmpty()) {
+            const TagLib::VariantMap *chosen = &pics.front();
+            for (const auto &pic : pics) {
+                const auto pt = pic.find("pictureType");
+                if (pt != pic.end() && fromTl(pt->second.toString()).compare("Front Cover", Qt::CaseInsensitive) == 0) {
+                    chosen = &pic;
+                    break;
+                }
+            }
+            const auto dataIt = chosen->find("data");
+            if (dataIt != chosen->end()) {
+                const TagLib::ByteVector bv = dataIt->second.toByteVector();
+                if (!bv.isEmpty()) {
+                    QString ext = QStringLiteral(".jpg");
+                    if (const auto mt = chosen->find("mimeType"); mt != chosen->end()) {
+                        const QString mime = fromTl(mt->second.toString()).toLower();
+                        if (mime.contains("png"))
+                            ext = QStringLiteral(".png");
+                        else if (mime.contains("webp"))
+                            ext = QStringLiteral(".webp");
+                    }
+                    const QByteArray bytes(bv.data(), int(bv.size()));
+                    const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Md5).toHex());
+                    const QString artPath = artCacheDir + '/' + hash + ext;
+                    if (!QFileInfo::exists(artPath))
+                        DataFile::write(artPath, bytes);
+                    t.art = artPath;
+                }
+            }
+        }
+    }
+    return t;
+}
+
 void MusicIndex::rescan()
 {
     m_loaded = true;
@@ -250,13 +335,22 @@ void MusicIndex::rescan()
     }
     m_scanning = true;
     m_notify.start();
-    // Walking a big collection takes a moment; do it off the UI thread.
+    // Walk and parse tags with TagLib off the UI thread.
     // Track visited canonical directories so symlink loops can never hang or OOM.
     const QStringList roots = musicRoots();
-    QThread *walker = QThread::create([this, roots] {
-        QHash<QString, qint64> files;
+    const QSet<QString> excluded = m_excluded;
+    const QString artDir = artCacheFolder();
+    QHash<QString, qint64> known;
+    known.reserve(m_tracks.size());
+    for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it)
+        known.insert(it.key(), it->mtime);
+
+    QThread *walker = QThread::create([this, roots, excluded, known, artDir] {
+        QSet<QString> existing;
+        QList<Track> updated;
         QSet<QString> visitedDirs;
         QQueue<QString> pendingDirs;
+        QDir().mkpath(artDir);
         for (const QString &root : roots) {
             const QString canon = QFileInfo(root).canonicalFilePath();
             if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
@@ -278,150 +372,59 @@ void MusicIndex::rescan()
                     }
                 } else {
                     const QString p = fi.absoluteFilePath();
-                    if (Library::isAudioFile(p) && !files.contains(p))
-                        files.insert(p, fi.lastModified().toSecsSinceEpoch());
+                    if (!Library::isAudioFile(p) || existing.contains(p))
+                        continue;
+                    existing.insert(p);
+                    if (excluded.contains(QDir::cleanPath(p)))
+                        continue;
+                    const qint64 mtime = fi.lastModified().toSecsSinceEpoch();
+                    const auto it = known.constFind(p);
+                    if (it == known.constEnd() || it.value() != mtime)
+                        updated.append(readTrackTags(p, mtime, artDir));
                 }
             }
         }
-        QMetaObject::invokeMethod(this, [this, files] { scanned(files); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, existing, updated] { scanned(existing, updated); }, Qt::QueuedConnection);
     });
     connect(walker, &QThread::finished, walker, &QObject::deleteLater);
     walker->start(QThread::LowPriority);
 }
 
-void MusicIndex::scanned(const QHash<QString, qint64> &files)
+void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> &updated)
 {
     m_scanning = false;
-    bool dropped = false;
+    bool changedAny = false;
     for (auto it = m_tracks.begin(); it != m_tracks.end();) {
-        if (!files.contains(it.key()) || m_excluded.contains(QDir::cleanPath(it.key()))) {
+        if (!existingFiles.contains(it.key()) || m_excluded.contains(QDir::cleanPath(it.key()))) {
             it = m_tracks.erase(it);
-            dropped = true;
+            changedAny = true;
         } else {
             ++it;
         }
     }
-    m_queue.clear();
-    for (auto it = files.begin(); it != files.end(); ++it) {
-        if (m_excluded.contains(QDir::cleanPath(it.key())))
+    for (const Track &t : updated) {
+        if (m_excluded.contains(QDir::cleanPath(t.path)))
             continue;
-        const auto known = m_tracks.constFind(it.key());
-        if (known == m_tracks.constEnd() || known->mtime != it.value())
-            m_queue.enqueue({it.key(), it.value()});
-    }
-    if (dropped)
-        m_save.start();
-    m_notify.start();
-    if (m_rescanAgain) {
-        m_rescanAgain = false;
-        rescan();
-        return;
-    }
-    pump();
-}
-
-static void onParsed(const libvlc_event_t *event, void *opaque)
-{
-    if (event->u.media_parsed_changed.new_status == 0)
-        return;
-    auto *self = static_cast<MusicIndex *>(opaque);
-    auto *media = static_cast<libvlc_media_t *>(event->p_obj);
-    libvlc_media_retain(media);
-    QMetaObject::invokeMethod(self, "onParsedQueued", Qt::QueuedConnection, Q_ARG(void *, media));
-}
-
-void MusicIndex::pump()
-{
-    if (m_queue.isEmpty())
-        return;
-    if (!m_vlc) {
-        m_vlc = Player::parserInstance(); // shared with Durations
-        if (!m_vlc) {
-            m_queue.clear();
-            return;
-        }
-    }
-    while (m_inFlight < kMaxInFlight && !m_queue.isEmpty()) {
-        const auto job = m_queue.dequeue();
-        libvlc_media_t *media = libvlc_media_new_path(m_vlc, QFile::encodeName(job.first).constData());
-        if (!media)
-            continue;
-        m_parsing.insert(media, job);
-        ++m_inFlight;
-        libvlc_event_attach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-        if (libvlc_media_parse_with_options(
-                media, libvlc_media_parse_flag_t(libvlc_media_parse_local | libvlc_media_fetch_local), 10000) != 0) {
-            libvlc_event_detach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-            m_parsing.remove(media);
-            libvlc_media_release(media);
-            --m_inFlight;
-        }
-    }
-}
-
-void MusicIndex::onParsedQueued(void *media)
-{
-    parsed(static_cast<libvlc_media_t *>(media));
-}
-
-void MusicIndex::parsed(libvlc_media_t *media)
-{
-    if (!m_parsing.contains(media)) {
-        libvlc_media_release(media); // release the retain from onParsed
-        return;
-    }
-    const auto job = m_parsing.take(media);
-    --m_inFlight;
-    auto meta = [media](libvlc_meta_t m) {
-        char *v = libvlc_media_get_meta(media, m);
-        const QString s = v ? QString::fromUtf8(v).trimmed() : QString();
-        libvlc_free(v);
-        return s;
-    };
-    Track t;
-    t.path = job.first;
-    t.mtime = job.second;
-    t.title = meta(libvlc_meta_Title);
-    // libVLC reports the file name as the title when there's no tag.
-    if (t.title == QFileInfo(t.path).fileName())
-        t.title.clear();
-    t.artist = meta(libvlc_meta_Artist);
-    t.albumArtist = meta(libvlc_meta_AlbumArtist);
-    t.album = meta(libvlc_meta_Album);
-    t.genre = meta(libvlc_meta_Genre);
-    t.number = meta(libvlc_meta_TrackNumber).section('/', 0, 0).toInt();
-    // "2019", "2019-05-01" or "2019-05-01T00:00:00Z": take the year.
-    static const QRegularExpression yearRe("(\\d{4})");
-    const QRegularExpressionMatch ym = yearRe.match(meta(libvlc_meta_Date));
-    if (ym.hasMatch() && ym.captured(1).toInt() > 1000)
-        t.year = ym.captured(1).toInt();
-    const QString art = meta(libvlc_meta_ArtworkURL);
-    if (art.startsWith("file://"))
-        t.art = QUrl(art).toLocalFile();
-    const libvlc_time_t d = libvlc_media_get_duration(media);
-    t.duration = d > 0 ? d : 0;
-    libvlc_event_detach(libvlc_media_event_manager(media), libvlc_MediaParsedChanged, onParsed, this);
-    libvlc_media_release(media); // table ref
-    libvlc_media_release(media); // retain from onParsed
-
-    if (!m_excluded.contains(QDir::cleanPath(t.path))) {
         const Track old = m_tracks.value(t.path);
         m_tracks.insert(t.path, t);
         if (old.art != t.art)
             Thumbnailer::instance().forget(t.path);
-        m_save.start();
-        if (!m_notify.isActive())
-            m_notify.start();
+        changedAny = true;
     }
-    pump();
-    if (!isScanning())
-        m_notify.start(50);
+    if (changedAny) {
+        resolveAlbumArtists();
+        m_save.start();
+    }
+    m_notify.start(50);
+    if (m_rescanAgain) {
+        m_rescanAgain = false;
+        rescan();
+    }
 }
 
 void MusicIndex::excludeTracks(const QStringList &paths)
 {
     bool modified = false;
-    QSet<QString> drop;
     for (const QString &p : paths) {
         if (p.isEmpty())
             continue;
@@ -430,19 +433,8 @@ void MusicIndex::excludeTracks(const QStringList &paths)
             m_excluded.insert(clean);
             modified = true;
         }
-        drop.insert(p);
-        drop.insert(clean);
         if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
             modified = true;
-    }
-    if (!drop.isEmpty() && !m_queue.isEmpty()) {
-        QQueue<QPair<QString, qint64>> kept;
-        while (!m_queue.isEmpty()) {
-            const auto job = m_queue.dequeue();
-            if (!drop.contains(job.first) && !drop.contains(QDir::cleanPath(job.first)))
-                kept.enqueue(job);
-        }
-        m_queue = kept;
     }
     if (modified) {
         resolveAlbumArtists();
@@ -454,26 +446,14 @@ void MusicIndex::excludeTracks(const QStringList &paths)
 void MusicIndex::removeTracks(const QStringList &paths)
 {
     bool modified = false;
-    QSet<QString> drop;
     for (const QString &p : paths) {
         if (p.isEmpty())
             continue;
         const QString clean = QDir::cleanPath(p);
-        drop.insert(p);
-        drop.insert(clean);
         if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
             modified = true;
         if (m_excluded.remove(clean))
             modified = true;
-    }
-    if (!drop.isEmpty() && !m_queue.isEmpty()) {
-        QQueue<QPair<QString, qint64>> kept;
-        while (!m_queue.isEmpty()) {
-            const auto job = m_queue.dequeue();
-            if (!drop.contains(job.first) && !drop.contains(QDir::cleanPath(job.first)))
-                kept.enqueue(job);
-        }
-        m_queue = kept;
     }
     if (modified) {
         resolveAlbumArtists();

@@ -31,7 +31,6 @@
 #include "opensubtitles.h"
 #include "subtitleoverlay.h"
 #include "theme.h"
-#include "updatecheck.h"
 #include "version.h"
 #include "videowidget.h"
 #include "widgets.h"

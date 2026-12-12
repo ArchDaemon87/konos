@@ -36,7 +36,6 @@
 #include "opensubtitles.h"
 #include "subtitleoverlay.h"
 #include "theme.h"
-#include "updatecheck.h"
 #include "version.h"
 #include "videowidget.h"
 #include "widgets.h"
@@ -118,43 +117,9 @@ void MainWindow::buildUi()
     m_video = new VideoWidget(m_player, m_videoArea);
     videoLay->addWidget(m_video);
     m_toast = new Toast(m_videoArea);
-    // Update notices go over the whole window (the library or the player).
+    // Window-wide notices (library actions, etc.) go over both library and player views.
     m_updateToast = new Toast(this);
     m_updateToast->setBottomMargin(96);
-    connect(&UpdateCheck::instance(), &UpdateCheck::finished, this,
-            [this](bool newer, const QString &version, const QString &page, const QString &, bool manual) {
-                if (!newer || manual)
-                    return;
-                m_updateToast->raise();
-                if (UpdateCheck::canSelfUpdate() && !UpdateCheck::instance().appImageUrl().isEmpty()) {
-                    m_updateToast->showAt(Toast::Bottom, tr("Konos %1 is out.").arg(version), tr("Update Now"), [this] {
-                        m_updateToast->showAt(Toast::Bottom, tr("Downloading the update…"), {}, {}, 600000);
-                        UpdateCheck::instance().installUpdate();
-                    }, 20000);
-                    return;
-                }
-                m_updateToast->showAt(Toast::Bottom,
-                                      UpdateCheck::updatedByPacman()
-                                          ? tr("Konos %1 is out. Update with: sudo pacman -Syu").arg(version)
-                                          : tr("Konos %1 is out.").arg(version),
-                                      tr("What's New"), [page] {
-                                          const QUrl u(page);
-                                          if (u.isValid() && (u.scheme() == "https" || u.scheme() == "http"))
-                                              QDesktopServices::openUrl(u);
-                                      }, 15000);
-            });
-    connect(&UpdateCheck::instance(), &UpdateCheck::progress, this, [this](int percent) {
-        m_updateToast->showAt(Toast::Bottom, tr("Downloading the update… %1%").arg(percent), {}, {}, 600000);
-    });
-    connect(&UpdateCheck::instance(), &UpdateCheck::installed, this, [this](bool ok, const QString &error) {
-        m_updateToast->raise();
-        if (ok)
-            m_updateToast->showAt(Toast::Bottom, tr("Update installed. It starts the next time you open Konos."), {}, {}, 10000);
-        else
-            m_updateToast->showAt(Toast::Bottom, error, {}, {}, 10000);
-    });
-    if (qEnvironmentVariableIsEmpty("KONOS_SCRIPT")) // not during scripted test runs
-        QTimer::singleShot(5000, this, [] { UpdateCheck::instance().checkAutomatically(); });
     m_timeline = new SubtitleTimeline(m_player, m_videoArea);
     m_timeline->hide();
     m_infoCard = new MediaInfoCard(m_player, m_videoArea);

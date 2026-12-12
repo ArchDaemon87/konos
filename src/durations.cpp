@@ -3,6 +3,7 @@
 #include "durations.h"
 #include "library.h"
 #include "musicindex.h"
+#include "taglibopen.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -11,6 +12,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
+#include <QThreadPool>
+#include <taglib/audioproperties.h>
+#include <taglib/fileref.h>
 #include <vlc/vlc.h>
 
 namespace {
@@ -90,14 +94,33 @@ qint64 Durations::duration(const QString &location)
 void Durations::pump()
 {
     while (m_parsing.size() < 2 && !m_queue.isEmpty()) {
+        const QString path = m_queue.dequeue();
+        if (Library::isAudioFile(path)) {
+            QThreadPool::globalInstance()->start([this, path] {
+                TagLib::FileRef ref = openTagLibFile(path, true);
+                const qint64 ms = (!ref.isNull() && ref.audioProperties())
+                                      ? qint64(ref.audioProperties()->lengthInMilliseconds())
+                                      : -1;
+                const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
+                QMetaObject::invokeMethod(this, [this, path, ms, mtime] {
+                    m_queued.remove(path);
+                    if (ms >= 0) {
+                        m_byPath.insert(path, {mtime, ms});
+                        m_saveTimer.start();
+                    }
+                    emit ready(path);
+                    pump();
+                }, Qt::QueuedConnection);
+            });
+            continue;
+        }
         if (!m_vlc) {
-            m_vlc = Player::parserInstance(); // shared with the music index
+            m_vlc = Player::parserInstance();
             if (!m_vlc) {
                 m_queue.clear();
                 return;
             }
         }
-        const QString path = m_queue.dequeue();
         libvlc_media_t *media = libvlc_media_new_path(m_vlc, QFile::encodeName(path).constData());
         if (!media) {
             m_queued.remove(path);

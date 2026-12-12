@@ -3,17 +3,13 @@
 #include <QHash>
 #include <QList>
 #include <QObject>
-#include <QQueue>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
 
-struct libvlc_instance_t;
-struct libvlc_media_t;
-
 // Tags (title, artist, album, genre, cover) of everything in the music folders,
-// read with libVLC in the background and kept in music.json so only new or
-// changed files are read again. Powers Music → Songs / Albums / Artists / Genres.
+// read directly with TagLib on a background thread and kept in music.json so
+// only new or changed files are read again. Powers Music → Songs / Albums / Artists / Genres.
 class MusicIndex : public QObject {
     Q_OBJECT
 public:
@@ -53,7 +49,10 @@ public:
     // Loads the saved index and checks the music folders for changes (once).
     void ensureScanned();
     void rescan();
-    bool isScanning() const { return m_scanning || m_inFlight > 0 || !m_queue.isEmpty(); }
+    bool isScanning() const { return m_scanning; }
+
+    // Reads tags, duration, and optional cached embedded artwork via TagLib.
+    static Track readTrackTags(const QString &path, qint64 mtime = 0, const QString &artCacheDir = {});
 
     QList<Track> tracks() const; // title order
     // Optionally only what's inside another group (e.g. one artist's albums).
@@ -91,25 +90,16 @@ public:
 signals:
     void changed();
 
-private slots:
-    void onParsedQueued(void *media); // libVLC's "parsed" event, moved to the UI thread
-
 private:
     MusicIndex();
     void load();
     void save() const;
-    void scanned(const QHash<QString, qint64> &files);
-    void pump();
-    void parsed(libvlc_media_t *media);
+    void scanned(const QSet<QString> &existingFiles, const QList<Track> &updated);
     static QString groupKey(const Track &t, Field field);
     void resolveAlbumArtists(); // fills in impliedAlbumArtist
 
-    libvlc_instance_t *m_vlc = nullptr;
     QHash<QString, Track> m_tracks;
     QSet<QString> m_excluded;
-    QQueue<QPair<QString, qint64>> m_queue;
-    QHash<libvlc_media_t *, QPair<QString, qint64>> m_parsing;
-    int m_inFlight = 0;
     bool m_loaded = false, m_scanning = false, m_rescanAgain = false;
     QTimer m_notify, m_save;
 };

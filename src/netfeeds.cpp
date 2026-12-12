@@ -1,6 +1,6 @@
 #include "netfeeds.h"
 #include "prefs.h"
-#include "updatecheck.h"
+#include "version.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -24,7 +24,7 @@ namespace {
 QNetworkRequest request(const QUrl &url)
 {
     QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, "Konos/" + UpdateCheck::currentVersion());
+    req.setHeader(QNetworkRequest::UserAgentHeader, "Konos/" KONOS_VERSION);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(20000);
     // Some feed hosts (NPR's CDN) stall Qt's HTTP/2 requests; HTTP/1.1 works everywhere.

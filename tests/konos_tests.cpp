@@ -28,10 +28,12 @@
 #include "prefs.h"
 #include "shortcuts.h"
 #include "subtitleparse.h"
+#include "taglibopen.h"
 #include "theme.h"
 #include "translator.h"
-#include "updatemanifest.h"
-#include "versioncmp.h"
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+#include <taglib/tpropertymap.h>
 
 namespace {
 
@@ -203,8 +205,6 @@ class KonosTests : public QObject
 {
     Q_OBJECT
 private slots:
-    void versionOrder_data();
-    void versionOrder();
     void srtParsesCues();
     void srtWithBracketedEventsText();
     void vttParsesCues();
@@ -214,9 +214,6 @@ private slots:
     void cuesAreSortedAndInvalidOnesDropped();
     void simultaneousCuesPreserveOrder();
     void nonSubtitleDataGivesNothing();
-    void updateManifest();
-    void updateManifestRejectsBadData_data();
-    void updateManifestRejectsBadData();
     void dataFileRoundTripAndRecovery();
     void prefsCacheAndReload();
     void fileKinds_data();
@@ -243,36 +240,9 @@ private slots:
     void deleteFilesFromDriveSafelyCleansEmptySubdirs();
     void musicExclusionAndLibraryForget();
     void nativeSpectrumFftSeparatesFrequencies();
+    void tagLibReadsAudioTagsAndDuration();
     void windowLoadsAndAnswersTheKeyboard();
 };
-
-void KonosTests::versionOrder_data()
-{
-    QTest::addColumn<QString>("a");
-    QTest::addColumn<QString>("b");
-    QTest::addColumn<int>("sign");
-
-    QTest::newRow("same") << "0.7.13" << "0.7.13" << 0;
-    QTest::newRow("v prefix") << "v0.7.13" << "0.7.13" << 0;
-    QTest::newRow("missing part") << "1.0" << "1.0.0" << 0;
-    QTest::newRow("numbers not text") << "0.7.9" << "0.7.10" << -1;
-    QTest::newRow("beta before release") << "0.7.13-beta" << "0.7.13" << -1;
-    QTest::newRow("rc before release") << "0.7.13-rc" << "0.7.13" << -1;
-    QTest::newRow("beta before rc") << "0.7.13-beta" << "0.7.13-rc" << -1;
-    QTest::newRow("beta numbers") << "0.7.13-beta.2" << "0.7.13-beta.10" << -1;
-    QTest::newRow("next beta") << "0.7.14-beta" << "0.7.13" << 1;
-    QTest::newRow("major") << "1.0.0" << "0.9.9" << 1;
-}
-
-void KonosTests::versionOrder()
-{
-    QFETCH(QString, a);
-    QFETCH(QString, b);
-    QFETCH(int, sign);
-
-    const int got = compareVersions(a, b);
-    QCOMPARE(got < 0 ? -1 : got > 0 ? 1 : 0, sign);
-}
 
 void KonosTests::srtParsesCues()
 {
@@ -419,62 +389,6 @@ void KonosTests::simultaneousCuesPreserveOrder()
 void KonosTests::nonSubtitleDataGivesNothing()
 {
     QVERIFY(parseSubtitleCues("just some text\nwith no timings\n").isEmpty());
-}
-
-void KonosTests::updateManifest()
-{
-    const QByteArray json = R"({
-        "version": "0.7.14-beta",
-        "page": "https://github.com/TheDoodAbides87/konos/releases",
-        "appimage": {
-            "url": "https://github.com/TheDoodAbides87/konos/releases/download/v0.8.2/Konos-0.8.2-x86_64.AppImage",
-            "size": 123456,
-            "sha256": "ABCDEF"
-        }
-    })";
-
-    UpdateManifest m;
-    QVERIFY(parseUpdateManifest(json, m));
-    QCOMPARE(m.version, QStringLiteral("0.7.14-beta"));
-    QCOMPARE(m.page, QStringLiteral("https://github.com/TheDoodAbides87/konos/releases"));
-    QCOMPARE(m.appImageUrl,
-             QStringLiteral("https://github.com/TheDoodAbides87/konos/releases/download/v0.8.2/Konos-0.8.2-x86_64.AppImage"));
-    QCOMPARE(m.appImageSize, qint64(123456));
-    QCOMPARE(m.appImageSha256, QStringLiteral("abcdef"));
-
-    // A release without an AppImage is still a valid manifest.
-    UpdateManifest noImage;
-    QVERIFY(parseUpdateManifest(R"({"version": "0.7.14"})", noImage));
-    QVERIFY(noImage.appImageUrl.isEmpty());
-    QCOMPARE(noImage.appImageSize, qint64(-1));
-}
-
-void KonosTests::updateManifestRejectsBadData_data()
-{
-    QTest::addColumn<QByteArray>("json");
-    QTest::newRow("not JSON") << QByteArray("not json");
-    QTest::newRow("not an object") << QByteArray("[1, 2]");
-    QTest::newRow("no version") << QByteArray(R"({"page": "x"})");
-    QTest::newRow("blank version") << QByteArray(R"({"version": "  "})");
-    QTest::newRow("image without url") << QByteArray(R"({"version": "1.0", "appimage": {"size": 1}})");
-    QTest::newRow("http appimage url")
-        << QByteArray(R"({"version": "1.0", "appimage": {"url": "http://example.com/a.AppImage", "size": 10, "sha256": "abcd"}})");
-    QTest::newRow("file page url") << QByteArray(R"({"version": "1.0", "page": "file:///etc/passwd"})");
-    QTest::newRow("javascript page url") << QByteArray(R"json({"version": "1.0", "page": "javascript:alert(1)"})json");
-    QTest::newRow("zero appimage size")
-        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 0, "sha256": "abcd"}})");
-    QTest::newRow("missing sha256")
-        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 10}})");
-    QTest::newRow("non-hex sha256")
-        << QByteArray(R"({"version": "1.0", "appimage": {"url": "https://example.com/a.AppImage", "size": 10, "sha256": "zzzz"}})");
-}
-
-void KonosTests::updateManifestRejectsBadData()
-{
-    QFETCH(QByteArray, json);
-
-    UpdateManifest m;
-    QVERIFY(!parseUpdateManifest(json, m));
 }
 
 void KonosTests::dataFileRoundTripAndRecovery()
@@ -1110,6 +1024,62 @@ void KonosTests::nativeSpectrumFftSeparatesFrequencies()
     QCOMPARE(AudioSpectrum::normalizeMode("scope"), QString("wave"));
     QCOMPARE(AudioSpectrum::normalizeMode("goom"), QString("spectrum"));
     QCOMPARE(AudioSpectrum::normalizeMode("spectrometer"), QString("spectrum"));
+}
+
+void KonosTests::tagLibReadsAudioTagsAndDuration()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString wavPath = dir.filePath("melissa.wav");
+    // Write a valid 1-second 44.1 kHz 16-bit mono WAV file.
+    {
+        QFile f(wavPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        const quint32 sampleRate = 44100;
+        const quint16 channels = 1;
+        const quint16 bitsPerSample = 16;
+        const quint32 dataBytes = sampleRate * channels * (bitsPerSample / 8);
+        const quint32 riffSize = 36 + dataBytes;
+        const quint32 byteRate = sampleRate * channels * (bitsPerSample / 8);
+        const quint16 blockAlign = channels * (bitsPerSample / 8);
+        QByteArray hdr;
+        auto put32 = [&](quint32 v) { hdr.append(reinterpret_cast<const char *>(&v), 4); };
+        auto put16 = [&](quint16 v) { hdr.append(reinterpret_cast<const char *>(&v), 2); };
+        hdr.append("RIFF", 4); put32(riffSize); hdr.append("WAVE", 4);
+        hdr.append("fmt ", 4); put32(16); put16(1); put16(channels); put32(sampleRate);
+        put32(byteRate); put16(blockAlign); put16(bitsPerSample);
+        hdr.append("data", 4); put32(dataBytes);
+        f.write(hdr);
+        f.write(QByteArray(int(dataBytes), '\0'));
+    }
+
+    // Write tags using TagLib, then verify MusicIndex::readTrackTags reads them cleanly.
+    {
+        TagLib::FileRef ref = openTagLibFile(wavPath, false);
+        QVERIFY(!ref.isNull() && ref.tag() != nullptr);
+        ref.tag()->setTitle("Satan's Fall");
+        ref.tag()->setArtist("Mercyful Fate");
+        ref.tag()->setAlbum("Melissa");
+        ref.tag()->setGenre("Heavy Metal");
+        ref.tag()->setTrack(6);
+        ref.tag()->setYear(1983);
+        TagLib::PropertyMap props = ref.properties();
+        props.replace("ALBUMARTIST", TagLib::StringList("Mercyful Fate"));
+        ref.setProperties(props);
+        QVERIFY(ref.save());
+    }
+
+    const MusicIndex::Track t = MusicIndex::readTrackTags(wavPath, 12345);
+    QCOMPARE(t.path, wavPath);
+    QCOMPARE(t.mtime, qint64(12345));
+    QCOMPARE(t.title, QStringLiteral("Satan's Fall"));
+    QCOMPARE(t.artist, QStringLiteral("Mercyful Fate"));
+    QCOMPARE(t.albumArtist, QStringLiteral("Mercyful Fate"));
+    QCOMPARE(t.album, QStringLiteral("Melissa"));
+    QCOMPARE(t.genre, QStringLiteral("Heavy Metal"));
+    QCOMPARE(t.number, 6);
+    QCOMPARE(t.year, 1983);
+    QVERIFY(t.duration >= 950 && t.duration <= 1050);
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

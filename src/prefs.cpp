@@ -33,8 +33,6 @@ static const QHash<QString, QVariant> &defaults()
         {"ui/rightTab", 0},
         {"startup/confirmDialogs", true},
         {"startup/restoreSession", false},
-        {"updates/check", true},
-        {"updates/lastCheck", 0},
         {"diag/developer", false},
         {"diag/saveLog", false},
         {"diag/logFile", QDir::homePath() + "/konos.log"},

@@ -3,16 +3,11 @@
 #include <QCache>
 #include <QObject>
 #include <QQueue>
-#include <QTimer>
 #include <QVector>
 
-struct libvlc_instance_t;
-struct libvlc_media_player_t;
-
 // Loudness outline of an audio (or video) file for the seek bar and the
-// subtitle timeline. libVLC decodes the file
-// to 8 kHz mono as fast as it can (about a second per ten minutes of audio);
-// the result is cached on disk so each file is only decoded once.
+// subtitle timeline. Decodes the audio stream directly with libavformat and
+// libavcodec on a background worker thread and caches the result on disk.
 class Waveform : public QObject {
     Q_OBJECT
 public:
@@ -25,31 +20,25 @@ public:
     // empty until peaks() has finished for this path.
     QVector<float> detail(const QString &path);
 
+    // Synchronous 10 ms loudness peak extraction via libavcodec (exposed for tests).
+    static QVector<float> decodeBuckets(const QString &path);
+
     static constexpr int kBins = 1000;
     static constexpr int kDetailRate = 20;
 
-    // Decoder side, filled from libVLC's thread.
-    struct Job;
-
 signals:
     void ready(const QString &path);
-
-private slots:
-    void jobEnded(quint64 jobId); // libVLC's end/error event, moved to the UI thread
 
 private:
     Waveform();
     QString cacheFile(const QString &path, const char *suffix = ".bin") const;
     void start();
-    void finish(bool ok);
+    void finish(const QString &path, const QVector<float> &buckets);
 
-    libvlc_instance_t *m_vlc = nullptr;
-    libvlc_media_player_t *m_mp = nullptr;
-    Job *m_job = nullptr;
-    quint64 m_nextJobId = 1;
+    bool m_running = false;
+    QString m_current;
     QQueue<QString> m_queue;
     QCache<QString, QVector<float>> m_memory;
     QString m_detailPath; // the one detailed outline kept in memory
     QVector<float> m_detail;
-    QTimer m_timeout;
 };

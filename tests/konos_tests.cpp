@@ -16,6 +16,7 @@
 #include "collation.h"
 #include "datafile.h"
 #include "drives.h"
+#include "durations.h"
 #include "filedialogs.h"
 #include "filepicker.h"
 #include "librarylocation.h"
@@ -31,6 +32,7 @@
 #include "taglibopen.h"
 #include "theme.h"
 #include "translator.h"
+#include "waveform.h"
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
 #include <taglib/tpropertymap.h>
@@ -242,6 +244,7 @@ private slots:
     void nativeSpectrumFftSeparatesFrequencies();
     void tagLibReadsAudioTagsAndDuration();
     void nativeSubtitleCueLookupHandlesOverlapAndDelay();
+    void libavWaveformAndDurationProbe();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1104,6 +1107,46 @@ void KonosTests::nativeSubtitleCueLookupHandlesOverlapAndDelay()
     // Duration factor 1.5 extends 6000..8000 to 6000..9000.
     QCOMPARE(Player::subtitleTextAt(cues, 8500, 0, 1.5f), QString("Later line"));
     QCOMPARE(Player::subtitleTextAt(cues, 9100, 0, 1.5f), QString());
+}
+
+void KonosTests::libavWaveformAndDurationProbe()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString wavPath = dir.filePath("tone.wav");
+    {
+        QFile f(wavPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        const quint32 sampleRate = 44100;
+        const quint16 channels = 1;
+        const quint16 bitsPerSample = 16;
+        const quint32 numSamples = sampleRate; // 1.0 s
+        const quint32 dataBytes = numSamples * channels * (bitsPerSample / 8);
+        const quint32 riffSize = 36 + dataBytes;
+        const quint32 byteRate = sampleRate * channels * (bitsPerSample / 8);
+        const quint16 blockAlign = channels * (bitsPerSample / 8);
+        QByteArray hdr;
+        auto put32 = [&](quint32 v) { hdr.append(reinterpret_cast<const char *>(&v), 4); };
+        auto put16 = [&](quint16 v) { hdr.append(reinterpret_cast<const char *>(&v), 2); };
+        hdr.append("RIFF", 4); put32(riffSize); hdr.append("WAVE", 4);
+        hdr.append("fmt ", 4); put32(16); put16(1); put16(channels); put32(sampleRate);
+        put32(byteRate); put16(blockAlign); put16(bitsPerSample);
+        hdr.append("data", 4); put32(dataBytes);
+        f.write(hdr);
+        QByteArray pcm(int(dataBytes), 0);
+        auto *samples = reinterpret_cast<qint16 *>(pcm.data());
+        for (quint32 i = 0; i < numSamples; ++i)
+            samples[i] = qint16(16384.0 * std::sin(2.0 * 3.14159265 * 440.0 * double(i) / double(sampleRate)));
+        f.write(pcm);
+    }
+
+    const qint64 ms = Durations::probeDurationMs(wavPath);
+    QVERIFY(ms >= 950 && ms <= 1050);
+
+    const QVector<float> buckets = Waveform::decodeBuckets(wavPath);
+    // 1.0 s at 10 ms per bucket = ~100 buckets, each around ~0.5 amplitude.
+    QVERIFY(buckets.size() >= 90 && buckets.size() <= 110);
+    QVERIFY(buckets.at(50) > 0.4f && buckets.at(50) < 0.6f);
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

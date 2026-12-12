@@ -1,27 +1,23 @@
 #include "datafile.h"
-#include "waveform.h"
 #include "library.h"
+#include "waveform.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QSet>
 #include <QStandardPaths>
+#include <QThreadPool>
+#include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <vector>
-#include <vlc/vlc.h>
+#include <cstdint>
 
-struct Waveform::Job {
-    Waveform *owner = nullptr;
-    quint64 id = 0;
-    QString path;
-    std::vector<float> buckets; // loudest sample per 10 ms
-    std::vector<uint8_t> scratch;
-    unsigned inBucket = 0;
-    float current = 0;
-};
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
 
 namespace {
 QSet<QString> &failed()
@@ -30,38 +26,35 @@ QSet<QString> &failed()
     return set;
 }
 
-// smem: VLC asks for a buffer, fills it, then hands it back. Reuse one buffer per job.
-void prerender(void *data, uint8_t **buffer, size_t size)
+float sampleMagnitude(const AVFrame *frame, int index, int channels)
 {
-    auto *job = static_cast<Waveform::Job *>(data);
-    if (job->scratch.size() < size)
-        job->scratch.resize(size);
-    *buffer = job->scratch.data();
-}
+    const AVSampleFormat fmt = AVSampleFormat(frame->format);
+    const bool planar = av_sample_fmt_is_planar(fmt) != 0;
+    const int stride = planar ? 1 : qMax(1, channels);
+    const int pos = index * stride;
+    const uint8_t *buf = frame->extended_data ? frame->extended_data[0] : frame->data[0];
+    if (!buf)
+        return 0.0f;
 
-void postrender(void *data, uint8_t *buffer, int channels, int rate, unsigned samples, unsigned bits, size_t,
-                int64_t)
-{
-    auto *job = static_cast<Waveform::Job *>(data);
-    if (bits == 16 && channels > 0 && rate > 0) {
-        const auto *s = reinterpret_cast<const int16_t *>(buffer);
-        const unsigned per = unsigned(qMax(1, rate / 100));
-        for (unsigned i = 0; i < samples; ++i) {
-            const float v = std::abs(s[i * unsigned(channels)]) / 32768.0f;
-            job->current = qMax(job->current, v);
-            if (++job->inBucket == per) {
-                job->buckets.push_back(job->current);
-                job->current = 0;
-                job->inBucket = 0;
-            }
-        }
+    switch (fmt) {
+    case AV_SAMPLE_FMT_FLT:
+    case AV_SAMPLE_FMT_FLTP:
+        return std::min(1.0f, std::abs(reinterpret_cast<const float *>(buf)[pos]));
+    case AV_SAMPLE_FMT_DBL:
+    case AV_SAMPLE_FMT_DBLP:
+        return std::min(1.0f, float(std::abs(reinterpret_cast<const double *>(buf)[pos])));
+    case AV_SAMPLE_FMT_S16:
+    case AV_SAMPLE_FMT_S16P:
+        return std::abs(float(reinterpret_cast<const int16_t *>(buf)[pos])) / 32768.0f;
+    case AV_SAMPLE_FMT_S32:
+    case AV_SAMPLE_FMT_S32P:
+        return std::abs(float(reinterpret_cast<const int32_t *>(buf)[pos])) / 2147483648.0f;
+    case AV_SAMPLE_FMT_U8:
+    case AV_SAMPLE_FMT_U8P:
+        return std::abs(int(buf[pos]) - 128) / 128.0f;
+    default:
+        return 0.0f;
     }
-}
-
-void onEnded(const libvlc_event_t *, void *opaque)
-{
-    auto *job = static_cast<Waveform::Job *>(opaque);
-    QMetaObject::invokeMethod(job->owner, "jobEnded", Qt::QueuedConnection, Q_ARG(quint64, job->id));
 }
 } // namespace
 
@@ -80,8 +73,6 @@ bool Waveform::supports(const QString &location)
 Waveform::Waveform()
 {
     m_memory.setMaxCost(64);
-    m_timeout.setSingleShot(true);
-    connect(&m_timeout, &QTimer::timeout, this, [this] { finish(false); });
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/waveforms");
 }
 
@@ -111,9 +102,9 @@ QVector<float> Waveform::peaks(const QString &path)
             return out;
         }
     }
-    if (!m_queue.contains(path) && !(m_job && m_job->path == path)) {
+    if (!m_queue.contains(path) && m_current != path) {
         m_queue.enqueue(path);
-        if (!m_job)
+        if (!m_running)
             start();
     }
     return {};
@@ -141,85 +132,110 @@ QVector<float> Waveform::detail(const QString &path)
     return m_detail;
 }
 
-void Waveform::start()
+QVector<float> Waveform::decodeBuckets(const QString &path)
 {
-    if (m_job || m_queue.isEmpty())
-        return;
-    if (!m_vlc) {
-        const char *args[] = {"--quiet", "--no-lua", "--no-video", "--no-sub-autodetect-file", "--no-stats"};
-        m_vlc = libvlc_new(int(std::size(args)), args);
-        if (!m_vlc) {
-            m_queue.clear();
-            return;
+    QVector<float> buckets;
+    AVFormatContext *fmt = nullptr;
+    const QByteArray encoded = QFile::encodeName(path);
+    if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
+        return buckets;
+    auto closeFmt = qScopeGuard([&] { avformat_close_input(&fmt); });
+
+    if (avformat_find_stream_info(fmt, nullptr) < 0)
+        return buckets;
+
+    const AVCodec *codec = nullptr;
+    const int streamIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+    if (streamIdx < 0 || !codec)
+        return buckets;
+
+    // Skip video and subtitle streams while demuxing.
+    for (unsigned i = 0; i < fmt->nb_streams; ++i)
+        if (int(i) != streamIdx)
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx)
+        return buckets;
+    auto freeCtx = qScopeGuard([&] { avcodec_free_context(&ctx); });
+    if (avcodec_parameters_to_context(ctx, fmt->streams[streamIdx]->codecpar) < 0)
+        return buckets;
+    if (avcodec_open2(ctx, codec, nullptr) < 0)
+        return buckets;
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    auto freeIO = qScopeGuard([&] {
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+    });
+    if (!pkt || !frame)
+        return buckets;
+
+    unsigned inBucket = 0;
+    float current = 0.0f;
+    auto consumeFrame = [&] {
+        const int rate = frame->sample_rate > 0 ? frame->sample_rate : ctx->sample_rate;
+        const int channels = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : ctx->ch_layout.nb_channels;
+        const unsigned per = unsigned(qMax(1, rate / 100)); // 10 ms bucket
+        for (int i = 0; i < frame->nb_samples; ++i) {
+            current = qMax(current, sampleMagnitude(frame, i, channels));
+            if (++inBucket >= per) {
+                buckets.append(current);
+                current = 0.0f;
+                inBucket = 0;
+            }
+        }
+    };
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == streamIdx) {
+            if (avcodec_send_packet(ctx, pkt) == 0) {
+                while (avcodec_receive_frame(ctx, frame) == 0) {
+                    consumeFrame();
+                    av_frame_unref(frame);
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (avcodec_send_packet(ctx, nullptr) == 0) {
+        while (avcodec_receive_frame(ctx, frame) == 0) {
+            consumeFrame();
+            av_frame_unref(frame);
         }
     }
-    m_job = new Job;
-    m_job->owner = this;
-    m_job->id = m_nextJobId++;
-    m_job->path = m_queue.dequeue();
-    libvlc_media_t *media = libvlc_media_new_path(m_vlc, QFile::encodeName(m_job->path).constData());
-    if (!media) {
-        finish(false);
-        return;
-    }
-    // Decode to 8 kHz mono and hand the samples over without waiting for the
-    // clock ("no-time-sync"), so a whole song takes a fraction of a second.
-    const QString sout = QString(":sout=#transcode{acodec=s16l,channels=1,samplerate=8000}"
-                                 ":smem{audio-prerender-callback=%1,audio-postrender-callback=%2,audio-data=%3,"
-                                 "no-time-sync}")
-                             .arg(qulonglong(reinterpret_cast<quintptr>(&prerender)))
-                             .arg(qulonglong(reinterpret_cast<quintptr>(&postrender)))
-                             .arg(qulonglong(reinterpret_cast<quintptr>(m_job)));
-    libvlc_media_add_option(media, sout.toUtf8().constData());
-    libvlc_media_add_option(media, ":no-sout-video");
-    libvlc_media_add_option(media, ":no-sout-spu");
-    m_mp = libvlc_media_player_new_from_media(media);
-    libvlc_media_release(media);
-    if (!m_mp) {
-        finish(false);
-        return;
-    }
-    libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-    libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEnded, m_job);
-    libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEnded, m_job);
-    // Videos take longer: the whole file is read for its sound.
-    m_timeout.start(Library::isVideoFile(m_job->path) ? 600000 : 60000);
-    libvlc_media_player_play(m_mp);
+    if (inBucket > 0)
+        buckets.append(current);
+    return buckets;
 }
 
-void Waveform::jobEnded(quint64 jobId)
+void Waveform::start()
 {
-    if (m_job && m_job->id == jobId)
-        finish(true);
+    if (m_running || m_queue.isEmpty())
+        return;
+    m_running = true;
+    m_current = m_queue.dequeue();
+    const QString path = m_current;
+    QThreadPool::globalInstance()->start([this, path] {
+        QVector<float> buckets = decodeBuckets(path);
+        QMetaObject::invokeMethod(this, [this, path, buckets] { finish(path, buckets); }, Qt::QueuedConnection);
+    });
 }
 
-void Waveform::finish(bool ok)
+void Waveform::finish(const QString &path, const QVector<float> &b)
 {
-    m_timeout.stop();
-    if (m_mp) {
-        libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-        libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEnded, m_job);
-        libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEnded, m_job);
-        libvlc_media_player_stop(m_mp); // joins the decoder, so the job is ours again
-        libvlc_media_player_release(m_mp);
-        m_mp = nullptr;
-    }
-    Job *job = m_job;
-    m_job = nullptr;
-    if (!job)
-        return;
-    if (job->inBucket)
-        job->buckets.push_back(job->current);
+    m_running = false;
+    m_current.clear();
 
-    const auto &b = job->buckets;
-    if (!ok || b.size() < 10) {
-        failed().insert(job->path);
+    if (b.size() < 10) {
+        failed().insert(path);
     } else {
         QVector<float> out(kBins, 0.0f);
         for (int i = 0; i < kBins; ++i) {
-            const size_t from = size_t(double(i) * b.size() / kBins);
-            const size_t to = qMax(from + 1, size_t(double(i + 1) * b.size() / kBins));
-            for (size_t j = from; j < to && j < b.size(); ++j)
+            const qsizetype from = qsizetype(double(i) * b.size() / kBins);
+            const qsizetype to = qMax(from + 1, qsizetype(double(i + 1) * b.size() / kBins));
+            for (qsizetype j = from; j < to && j < b.size(); ++j)
                 out[i] = qMax(out[i], b[j]);
         }
         // Scale to the loud parts (ignoring a few spikes) and lift quiet ones a
@@ -232,22 +248,21 @@ void Waveform::finish(bool ok)
             out[i] = std::pow(qMin(1.0f, out[i] / top), 0.75f);
             data[i] = char(quint8(std::lround(out[i] * 255)));
         }
-        DataFile::write(cacheFile(job->path), data);
+        DataFile::write(cacheFile(path), data);
         // Detailed outline: 10 ms buckets folded to kDetailRate per second, same scaling.
-        const size_t per = size_t(100 / kDetailRate);
+        const qsizetype per = qsizetype(100 / kDetailRate);
         QByteArray hi(int((b.size() + per - 1) / per), 0);
         for (int i = 0; i < hi.size(); ++i) {
             float v = 0;
-            for (size_t j = size_t(i) * per; j < size_t(i + 1) * per && j < b.size(); ++j)
+            for (qsizetype j = qsizetype(i) * per; j < qsizetype(i + 1) * per && j < b.size(); ++j)
                 v = qMax(v, b[j]);
             hi[i] = char(quint8(std::lround(std::pow(qMin(1.0f, v / top), 0.75f) * 255)));
         }
-        DataFile::write(cacheFile(job->path, ".hi"), hi);
-        if (m_detailPath == job->path)
+        DataFile::write(cacheFile(path, ".hi"), hi);
+        if (m_detailPath == path)
             m_detailPath.clear();
-        m_memory.insert(job->path, new QVector<float>(out));
-        emit ready(job->path);
+        m_memory.insert(path, new QVector<float>(out));
+        emit ready(path);
     }
-    delete job;
     start();
 }

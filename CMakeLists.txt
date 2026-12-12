@@ -13,6 +13,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Svg OpenGLWidgets DBus
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBVLC REQUIRED IMPORTED_TARGET libvlc)
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
 pkg_check_modules(LIBPULSE QUIET IMPORTED_TARGET libpulse)
 find_library(VLCCORE_LIBRARY vlccore REQUIRED)
 
@@ -28,7 +29,7 @@ if(DEFINED ENV{OPENSUBTITLES_API_KEY} AND NOT "$ENV{OPENSUBTITLES_API_KEY}" STRE
 endif()
 target_link_libraries(konos_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::OpenGLWidgets Qt6::DBus Qt6::Network
-  PkgConfig::LIBVLC PkgConfig::TAGLIB ${VLCCORE_LIBRARY})
+  PkgConfig::LIBVLC PkgConfig::TAGLIB PkgConfig::FFMPEG ${VLCCORE_LIBRARY})
 if(LIBPULSE_FOUND)
   target_compile_definitions(konos_core PUBLIC KONOS_HAS_PULSE)
   target_link_libraries(konos_core PUBLIC PkgConfig::LIBPULSE)

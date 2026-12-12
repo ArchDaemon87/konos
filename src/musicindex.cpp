@@ -14,11 +14,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
 #include <QQueue>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
+#include <thread>
+#include <vector>
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
@@ -316,8 +319,12 @@ MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, c
                     const QByteArray bytes(bv.data(), int(bv.size()));
                     const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Md5).toHex());
                     const QString artPath = artCacheDir + '/' + hash + ext;
-                    if (!QFileInfo::exists(artPath))
-                        DataFile::write(artPath, bytes);
+                    if (!QFileInfo::exists(artPath)) {
+                        static QMutex artWriteMutex;
+                        QMutexLocker lock(&artWriteMutex);
+                        if (!QFileInfo::exists(artPath))
+                            DataFile::write(artPath, bytes);
+                    }
                     t.art = artPath;
                 }
             }
@@ -347,7 +354,7 @@ void MusicIndex::rescan()
 
     QThread *walker = QThread::create([this, roots, excluded, known, artDir] {
         QSet<QString> existing;
-        QList<Track> updated;
+        QList<QPair<QString, qint64>> toParse;
         QSet<QString> visitedDirs;
         QQueue<QString> pendingDirs;
         QDir().mkpath(artDir);
@@ -380,9 +387,32 @@ void MusicIndex::rescan()
                     const qint64 mtime = fi.lastModified().toSecsSinceEpoch();
                     const auto it = known.constFind(p);
                     if (it == known.constEnd() || it.value() != mtime)
-                        updated.append(readTrackTags(p, mtime, artDir));
+                        toParse.append({p, mtime});
                 }
             }
+        }
+        const int count = int(toParse.size());
+        QList<Track> updated(count);
+        const int workers = count >= 16 ? qBound(2, QThread::idealThreadCount(), 8) : 1;
+        if (workers == 1) {
+            for (int i = 0; i < count; ++i)
+                updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(size_t(workers));
+            const int chunk = (count + workers - 1) / workers;
+            for (int w = 0; w < workers; ++w) {
+                const int begin = w * chunk;
+                const int end = qMin(count, begin + chunk);
+                if (begin >= end)
+                    break;
+                pool.emplace_back([begin, end, &toParse, &updated, &artDir] {
+                    for (int i = begin; i < end; ++i)
+                        updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
+                });
+            }
+            for (auto &th : pool)
+                th.join();
         }
         QMetaObject::invokeMethod(this, [this, existing, updated] { scanned(existing, updated); }, Qt::QueuedConnection);
     });

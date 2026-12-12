@@ -12,7 +12,10 @@
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QRadialGradient>
+#include <QScreen>
+#include <QTextLayout>
 #include <QTimer>
+#include <QWindow>
 
 #include <cmath>
 #include <QOpenGLShaderProgram>
@@ -41,10 +44,11 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         m_vinylCache = QPixmap();
         update();
     });
-    // The record slides out and turns while music plays: a timer while it is
-    // visible and moving or spinning, stopped otherwise.
+    // The record slides out and turns while music plays: synced to screen
+    // refresh rate while visible and moving or spinning, stopped otherwise.
     m_vinylTimer = new QTimer(this);
-    m_vinylTimer->setInterval(33);
+    m_vinylTimer->setTimerType(Qt::PreciseTimer);
+    m_vinylTimer->setInterval(16);
     connect(m_vinylTimer, &QTimer::timeout, this, &VideoWidget::stepVinyl);
     connect(player, &Player::stateChanged, this, &VideoWidget::updateVinylTimer);
     connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateVinylTimer);
@@ -52,7 +56,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     m_spectrum = new AudioSpectrum(this);
     m_spectrumTimer = new QTimer(this);
     m_spectrumTimer->setTimerType(Qt::PreciseTimer);
-    m_spectrumTimer->setInterval(16); // ~60 FPS
+    m_spectrumTimer->setInterval(16);
     connect(m_spectrumTimer, &QTimer::timeout, this, &VideoWidget::stepSpectrum);
     connect(player, &Player::stateChanged, this, &VideoWidget::updateSpectrumTimer);
     connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateSpectrumTimer);
@@ -60,8 +64,13 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         updateSpectrumTimer();
         update();
     });
+    connect(player, &Player::seeked, this, [this] {
+        if (m_player->isNativeSubtitleActive())
+            update();
+    });
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
-        if (g == Effects::Crop || g == Effects::VideoAdjust)
+        if (g == Effects::Crop || g == Effects::VideoAdjust ||
+            (g == Effects::SubtitleStyle && m_player->isNativeSubtitleActive()))
             update();
     });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
@@ -74,9 +83,32 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     });
 }
 
+int VideoWidget::frameIntervalMs() const
+{
+    QScreen *scr = (window() && window()->windowHandle()) ? window()->windowHandle()->screen() : screen();
+    const qreal hz = scr ? scr->refreshRate() : 60.0;
+    if (hz >= 30.0 && hz <= 360.0)
+        return qMax(4, qRound(1000.0 / hz));
+    return 16;
+}
+
+void VideoWidget::syncRefreshRate()
+{
+    const int ms = frameIntervalMs();
+    if (m_spectrumTimer && m_spectrumTimer->interval() != ms)
+        m_spectrumTimer->setInterval(ms);
+    if (m_vinylTimer && m_vinylTimer->interval() != ms)
+        m_vinylTimer->setInterval(ms);
+}
+
 void VideoWidget::showEvent(QShowEvent *e)
 {
     QOpenGLWidget::showEvent(e);
+    if (QWindow *win = window() ? window()->windowHandle() : nullptr) {
+        disconnect(m_screenConn);
+        m_screenConn = connect(win, &QWindow::screenChanged, this, [this] { syncRefreshRate(); });
+    }
+    syncRefreshRate();
     updateVinylTimer();
     updateSpectrumTimer();
 }
@@ -489,8 +521,16 @@ void VideoWidget::paintGL()
     glClearColor(GLfloat(bg.redF()), GLfloat(bg.greenF()), GLfloat(bg.blueF()), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     m_titleRect = m_artistRect = m_albumRect = m_visRect = m_vinylRect = QRectF();
-    if (paintVideo())
+    if (paintVideo()) {
+        if (m_player->isNativeSubtitleActive()) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glEnable(GL_BLEND);
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing);
+            paintSubtitles(p);
+        }
         return;
+    }
 
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -501,6 +541,84 @@ void VideoWidget::paintGL()
     } else {
         paintIdle(p);
     }
+}
+
+void VideoWidget::paintSubtitles(QPainter &p) const
+{
+    const QString text = m_player->activeSubtitleText(m_player->time());
+    if (text.isEmpty())
+        return;
+    const QSize frame = m_player->videoSize();
+    const QRectF target = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+    if (target.width() < 40 || target.height() < 40)
+        return;
+
+    const EffectsData &ed = fx().data();
+    const int px = ed.subSizePixels > 0 ? qBound(10, ed.subSizePixels, 140)
+                                        : qBound(14, qRound(target.height() / qMax(6, ed.subSize)), 96);
+    QFont f(ed.subFont.isEmpty() ? font().family() : ed.subFont);
+    f.setPixelSize(px);
+    f.setWeight(QFont::DemiBold);
+    const QFontMetricsF fm(f);
+    const qreal maxW = qMax(80.0, target.width() * 0.90);
+
+    struct Line {
+        QString text;
+        qreal width = 0;
+    };
+    QList<Line> lines;
+    const QStringList paragraphs = text.split('\n');
+    for (const QString &para : paragraphs) {
+        QTextLayout layout(para, f);
+        layout.beginLayout();
+        while (true) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid())
+                break;
+            line.setLineWidth(maxW);
+            const QString seg = para.mid(line.textStart(), line.textLength()).trimmed();
+            if (!seg.isEmpty())
+                lines.append({seg, fm.horizontalAdvance(seg)});
+        }
+        layout.endLayout();
+    }
+    if (lines.isEmpty())
+        return;
+
+    const qreal lineH = fm.height() * 1.12;
+    const qreal totalH = lines.size() * lineH;
+    qreal blockW = 0.0;
+    for (const Line &l : lines)
+        blockW = qMax(blockW, l.width);
+
+    const qreal bottomPad = qMax(20.0, target.height() * 0.045) + ed.subMargin;
+    const qreal topY = qMax(target.top() + 8.0, target.bottom() - bottomPad - totalH);
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (ed.subBackgroundOpacity > 0) {
+        const qreal padX = qMax(10.0, px * 0.45);
+        const qreal padY = qMax(5.0, px * 0.22);
+        const QRectF bgRect(target.center().x() - blockW * 0.5 - padX, topY - padY,
+                            blockW + padX * 2.0, totalH + padY * 2.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, qBound(0, ed.subBackgroundOpacity, 255)));
+        p.drawRoundedRect(bgRect, 6.0, 6.0);
+    }
+
+    QPainterPath textPath;
+    for (int i = 0; i < lines.size(); ++i) {
+        const qreal x = target.center().x() - lines[i].width * 0.5;
+        const qreal baselineY = topY + i * lineH + fm.ascent();
+        textPath.addText(x, baselineY, f, lines[i].text);
+    }
+    if (ed.subOutlineThickness > 0) {
+        QPen outlinePen(ed.subOutline, qMax(1.0, ed.subOutlineThickness * 0.9), Qt::SolidLine, Qt::RoundCap,
+                        Qt::RoundJoin);
+        p.strokePath(textPath, outlinePen);
+    }
+    p.fillPath(textPath, ed.subColor);
+    p.restore();
 }
 
 void VideoWidget::paintAudio(QPainter &p)

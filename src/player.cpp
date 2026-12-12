@@ -3,6 +3,7 @@
 #include "library.h"
 #include "disc.h"
 #include "prefs.h"
+#include "subtitlecues.h"
 #include "version.h"
 #include "vlcvars.h"
 
@@ -134,6 +135,22 @@ Player::Player(QObject *parent) : QObject(parent)
             return;
         m_dirtyGroups.insert(g);
         m_effectsTimer.start();
+    });
+    connect(&SubtitleCues::instance(), &SubtitleCues::ready, this, [this](const QString &key) {
+        if (key != m_nativeSubKey || m_nativeSubTrack < 0)
+            return;
+        if (SubtitleCues::instance().state(key) == SubtitleCues::Failed) {
+            // Extraction failed (e.g. bitmap track or ffmpeg unavailable): fall back to libVLC.
+            const int id = m_nativeSubTrack;
+            m_nativeSubTrack = -1;
+            m_nativeSubKey.clear();
+            if (m_mp)
+                libvlc_video_set_spu(m_mp, id);
+            checkOverlayDecoding();
+            emit tracksChanged();
+        } else {
+            emit frameReady();
+        }
     });
 
     createInstance();
@@ -575,6 +592,8 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_forceSoftware = false;
     }
     m_deferredPlay = false;
+    m_nativeSubTrack = -1;
+    m_nativeSubKey.clear();
     m_location = location;
     m_title.clear();
     m_artist.clear();
@@ -684,20 +703,108 @@ void Player::restoreSessionState()
     applyAll();
 }
 
-// GPU frames in memory-output mode can't have subtitles/menu highlights blended
-// onto them, and VLC's software video filters can't process them.
+// GPU frames in memory-output mode can't have VLC-blended subtitles/menu
+// highlights. Text subtitles render natively in VideoWidget to keep VA-API on;
+// bitmap tracks and styled ASS tracks fall back to software decoding.
 bool Player::needsSoftwareDecoding() const
 {
-    return m_mp && libvlc_video_get_spu(m_mp) >= 0;
+    return m_mp && libvlc_video_get_spu(m_mp) >= 0 && !isNativeSubtitleActive();
+}
+
+bool Player::tryActivateNativeSubtitle(int id)
+{
+    if (!m_mp || id < 0 || !m_hwDecode || m_location.isEmpty() || Disc::isDiscLocation(m_location))
+        return false;
+
+    const auto subs = subtitleTrackList();
+    int embeddedIndex = 0;
+    const SubtitleTrack *chosen = nullptr;
+    for (const SubtitleTrack &t : subs) {
+        if (t.id == id) {
+            chosen = &t;
+            break;
+        }
+        if (!t.external)
+            ++embeddedIndex;
+    }
+    if (!chosen)
+        return false;
+
+    // Bitmap subtitle tracks (Blu-ray PGS, DVD VobSub, DVB, etc.) cannot be drawn as text.
+    // Styled SSA/ASS tracks stay on libVLC's libass when "Use the subtitles' own styling" is on.
+    bool isStyledAss = chosen->external && (chosen->file.endsWith(".ass", Qt::CaseInsensitive) ||
+                                            chosen->file.endsWith(".ssa", Qt::CaseInsensitive));
+    for (const TrackInfo &ti : trackInfo()) {
+        if (ti.id != id)
+            continue;
+        char cc[5] = {};
+        memcpy(cc, &ti.fourcc, 4);
+        const QByteArray fourcc(cc, 4);
+        if (fourcc == "bdpg" || fourcc == "spu " || fourcc == "dvbs" || fourcc == "xsub" || fourcc == "ogt " ||
+            fourcc == "cvd ")
+            return false;
+        if (fourcc == "ssa ")
+            isStyledAss = true;
+        break;
+    }
+    if (isStyledAss && fx().data().subEmbeddedStyle)
+        return false;
+
+    const QString key = chosen->external ? chosen->file : SubtitleCues::embeddedKey(m_location, embeddedIndex);
+    if (key.isEmpty())
+        return false;
+    const auto st = SubtitleCues::instance().state(key);
+    if (st == SubtitleCues::Failed)
+        return false;
+
+    m_nativeSubTrack = id;
+    m_nativeSubKey = key;
+    libvlc_video_set_spu(m_mp, -1); // prevent VLC from disabling VA-API or drawing duplicates
+    emit frameReady();
+    return true;
 }
 
 void Player::checkOverlayDecoding()
 {
     if (!m_hwDecode || m_forceSoftware || !m_mp || !needsSoftwareDecoding())
         return;
-    // Reopen in place with software decoding.
+    const int spu = libvlc_video_get_spu(m_mp);
+    if (spu >= 0 && tryActivateNativeSubtitle(spu)) {
+        emit tracksChanged();
+        return;
+    }
+    // Reopen in place with software decoding (bitmap subs or styled ASS).
     m_forceSoftware = true;
     QTimer::singleShot(0, this, &Player::restart);
+}
+
+QString Player::subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qint64 delayMs, float durationFactor)
+{
+    if (cues.isEmpty())
+        return {};
+    const qint64 t = timeMs - delayMs;
+    auto it = std::upper_bound(cues.cbegin(), cues.cend(), t,
+                               [](qint64 val, const SubtitleCue &c) { return val < c.start; });
+    QStringList active;
+    int checked = 0;
+    while (it != cues.cbegin() && checked < 64) {
+        --it;
+        ++checked;
+        const qint64 end = durationFactor > 0.0f ? it->start + qint64(double(it->end - it->start) * durationFactor)
+                                                 : it->end;
+        if (t >= it->start && t <= end && !it->text.isEmpty())
+            active.prepend(it->text);
+        else if (t - it->start > 120000)
+            break;
+    }
+    return active.join(QChar('\n'));
+}
+
+QString Player::activeSubtitleText(qint64 timeMs) const
+{
+    if (!isNativeSubtitleActive())
+        return {};
+    return subtitleTextAt(SubtitleCues::instance().cues(m_nativeSubKey), timeMs, m_subDelay, m_subDuration);
 }
 
 void Player::setRenderer(libvlc_renderer_item_t *item)
@@ -764,6 +871,8 @@ void Player::stop()
     if (!m_mp)
         return;
     m_deferredPlay = false;
+    m_nativeSubTrack = -1;
+    m_nativeSubKey.clear();
     m_eventGen.fetch_add(1, std::memory_order_release);
     libvlc_media_player_stop(m_mp);
     setState(Stopped);
@@ -964,6 +1073,10 @@ void Player::setSubtitleMargin(int px)
 {
     if (!m_mp)
         return;
+    if (isNativeSubtitleActive()) {
+        emit frameReady();
+        return;
+    }
     VlcVars::setInt(m_mp, "sub-margin", px);
     const auto vouts = VlcVars::findObjects(m_mp, "video output");
     for (void *v : vouts)
@@ -1023,7 +1136,12 @@ QList<Player::Track> Player::videoTracks() const
 }
 
 int Player::audioTrack() const { return m_mp ? libvlc_audio_get_track(m_mp) : -1; }
-int Player::subtitleTrack() const { return m_mp ? libvlc_video_get_spu(m_mp) : -1; }
+int Player::subtitleTrack() const
+{
+    if (m_nativeSubTrack >= 0)
+        return m_nativeSubTrack;
+    return m_mp ? libvlc_video_get_spu(m_mp) : -1;
+}
 int Player::videoTrack() const { return m_mp ? libvlc_video_get_track(m_mp) : -1; }
 
 void Player::setAudioTrack(int id)
@@ -1190,6 +1308,12 @@ bool Player::previousChapter()
 
 void Player::setSubtitleTrack(int id)
 {
+    m_nativeSubTrack = -1;
+    m_nativeSubKey.clear();
+    if (id >= 0 && tryActivateNativeSubtitle(id)) {
+        emit tracksChanged();
+        return;
+    }
     if (m_mp)
         libvlc_video_set_spu(m_mp, id);
     checkOverlayDecoding();
@@ -1235,6 +1359,10 @@ void Player::setAudioDelay(qint64 ms)
 void Player::setSubtitleDelay(qint64 ms)
 {
     m_subDelay = ms;
+    if (isNativeSubtitleActive()) {
+        emit frameReady();
+        return;
+    }
     if (m_mp)
         libvlc_video_set_spu_delay(m_mp, ms * 1000);
 }
@@ -1251,6 +1379,10 @@ void Player::setSubtitleSpeed(float factor)
 void Player::setSubtitleDurationFactor(float factor)
 {
     m_subDuration = factor;
+    if (isNativeSubtitleActive()) {
+        emit frameReady();
+        return;
+    }
     if (!m_mp)
         return;
     applySubtitleFilter(m_mp);
@@ -1416,6 +1548,19 @@ void Player::applyEffects(Effects::Group group)
         break;
     case Effects::SubtitleStyle: {
         applySubtitleStyle(m_mp);
+        if (isNativeSubtitleActive()) {
+            const int id = m_nativeSubTrack;
+            // Re-evaluate in case the user enabled embedded ASS styling on an .ass track.
+            if (tryActivateNativeSubtitle(id)) {
+                emit frameReady();
+            } else {
+                m_nativeSubTrack = -1;
+                m_nativeSubKey.clear();
+                libvlc_video_set_spu(m_mp, id);
+                checkOverlayDecoding();
+            }
+            break;
+        }
         // The text renderer reads its style when created; reopen to apply.
         if (hasMedia() && m_state != Stopped && m_state != Ended)
             restart();

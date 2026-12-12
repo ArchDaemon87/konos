@@ -241,6 +241,7 @@ private slots:
     void musicExclusionAndLibraryForget();
     void nativeSpectrumFftSeparatesFrequencies();
     void tagLibReadsAudioTagsAndDuration();
+    void nativeSubtitleCueLookupHandlesOverlapAndDelay();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1080,6 +1081,29 @@ void KonosTests::tagLibReadsAudioTagsAndDuration()
     QCOMPARE(t.number, 6);
     QCOMPARE(t.year, 1983);
     QVERIFY(t.duration >= 950 && t.duration <= 1050);
+}
+
+void KonosTests::nativeSubtitleCueLookupHandlesOverlapAndDelay()
+{
+    const QList<SubtitleCue> cues = {
+        {1000, 3000, "First line"},
+        {2000, 4000, "Overlapping line"},
+        {6000, 8000, "Later line"},
+    };
+    QCOMPARE(Player::subtitleTextAt(cues, 500), QString());
+    QCOMPARE(Player::subtitleTextAt(cues, 1500), QString("First line"));
+    QCOMPARE(Player::subtitleTextAt(cues, 2500), QString("First line\nOverlapping line"));
+    QCOMPARE(Player::subtitleTextAt(cues, 3500), QString("Overlapping line"));
+    QCOMPARE(Player::subtitleTextAt(cues, 5000), QString());
+
+    // +500 ms delay shifts cue 6000..8000 to 6500..8500.
+    QCOMPARE(Player::subtitleTextAt(cues, 6200, 500), QString());
+    QCOMPARE(Player::subtitleTextAt(cues, 6600, 500), QString("Later line"));
+    QCOMPARE(Player::subtitleTextAt(cues, 8400, 500), QString("Later line"));
+
+    // Duration factor 1.5 extends 6000..8000 to 6000..9000.
+    QCOMPARE(Player::subtitleTextAt(cues, 8500, 0, 1.5f), QString("Later line"));
+    QCOMPARE(Player::subtitleTextAt(cues, 9100, 0, 1.5f), QString());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

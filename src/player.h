@@ -1,6 +1,7 @@
 #pragma once
 
 #include "effects.h"
+#include "subtitleparse.h"
 
 #include <QHash>
 #include <QImage>
@@ -128,6 +129,11 @@ public:
 
     // Subtitle position: pixels up from the bottom of the picture (applies live).
     void setSubtitleMargin(int px);
+    // Native text-subtitle rendering keeps VA-API hardware decoding active.
+    bool isNativeSubtitleActive() const { return m_nativeSubTrack >= 0 && !m_nativeSubKey.isEmpty(); }
+    QString activeSubtitleText(qint64 timeMs) const;
+    static QString subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qint64 delayMs = 0,
+                                  float durationFactor = 0.0f);
     // Audio-only media: native 60 FPS visualizer mode ("spectrum", "mirror",
     // "wave"); empty for none. Applies live without restarting libVLC.
     void setVisualizer(const QString &mode);
@@ -245,6 +251,7 @@ private:
     void restoreSessionState();
     QString audioChain() const;
     bool needsSoftwareDecoding() const;
+    bool tryActivateNativeSubtitle(int id);
     void checkOverlayDecoding();
 
     static void handleEvent(const libvlc_event_t *event, void *opaque);
@@ -275,6 +282,8 @@ private:
     QString m_deinterlace = "off";
     QString m_visualizer;
     bool m_visualActive = false; // the current item shows m_visualizer
+    int m_nativeSubTrack = -1;
+    QString m_nativeSubKey;
     QStringList m_slaves;
     libvlc_renderer_item_t *m_renderer = nullptr;
     QString m_rendererName;

@@ -711,7 +711,7 @@ void Player::restoreSessionState()
 // bitmap tracks and styled ASS tracks fall back to software decoding.
 bool Player::needsSoftwareDecoding() const
 {
-    return m_mp && libvlc_video_get_spu(m_mp) >= 0 && !isNativeSubtitleActive();
+    return m_mp && libvlc_video_get_spu(m_mp) >= 0;
 }
 
 bool Player::tryActivateNativeSubtitle(int id)
@@ -1334,10 +1334,14 @@ bool Player::addSubtitleFile(const QString &path)
 {
     if (!m_mp)
         return false;
+    // Clear any prior native subtitle so the newly added slave takes over cleanly.
+    m_nativeSubTrack = -1;
+    m_nativeSubKey.clear();
     const QString uri = QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded);
     if (libvlc_media_player_add_slave(m_mp, libvlc_media_slave_type_subtitle, uri.toUtf8().constData(), true) != 0)
         return false;
     m_slaves << uri;
+    QTimer::singleShot(100, this, &Player::checkOverlayDecoding);
     return true;
 }
 

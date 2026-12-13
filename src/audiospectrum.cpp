@@ -313,6 +313,12 @@ void AudioSpectrum::stopCapture()
     pa_threaded_mainloop_free(cap->ml);
     delete cap;
 #endif
+    {
+        QMutexLocker lock(&m_ringMutex);
+        m_ring.fill(0.0f);
+        m_ringPos = 0;
+    }
+    m_lastAudioMs.store(0, std::memory_order_relaxed);
 }
 
 void AudioSpectrum::pushSamples(const float *samples, int count)

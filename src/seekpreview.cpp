@@ -69,6 +69,21 @@ struct SeekPreviewer::Worker : public QThread {
         }
         const AVCodec *codec = nullptr;
         videoStream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        // Never pick an embedded cover-art poster stream (AV_DISPOSITION_ATTACHED_PIC).
+        if (videoStream >= 0 && (fmt->streams[videoStream]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+            videoStream = -1;
+            codec = nullptr;
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                AVStream *s = fmt->streams[i];
+                if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+                    codec = avcodec_find_decoder(s->codecpar->codec_id);
+                    if (codec) {
+                        videoStream = int(i);
+                        break;
+                    }
+                }
+            }
+        }
         if (videoStream < 0 || !codec) {
             closeDecoder();
             return false;
@@ -101,7 +116,8 @@ struct SeekPreviewer::Worker : public QThread {
         if (!openDecoder(path))
             return {};
         AVStream *st = fmt->streams[videoStream];
-        const int64_t targetTs = av_rescale_q(timeMs, AVRational{1, 1000}, st->time_base);
+        const int64_t baseTs = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+        const int64_t targetTs = baseTs + av_rescale_q(timeMs, AVRational{1, 1000}, st->time_base);
         av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(ctx);
 

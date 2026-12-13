@@ -16,5 +16,3 @@
 #define KONOS_PROJECT_PATH "TheDoodAbides87/konos"
 #define KONOS_PROJECT_URL "https://github.com/" KONOS_PROJECT_PATH
 #define KONOS_RELEASES_URL KONOS_PROJECT_URL "/releases"
-#define KONOS_DOWNLOAD_URL KONOS_PROJECT_URL "/releases/latest/download"
-#define KONOS_UPDATE_URL KONOS_DOWNLOAD_URL "/version.json"

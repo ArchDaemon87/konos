@@ -1113,10 +1113,11 @@ QWidget *SettingsOverlay::pageRecording()
     rec->setCursor(Qt::PointingHandCursor);
     auto updateRec = [this, rec] {
         rec->setText(m_player->isRecording() ? tr("Stop recording") : tr("Start recording"));
-        rec->setIcon(theme().icon("record", m_player->isRecording() ? QColor(0xe5, 0x48, 0x4d) : theme().accent()));
+        rec->setIcon(theme().icon("record", m_player->isRecording() ? theme().dangerColor() : theme().accent()));
     };
     updateRec();
     connect(m_player, &Player::recordingChanged, rec, updateRec);
+    connect(&theme(), &Theme::changed, rec, updateRec);
     connect(rec, &QPushButton::clicked, this, &SettingsOverlay::recordToggled);
     v->addWidget(rec, 0, Qt::AlignLeft);
     v->addWidget(note(tr("Recording saves what's playing to an MPEG-TS file (R toggles it). "

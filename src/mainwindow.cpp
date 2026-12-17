@@ -1833,7 +1833,7 @@ void MainWindow::saveSession()
     QSettings s;
     s.setValue("session/queue", m_queue);
     s.setValue("session/index", m_index);
-    s.setValue("session/time", m_player->time());
+    s.setValue("session/time", Disc::isDiscLocation(m_current) ? 0 : m_player->time());
 }
 
 void MainWindow::restoreSession()
@@ -1846,7 +1846,8 @@ void MainWindow::restoreSession()
     m_queue = queue;
     m_index = index;
     m_current = queue.at(index);
-    m_player->open(m_current, s.value("session/time").toLongLong(), true);
+    const qint64 startMs = Disc::isDiscLocation(m_current) ? 0 : s.value("session/time").toLongLong();
+    m_player->open(m_current, startMs, true);
     updateQueueViews();
 }
 

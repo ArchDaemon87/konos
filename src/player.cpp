@@ -687,7 +687,9 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     libvlc_media_add_option(m_media, m_hwDecode ? ":avcodec-hw=vaapi_drm" : ":avcodec-hw=none");
     if (cdTrack > 0)
         libvlc_media_add_option(m_media, QString(":cdda-track=%1").arg(cdTrack).toUtf8().constData());
-    if (startMs > 0)
+    // Never pass :start-time to optical discs (dvdnav/bluray): VLC pushes an
+    // INPUT_CONTROL_SET_TIME seek during VM/menu boot, which breaks disc nav.
+    if (startMs > 0 && !Disc::isDiscLocation(location))
         libvlc_media_add_option(m_media,
                                 QString(":start-time=%1").arg(startMs / 1000.0, 0, 'f', 3).toUtf8().constData());
     // Adaptive streams (YouTube-style, DASH/HLS): the quality to pick.
@@ -1493,19 +1495,25 @@ void Player::applyDeinterlace()
     if (m_deinterlace == "auto") {
         // VLC's automatic deinterlace (-1) engages Yadif only when decoded
         // frames are flagged interlaced (e.g. 480i/576i DVDs), leaving
-        // progressive videos completely untouched.
-        VlcVars::setString(m_mp, "deinterlace-mode", QStringLiteral("yadif"));
-        VlcVars::setInt(m_mp, "deinterlace", -1);
+        // progressive videos completely untouched. Avoid re-triggering live
+        // vout callbacks when the mode is already applied.
+        auto setAuto = [](void *o) {
+            if (VlcVars::getString(o, "deinterlace-mode") != QLatin1String("yadif"))
+                VlcVars::setString(o, "deinterlace-mode", QStringLiteral("yadif"));
+            if (VlcVars::getInt(o, "deinterlace", 0) != -1)
+                VlcVars::setInt(o, "deinterlace", -1);
+        };
+        setAuto(m_mp);
         const auto vouts = VlcVars::findObjects(m_mp, "video output");
-        for (void *v : vouts) {
-            VlcVars::setString(v, "deinterlace-mode", QStringLiteral("yadif"));
-            VlcVars::setInt(v, "deinterlace", -1);
-        }
+        for (void *v : vouts)
+            setAuto(v);
         VlcVars::release(vouts);
     } else if (m_deinterlace == "off" || m_deinterlace.isEmpty()) {
-        libvlc_video_set_deinterlace(m_mp, nullptr);
+        if (VlcVars::getInt(m_mp, "deinterlace", 0) != 0)
+            libvlc_video_set_deinterlace(m_mp, nullptr);
     } else {
-        libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
+        if (VlcVars::getInt(m_mp, "deinterlace", 0) != 1 || VlcVars::getString(m_mp, "deinterlace-mode") != m_deinterlace)
+            libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
     }
 }
 

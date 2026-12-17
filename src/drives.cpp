@@ -50,10 +50,30 @@ bool isUserMountedDrive(const QString &rootPath, const QByteArray &device, const
     return true;
 }
 
+bool isVideoDiscMount(const QString &rootPath, const QByteArray &device,
+                      const QList<Disc::Drive> &videoDiscs)
+{
+    const QString dev = QString::fromUtf8(device);
+    const QString canonRoot = QFileInfo(rootPath).canonicalFilePath();
+    const QString normRoot = canonRoot.isEmpty() ? rootPath : canonRoot;
+    for (const Disc::Drive &d : videoDiscs) {
+        if (!d.device.isEmpty() && !dev.isEmpty() && dev == d.device)
+            return true;
+        if (!d.mountPoint.isEmpty() && !normRoot.isEmpty()) {
+            const QString canonMount = QFileInfo(d.mountPoint).canonicalFilePath();
+            const QString normMount = canonMount.isEmpty() ? d.mountPoint : canonMount;
+            if (normRoot == normMount)
+                return true;
+        }
+    }
+    return false;
+}
+
 QList<MountedDrive> mountedDrives()
 {
     const QByteArray rootDev = QStorageInfo::root().device();
     const QByteArray homeDev = QStorageInfo(QDir::homePath()).device();
+    const QList<Disc::Drive> videoDiscs = insertedVideoDiscs();
     QList<MountedDrive> out;
     QSet<QString> seenPaths;
 
@@ -62,6 +82,8 @@ QList<MountedDrive> mountedDrives()
             continue;
         const QString path = vol.rootPath();
         if (!isUserMountedDrive(path, vol.device(), vol.fileSystemType(), rootDev, homeDev))
+            continue;
+        if (isVideoDiscMount(path, vol.device(), videoDiscs))
             continue;
         const QString canonical = QFileInfo(path).canonicalFilePath();
         const QString key = canonical.isEmpty() ? path : canonical;

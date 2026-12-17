@@ -690,9 +690,10 @@ QWidget *SettingsOverlay::pageVideo()
     v->addWidget(settingRow(tr("Hardware-accelerated decoding"), prefToggle("video/hw", this),
                             tr("Uses VA-API/VDPAU when available. Applies from the next item.")));
     auto *deint = prefDropdown("video/deinterlace",
-                               {{tr("Off"), "off"}, {tr("Blend"), "blend"}, {tr("Bob"), "bob"},
-                                {tr("Linear"), "linear"}, {tr("Yadif"), "yadif"}, {tr("Yadif (2x)"), "yadif2x"},
-                                {tr("Phosphor"), "phosphor"}, {tr("Film NTSC (IVTC)"), "ivtc"}},
+                               {{tr("Auto"), "auto"}, {tr("Off"), "off"}, {tr("Blend"), "blend"},
+                                {tr("Bob"), "bob"}, {tr("Linear"), "linear"}, {tr("Yadif"), "yadif"},
+                                {tr("Yadif (2x)"), "yadif2x"}, {tr("Phosphor"), "phosphor"},
+                                {tr("Film NTSC (IVTC)"), "ivtc"}},
                                this);
     connect(deint, &QComboBox::currentIndexChanged, this,
             [this, deint](int i) { m_player->setDeinterlace(deint->itemData(i).toString()); });

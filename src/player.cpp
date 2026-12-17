@@ -437,13 +437,16 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             self->setState(Paused);
             break;
         case libvlc_MediaPlayerStopped:
+            self->setInMenu(false);
             self->setState(Stopped);
             break;
         case libvlc_MediaPlayerEndReached:
+            self->setInMenu(false);
             self->setState(Ended);
             emit self->endReached();
             break;
         case libvlc_MediaPlayerEncounteredError: {
+            self->setInMenu(false);
             self->setState(Error);
             const char *err = libvlc_errmsg();
             emit self->errorOccurred(err ? QString::fromUtf8(err)
@@ -451,8 +454,9 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             break;
         }
         case libvlc_MediaPlayerVout: {
-            // The video output now exists; push effect settings onto it.
+            // The video output now exists; push effect settings onto it and sync SAR.
             self->applyAll();
+            self->refreshDisplaySize();
             emit self->videoSizeChanged(self->videoSize());
             emit self->tracksChanged();
             break;
@@ -467,10 +471,8 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             const bool menu = cur >= 0 && cur < n && (titles[cur]->i_flags & libvlc_title_menu);
             if (n > 0)
                 libvlc_title_descriptions_release(titles, unsigned(n));
-            if (menu != self->m_inMenu) {
-                self->m_inMenu = menu;
-                emit self->discMenuChanged(menu);
-            }
+            self->setInMenu(menu);
+            self->refreshDisplaySize();
             emit self->chaptersChanged();
             break;
         }
@@ -481,6 +483,8 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
         case libvlc_MediaPlayerESDeleted:
         case libvlc_MediaPlayerESSelected:
             self->checkOverlayDecoding();
+            if (type == libvlc_MediaPlayerESSelected)
+                self->refreshDisplaySize();
             emit self->tracksChanged();
             break;
         case libvlc_MediaMetaChanged:
@@ -497,6 +501,62 @@ void Player::setState(State state)
         return;
     m_state = state;
     emit stateChanged(state);
+}
+
+void Player::setInMenu(bool inMenu)
+{
+    if (inMenu == m_inMenu)
+        return;
+    m_inMenu = inMenu;
+    emit discMenuChanged(inMenu);
+}
+
+void Player::refreshDisplaySize()
+{
+    if (!m_mp || !m_media)
+        return;
+    libvlc_media_track_t **tracks = nullptr;
+    const unsigned n = libvlc_media_tracks_get(m_media, &tracks);
+    if (!n)
+        return;
+    const int current = libvlc_video_get_track(m_mp);
+    const libvlc_media_track_t *chosen = nullptr;
+    for (unsigned i = 0; i < n; ++i) {
+        const libvlc_media_track_t *t = tracks[i];
+        if (t->i_type != libvlc_track_video || !t->video->i_width || !t->video->i_height)
+            continue;
+        if (!chosen)
+            chosen = t;
+        if (current >= 0 && t->i_id == current) {
+            chosen = t;
+            break;
+        }
+    }
+    unsigned dw = 0, dh = 0;
+    if (chosen) {
+        dw = chosen->video->i_width;
+        dh = chosen->video->i_height;
+        if (chosen->video->i_sar_num && chosen->video->i_sar_den && chosen->video->i_sar_num != chosen->video->i_sar_den)
+            dw = unsigned(double(dw) * chosen->video->i_sar_num / chosen->video->i_sar_den + 0.5);
+        if (chosen->video->i_orientation >= libvlc_video_orient_left_top)
+            std::swap(dw, dh);
+    }
+    libvlc_media_tracks_release(tracks, n);
+    if (!dw || !dh)
+        return;
+    bool changed = false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_width > 0 && m_height > 0 && (m_displayWidth != dw || m_displayHeight != dh)) {
+            m_displayWidth = dw;
+            m_displayHeight = dh;
+            changed = true;
+        }
+    }
+    if (changed) {
+        emit videoSizeChanged(QSize(int(dw), int(dh)));
+        emit frameReady();
+    }
 }
 
 void Player::readMeta()
@@ -590,6 +650,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_subSpeed = 1.0f;
         m_audioDelay = 0;
         m_pendingAudioTrack = m_pendingSubTrack = -2;
+        m_pendingTitle = m_pendingChapter = -1;
         m_forceSoftware = false;
     }
     m_deferredPlay = false;
@@ -603,7 +664,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     m_artwork.clear();
     m_length = 0;
     m_lastTime = startMs;
-    m_inMenu = false;
+    setInMenu(false);
 
     if (m_media) {
         detachMediaEvents(m_media);
@@ -658,9 +719,12 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     attachMediaEvents(m_media);
     libvlc_media_player_set_media(m_mp, m_media);
     applyAll();
-    libvlc_media_parse_with_options(m_media,
-                                    libvlc_media_parse_flag_t(libvlc_media_parse_local | libvlc_media_fetch_local),
-                                    5000);
+    // Optical video discs get their display name from udev and their tracks from
+    // playback itself; skip libVLC's concurrent preparser to avoid probing /dev/sr* twice.
+    if (!Disc::isDiscLocation(location) || location.startsWith(QLatin1String("cdda://")))
+        libvlc_media_parse_with_options(m_media,
+                                        libvlc_media_parse_flag_t(libvlc_media_parse_local | libvlc_media_fetch_local),
+                                        5000);
     if (const QString dev = prefs().string("audio/device"); !dev.isEmpty())
         libvlc_audio_output_device_set(m_mp, nullptr, dev.toUtf8().constData());
     if (startPaused) {
@@ -695,6 +759,14 @@ void Player::restoreSessionState()
         libvlc_video_set_spu_delay(m_mp, m_subDelay * 1000);
     if (std::abs(m_subSpeed - 1.0f) > 0.001f)
         setSubtitleSpeed(m_subSpeed);
+    if (m_pendingTitle >= 0) {
+        libvlc_media_player_set_title(m_mp, m_pendingTitle);
+        m_pendingTitle = -1;
+    }
+    if (m_pendingChapter >= 0) {
+        libvlc_media_player_set_chapter(m_mp, m_pendingChapter);
+        m_pendingChapter = -1;
+    }
     if (m_pendingAudioTrack != -2) {
         libvlc_audio_set_track(m_mp, m_pendingAudioTrack);
         m_pendingAudioTrack = -2;
@@ -827,9 +899,12 @@ void Player::restart()
 {
     if (m_location.isEmpty() || !m_mp)
         return;
-    const qint64 at = time();
+    const bool disc = isDisc();
+    const qint64 at = disc ? 0 : time();
     m_pendingAudioTrack = audioTrack();
     m_pendingSubTrack = subtitleTrack();
+    m_pendingTitle = (disc && !m_inMenu) ? currentTitle() : -1;
+    m_pendingChapter = (disc && !m_inMenu) ? currentChapter() : -1;
     const bool paused = m_state == Paused;
     libvlc_media_player_stop(m_mp);
     open(m_location, at, paused);
@@ -878,6 +953,7 @@ void Player::stop()
     m_nativeSubKey.clear();
     m_eventGen.fetch_add(1, std::memory_order_release);
     libvlc_media_player_stop(m_mp);
+    setInMenu(false);
     setState(Stopped);
 }
 
@@ -1410,16 +1486,34 @@ void Player::setStereoMode(int mode)
         libvlc_audio_set_channel(m_mp, mode);
 }
 
+void Player::applyDeinterlace()
+{
+    if (!m_mp)
+        return;
+    if (m_deinterlace == "auto") {
+        // VLC's automatic deinterlace (-1) engages Yadif only when decoded
+        // frames are flagged interlaced (e.g. 480i/576i DVDs), leaving
+        // progressive videos completely untouched.
+        VlcVars::setString(m_mp, "deinterlace-mode", QStringLiteral("yadif"));
+        VlcVars::setInt(m_mp, "deinterlace", -1);
+        const auto vouts = VlcVars::findObjects(m_mp, "video output");
+        for (void *v : vouts) {
+            VlcVars::setString(v, "deinterlace-mode", QStringLiteral("yadif"));
+            VlcVars::setInt(v, "deinterlace", -1);
+        }
+        VlcVars::release(vouts);
+    } else if (m_deinterlace == "off" || m_deinterlace.isEmpty()) {
+        libvlc_video_set_deinterlace(m_mp, nullptr);
+    } else {
+        libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
+    }
+}
+
 void Player::setDeinterlace(const QString &mode)
 {
     m_deinterlace = mode;
     prefs().set("video/deinterlace", mode);
-    if (!m_mp)
-        return;
-    if (mode == "off" || mode.isEmpty())
-        libvlc_video_set_deinterlace(m_mp, nullptr);
-    else
-        libvlc_video_set_deinterlace(m_mp, mode.toUtf8().constData());
+    applyDeinterlace();
 }
 
 void Player::setRecording(bool on)
@@ -1579,6 +1673,11 @@ void Player::applyEffects(Effects::Group group)
             }
             break;
         }
+        // Disc subtitles (DVD VobSub / Blu-ray PGS) are bitmaps unless an
+        // external text subtitle slave was loaded; restarting would kick a DVD
+        // back to its menu with no visual change.
+        if (isDisc() && m_slaves.isEmpty())
+            break;
         // The text renderer reads its style when created; reopen to apply.
         if (hasMedia() && m_state != Stopped && m_state != Ended)
             restart();
@@ -1599,8 +1698,7 @@ void Player::applyAll()
     for (void *a : aouts)
         applyAudioEffects(a, true);
     VlcVars::release(aouts);
-    if (m_deinterlace != "off" && !m_deinterlace.isEmpty())
-        libvlc_video_set_deinterlace(m_mp, m_deinterlace.toUtf8().constData());
+    applyDeinterlace();
 }
 
 QList<QPair<QString, QString>> Player::filterModules(bool audio)
@@ -1653,23 +1751,29 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
         libvlc_media_track_t **tracks = nullptr;
         const unsigned n = libvlc_media_tracks_get(media, &tracks);
         const int current = self->m_videoEs.load();
+        const libvlc_media_track_t *chosen = nullptr;
         for (unsigned i = 0; i < n; ++i) {
             const libvlc_media_track_t *t = tracks[i];
             if (t->i_type != libvlc_track_video || !t->video->i_width || !t->video->i_height)
                 continue;
-            if (current >= 0 && t->i_id != current)
-                continue;
-            w = t->video->i_width;
-            h = t->video->i_height;
+            if (!chosen)
+                chosen = t;
+            if (current >= 0 && t->i_id == current) {
+                chosen = t;
+                break;
+            }
+        }
+        if (chosen) {
+            w = chosen->video->i_width;
+            h = chosen->video->i_height;
             dw = w;
             dh = h;
-            if (t->video->i_sar_num && t->video->i_sar_den && t->video->i_sar_num != t->video->i_sar_den)
-                dw = unsigned(double(w) * t->video->i_sar_num / t->video->i_sar_den + 0.5);
-            if (t->video->i_orientation >= libvlc_video_orient_left_top) { // rotated 90/270
+            if (chosen->video->i_sar_num && chosen->video->i_sar_den && chosen->video->i_sar_num != chosen->video->i_sar_den)
+                dw = unsigned(double(w) * chosen->video->i_sar_num / chosen->video->i_sar_den + 0.5);
+            if (chosen->video->i_orientation >= libvlc_video_orient_left_top) { // rotated 90/270
                 std::swap(w, h);
                 std::swap(dw, dh);
             }
-            break;
         }
         if (n)
             libvlc_media_tracks_release(tracks, n);
@@ -1836,9 +1940,12 @@ void Player::vmemDisplay(void *opaque, void *picture)
 void Player::withFrame(const std::function<void(const Frame &)> &fn) const
 {
     std::shared_ptr<FrameBuffer> buf;
+    unsigned dw = 0, dh = 0;
     {
         QMutexLocker lock(&m_frameMutex);
         buf = m_frontFrame;
+        dw = m_displayWidth;
+        dh = m_displayHeight;
     }
     if (!buf || !buf->data || buf->width == 0 || buf->height == 0 || buf->serial == 0)
         return;
@@ -1848,7 +1955,7 @@ void Player::withFrame(const std::function<void(const Frame &)> &fn) const
     const Frame frame{{base, base + yBytes, base + yBytes + cBytes},
                       {int(buf->pitchY), int(buf->pitchC), int(buf->pitchC)},
                       QSize(int(buf->width), int(buf->height)),
-                      QSize(int(buf->displayWidth), int(buf->displayHeight)),
+                      QSize(int(dw ? dw : buf->displayWidth), int(dh ? dh : buf->displayHeight)),
                       buf->serial,
                       buf->bt709};
     fn(frame);

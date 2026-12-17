@@ -536,10 +536,11 @@ QWidget *QuickSettings::buildVideo()
     b->addWidget(settingRow(tr("Aspect Ratio"), m_aspect));
     m_deinterlace = new Dropdown;
     m_deinterlace->setFixedWidth(200);
-    const QList<QPair<QString, QString>> modes = {{tr("Off"), "off"},         {tr("Blend"), "blend"},
-                                                  {tr("Bob"), "bob"},         {tr("Linear"), "linear"},
-                                                  {tr("Yadif"), "yadif"},     {tr("Yadif (2x)"), "yadif2x"},
-                                                  {tr("Phosphor"), "phosphor"}, {tr("Film NTSC (IVTC)"), "ivtc"}};
+    const QList<QPair<QString, QString>> modes = {{tr("Auto"), "auto"},        {tr("Off"), "off"},
+                                                  {tr("Blend"), "blend"},      {tr("Bob"), "bob"},
+                                                  {tr("Linear"), "linear"},    {tr("Yadif"), "yadif"},
+                                                  {tr("Yadif (2x)"), "yadif2x"}, {tr("Phosphor"), "phosphor"},
+                                                  {tr("Film NTSC (IVTC)"), "ivtc"}};
     for (const auto &[label, mode] : modes)
         m_deinterlace->addItem(label, mode);
     b->addWidget(settingRow(tr("Deinterlace"), m_deinterlace));

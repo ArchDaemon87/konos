@@ -846,6 +846,19 @@ void KonosTests::mountedDriveFiltering()
     QVERIFY(Drives::isUserMountedDrive("/media/vince/Backup", "/dev/sdb1", "ext4", rootDev, homeDev));
     QVERIFY(Drives::isUserMountedDrive("/mnt/nas", "//server/videos", "cifs", rootDev, homeDev));
     QVERIFY(Drives::isUserMountedDrive("/data", "/dev/nvme1n1p1", "ext4", rootDev, homeDev));
+
+    // Mounted video discs (DVD/Blu-ray/VCD) are shown under Disk only, not duplicated in Mounted Drives.
+    Disc::Drive dvd;
+    dvd.device = QStringLiteral("/dev/sr0");
+    dvd.mountPoint = QStringLiteral("/run/media/vince/MY_DVD");
+    dvd.type = Disc::Type::Dvd;
+    const QList<Disc::Drive> videoDiscs = {dvd};
+    QVERIFY(Drives::isVideoDiscMount("/run/media/vince/MY_DVD", "/dev/sr0", videoDiscs));
+    QVERIFY(Drives::isVideoDiscMount("/run/media/vince/OTHER_PATH", "/dev/sr0", videoDiscs));
+    QVERIFY(Drives::isVideoDiscMount("/run/media/vince/MY_DVD", "/dev/sr1", videoDiscs));
+    QVERIFY(!Drives::isVideoDiscMount("/run/media/vince/MoviesUSB", "/dev/sda1", videoDiscs));
+    // Data discs aren't in videoDiscs, so they stay visible in Mounted Drives.
+    QVERIFY(!Drives::isVideoDiscMount("/run/media/vince/DataDisc", "/dev/sr0", {}));
 }
 
 void KonosTests::videosDropdownDefaultsAndViews()
@@ -862,6 +875,7 @@ void KonosTests::videosDropdownDefaultsAndViews()
 
     QVERIFY(prefs().flag("music/spinningRecord"));
     QCOMPARE(prefs().string("audio/visualizerMode"), QString("spectrum"));
+    QCOMPARE(prefs().string("video/deinterlace"), QString("auto"));
 }
 
 void KonosTests::deleteFilesFromDriveSafelyCleansEmptySubdirs()

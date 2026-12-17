@@ -25,6 +25,12 @@ namespace Drives {
 bool isUserMountedDrive(const QString &rootPath, const QByteArray &device, const QByteArray &fsType,
                         const QByteArray &rootDevice, const QByteArray &homeDevice = {});
 
+// Returns true when a mounted volume belongs to an inserted video disc (DVD,
+// Blu-ray, Video CD) so it is shown only under Disk rather than duplicated in
+// Mounted Drives. Data discs remain eligible for Mounted Drives.
+bool isVideoDiscMount(const QString &rootPath, const QByteArray &device,
+                      const QList<Disc::Drive> &videoDiscs);
+
 // Currently mounted user/external drives, sorted by display name.
 QList<MountedDrive> mountedDrives();
 

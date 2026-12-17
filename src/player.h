@@ -238,7 +238,10 @@ private:
     void detachMediaEvents(libvlc_media_t *media);
     void setVmemMedia(libvlc_media_t *media);
     void setState(State state);
+    void setInMenu(bool inMenu);
+    void refreshDisplaySize();
     void readMeta();
+    void applyDeinterlace();
     void applyEffects(Effects::Group group);
     void applyEqualizer();
     void applyAudioEffects(void *target, bool setChain);
@@ -276,7 +279,7 @@ private:
     qint64 m_subDelay = 0;
     float m_subSpeed = 1.0f;
     float m_subDuration = 0.0f;
-    QString m_deinterlace = "off";
+    QString m_deinterlace = "auto";
     QString m_visualizer;
     bool m_visualActive = false; // the current item shows m_visualizer
     bool m_sessionRestored = false;
@@ -299,6 +302,8 @@ private:
     // Restored after restart() or deferred paused open (session restore).
     int m_pendingAudioTrack = -2;
     int m_pendingSubTrack = -2;
+    int m_pendingTitle = -1;
+    int m_pendingChapter = -1;
     bool m_deferredPlay = false; // opened paused: start libVLC only when play() is requested
 
     // Frame buffers (written by the vout thread, read lock-free by the GUI thread)

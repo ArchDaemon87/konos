@@ -55,7 +55,7 @@ static const QHash<QString, QVariant> &defaults()
         {"playback/repeat", 0},
         {"playback/shuffle", false},
         {"video/hw", true},
-        {"video/deinterlace", "off"},
+        {"video/deinterlace", "auto"},
         {"video/aspect", "Auto"},
         {"video/streamResolution", -1}, // adaptive streams: preferred height, -1 = best
         {"playback/subTimeline", false}, // subtitle timeline above the controls

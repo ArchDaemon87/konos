@@ -29,6 +29,7 @@ bool setString(void *obj, const char *name, const QString &value);
 bool setIfExists(void *obj, const char *name, Type type, const QVariant &value);
 
 QString getString(void *obj, const char *name);
+qint64 getInt(void *obj, const char *name, qint64 fallback = 0);
 // Sets an existing coordinates variable (e.g. the vout's "mouse-clicked").
 bool setCoords(void *obj, const char *name, int x, int y);
 

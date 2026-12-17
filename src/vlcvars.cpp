@@ -119,6 +119,13 @@ QString getString(void *o, const char *name)
     return out;
 }
 
+qint64 getInt(void *o, const char *name, qint64 fallback)
+{
+    if (!o || (var_Type(obj(o), name) & VLC_VAR_CLASS) != VLC_VAR_INTEGER)
+        return fallback;
+    return var_GetInteger(obj(o), name);
+}
+
 void dumpTree(void *root, int depth)
 {
     if (!root)

@@ -53,6 +53,135 @@ void fftRadix2(float *re, float *im, int n)
     }
 }
 
+struct BandSpec {
+    int bin0 = 1;
+    int bin1 = 1;
+    float center = 1.0f;
+    float tilt = 1.0f;
+};
+
+const std::array<float, AudioSpectrum::kFftSize> &defaultHannWindow()
+{
+    static const auto table = [] {
+        std::array<float, AudioSpectrum::kFftSize> w{};
+        const float invDenom = 1.0f / float(AudioSpectrum::kFftSize - 1);
+        for (int i = 0; i < AudioSpectrum::kFftSize; ++i)
+            w[size_t(i)] = 0.5f * (1.0f - std::cos(2.0f * kPi * float(i) * invDenom));
+        return w;
+    }();
+    return table;
+}
+
+const std::array<BandSpec, AudioSpectrum::kBandCount> &defaultBandSpecs()
+{
+    static const auto specs = [] {
+        std::array<BandSpec, AudioSpectrum::kBandCount> out{};
+        constexpr int half = AudioSpectrum::kFftSize / 2;
+        constexpr float binHz = float(AudioSpectrum::kSampleRate) / float(AudioSpectrum::kFftSize);
+        constexpr float fMin = 32.0f;
+        const float fMax = qMin(15500.0f, float(AudioSpectrum::kSampleRate) * 0.45f);
+        const float logRatio = std::log(fMax / fMin);
+        for (int b = 0; b < AudioSpectrum::kBandCount; ++b) {
+            const float t0 = float(b) / float(AudioSpectrum::kBandCount);
+            const float t1 = float(b + 1) / float(AudioSpectrum::kBandCount);
+            const float fb0 = (fMin * std::exp(logRatio * t0)) / binHz;
+            const float fb1 = (fMin * std::exp(logRatio * t1)) / binHz;
+            const int bin0 = qBound(1, int(std::floor(fb0)), half - 1);
+            const int bin1 = qBound(bin0, int(std::ceil(fb1)), half - 1);
+            out[size_t(b)] = {bin0, bin1, qBound(1.0f, 0.5f * (fb0 + fb1), float(half - 1)),
+                              1.0f + 2.2f * std::pow(t0, 1.35f)};
+        }
+        return out;
+    }();
+    return specs;
+}
+
+void computeBandsInto(const float *samples, int count, int sampleRate, float *out, int bandCount)
+{
+    std::fill(out, out + bandCount, 0.0f);
+    if (!samples || count < 64 || sampleRate <= 0 || bandCount <= 0)
+        return;
+
+    // Largest power of two <= count (capped at kFftSize).
+    int n = 64;
+    while ((n << 1) <= count && (n << 1) <= AudioSpectrum::kFftSize)
+        n <<= 1;
+
+    std::array<float, AudioSpectrum::kFftSize> re{};
+    std::array<float, AudioSpectrum::kFftSize> im{};
+    const float *src = samples + (count - n);
+    float energy = 0.0f;
+    if (n == AudioSpectrum::kFftSize) {
+        const auto &hann = defaultHannWindow();
+        for (int i = 0; i < n; ++i) {
+            const float s = src[i] * hann[size_t(i)];
+            re[size_t(i)] = s;
+            energy += s * s;
+        }
+    } else {
+        const float invDenom = 1.0f / float(n - 1);
+        for (int i = 0; i < n; ++i) {
+            const float w = 0.5f * (1.0f - std::cos(2.0f * kPi * float(i) * invDenom));
+            const float s = src[i] * w;
+            re[size_t(i)] = s;
+            energy += s * s;
+        }
+    }
+    if (energy < 1e-10f)
+        return;
+
+    fftRadix2(re.data(), im.data(), n);
+
+    const int half = n / 2;
+    const float norm = 2.0f / float(n); // compensate FFT length + Hann window (~0.5)
+    auto evalBand = [&](const BandSpec &spec) {
+        float mag = 0.0f;
+        if (spec.bin0 == spec.bin1) {
+            const int i0 = int(std::floor(spec.center));
+            const int i1 = qMin(i0 + 1, half - 1);
+            const float frac = spec.center - float(i0);
+            const float m0 = std::hypot(re[size_t(i0)], im[size_t(i0)]) * norm;
+            const float m1 = std::hypot(re[size_t(i1)], im[size_t(i1)]) * norm;
+            mag = m0 + (m1 - m0) * frac;
+        } else {
+            float sumSq = 0.0f;
+            float peak = 0.0f;
+            for (int k = spec.bin0; k <= spec.bin1; ++k) {
+                const float m = std::hypot(re[size_t(k)], im[size_t(k)]) * norm;
+                sumSq += m * m;
+                peak = qMax(peak, m);
+            }
+            const float rms = std::sqrt(sumSq / float(spec.bin1 - spec.bin0 + 1));
+            mag = 0.65f * rms + 0.35f * peak;
+        }
+        return std::log1p(mag * spec.tilt * 22.0f);
+    };
+
+    if (n == AudioSpectrum::kFftSize && sampleRate == AudioSpectrum::kSampleRate &&
+        bandCount == AudioSpectrum::kBandCount) {
+        const auto &specs = defaultBandSpecs();
+        for (int b = 0; b < bandCount; ++b)
+            out[b] = evalBand(specs[size_t(b)]);
+        return;
+    }
+
+    const float binHz = float(sampleRate) / float(n);
+    const float fMin = 32.0f;
+    const float fMax = qMin(15500.0f, float(sampleRate) * 0.45f);
+    const float logRatio = std::log(fMax / fMin);
+    for (int b = 0; b < bandCount; ++b) {
+        const float t0 = float(b) / float(bandCount);
+        const float t1 = float(b + 1) / float(bandCount);
+        const float fb0 = (fMin * std::exp(logRatio * t0)) / binHz;
+        const float fb1 = (fMin * std::exp(logRatio * t1)) / binHz;
+        const int bin0 = qBound(1, int(std::floor(fb0)), half - 1);
+        const int bin1 = qBound(bin0, int(std::ceil(fb1)), half - 1);
+        const BandSpec spec{bin0, bin1, qBound(1.0f, 0.5f * (fb0 + fb1), float(half - 1)),
+                            1.0f + 2.2f * std::pow(t0, 1.35f)};
+        out[b] = evalBand(spec);
+    }
+}
+
 } // namespace
 
 #ifdef KONOS_HAS_PULSE
@@ -341,83 +470,18 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
 
 QVector<float> AudioSpectrum::computeBands(const float *samples, int count, int sampleRate, int bandCount)
 {
-    QVector<float> bands(qMax(1, bandCount), 0.0f);
-    if (!samples || count < 64 || sampleRate <= 0 || bandCount <= 0)
-        return bands;
-
-    // Largest power of two <= count (capped at kFftSize).
-    int n = 64;
-    while ((n << 1) <= count && (n << 1) <= kFftSize)
-        n <<= 1;
-
-    std::array<float, kFftSize> re{};
-    std::array<float, kFftSize> im{};
-    const float invDenom = 1.0f / float(n - 1);
-    const float *src = samples + (count - n);
-    float energy = 0.0f;
-    for (int i = 0; i < n; ++i) {
-        const float w = 0.5f * (1.0f - std::cos(2.0f * kPi * float(i) * invDenom));
-        const float s = src[i] * w;
-        re[i] = s;
-        energy += s * s;
-    }
-    if (energy < 1e-10f)
-        return bands;
-
-    fftRadix2(re.data(), im.data(), n);
-
-    const int half = n / 2;
-    const float binHz = float(sampleRate) / float(n);
-    const float fMin = 32.0f;
-    const float fMax = qMin(15500.0f, float(sampleRate) * 0.45f);
-    const float logRatio = std::log(fMax / fMin);
-    const float norm = 2.0f / float(n); // compensate FFT length + Hann window (~0.5)
-
-    for (int b = 0; b < bandCount; ++b) {
-        const float t0 = float(b) / float(bandCount);
-        const float t1 = float(b + 1) / float(bandCount);
-        const float f0 = fMin * std::exp(logRatio * t0);
-        const float f1 = fMin * std::exp(logRatio * t1);
-
-        const float fb0 = f0 / binHz;
-        const float fb1 = f1 / binHz;
-        int bin0 = qBound(1, int(std::floor(fb0)), half - 1);
-        int bin1 = qBound(bin0, int(std::ceil(fb1)), half - 1);
-
-        float mag = 0.0f;
-        if (bin0 == bin1) {
-            // Interpolate smoothly across narrow low-frequency bins.
-            const float center = qBound(1.0f, 0.5f * (fb0 + fb1), float(half - 1));
-            const int i0 = int(std::floor(center));
-            const int i1 = qMin(i0 + 1, half - 1);
-            const float frac = center - float(i0);
-            const float m0 = std::hypot(re[i0], im[i0]) * norm;
-            const float m1 = std::hypot(re[i1], im[i1]) * norm;
-            mag = m0 + (m1 - m0) * frac;
-        } else {
-            float sumSq = 0.0f;
-            float peak = 0.0f;
-            for (int k = bin0; k <= bin1; ++k) {
-                const float m = std::hypot(re[k], im[k]) * norm;
-                sumSq += m * m;
-                peak = qMax(peak, m);
-            }
-            const float rms = std::sqrt(sumSq / float(bin1 - bin0 + 1));
-            mag = 0.65f * rms + 0.35f * peak;
-        }
-
-        // Gentle treble lift + perceptual log compression so bass and cymbals both read clearly.
-        const float tilt = 1.0f + 2.2f * std::pow(t0, 1.35f);
-        bands[b] = std::log1p(mag * tilt * 22.0f);
-    }
+    const int nBands = qMax(1, bandCount);
+    QVector<float> bands(nBands, 0.0f);
+    if (bandCount > 0)
+        computeBandsInto(samples, count, sampleRate, bands.data(), bandCount);
     return bands;
 }
 
 bool AudioSpectrum::step(float dt)
 {
     dt = qBound(0.001f, dt, 0.1f);
-    QVector<float> target(kBandCount, 0.0f);
-    QVector<float> waveTarget(kWavePoints, 0.0f);
+    std::array<float, kBandCount> target{};
+    std::array<float, kWavePoints> waveTarget{};
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const bool fresh = m_active && m_playing && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
@@ -435,14 +499,14 @@ bool AudioSpectrum::step(float dt)
         constexpr int kWaveSpan = 768;
         int start = kFftSize - kWaveSpan;
         for (int i = kFftSize - kWaveSpan - 1; i >= kFftSize - kWaveSpan - 512 && i > 0; --i) {
-            if (linear[i - 1] <= 0.0f && linear[i] > 0.0f) {
+            if (linear[size_t(i - 1)] <= 0.0f && linear[size_t(i)] > 0.0f) {
                 start = i;
                 break;
             }
         }
         float wMax = 0.0f;
         for (int i = 0; i < kWaveSpan; ++i)
-            wMax = qMax(wMax, std::abs(linear[start + i]));
+            wMax = qMax(wMax, std::abs(linear[size_t(start + i)]));
         if (wMax > 0.002f) {
             if (wMax > m_wavePeak)
                 m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-dt / 0.06f));
@@ -453,12 +517,14 @@ bool AudioSpectrum::step(float dt)
                 const float pos = float(i) * float(kWaveSpan - 1) / float(kWavePoints - 1);
                 const int idx = int(pos);
                 const float frac = pos - float(idx);
-                const float s = linear[start + idx] + (linear[start + qMin(idx + 1, kWaveSpan - 1)] - linear[start + idx]) * frac;
-                waveTarget[i] = qBound(-1.0f, s * inv, 1.0f);
+                const float s = linear[size_t(start + idx)] +
+                                (linear[size_t(start + qMin(idx + 1, kWaveSpan - 1))] - linear[size_t(start + idx)]) * frac;
+                waveTarget[size_t(i)] = qBound(-1.0f, s * inv, 1.0f);
             }
         }
 
-        const QVector<float> raw = computeBands(linear.data(), kFftSize, kSampleRate, kBandCount);
+        std::array<float, kBandCount> raw{};
+        computeBandsInto(linear.data(), kFftSize, kSampleRate, raw.data(), kBandCount);
         float frameMax = 0.0f;
         for (float v : raw)
             frameMax = qMax(frameMax, v);
@@ -471,10 +537,10 @@ bool AudioSpectrum::step(float dt)
                 m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-dt / 1.8f));
             const float scale = 1.0f / qMax(0.28f, m_agcPeak * 1.08f);
             for (int i = 0; i < kBandCount; ++i) {
-                const float prev = i > 0 ? raw[i - 1] : raw[i];
-                const float next = i + 1 < kBandCount ? raw[i + 1] : raw[i];
-                const float smoothed = 0.15f * prev + 0.70f * raw[i] + 0.15f * next;
-                target[i] = qBound(0.0f, smoothed * scale, 1.0f);
+                const float prev = i > 0 ? raw[size_t(i - 1)] : raw[size_t(i)];
+                const float next = i + 1 < kBandCount ? raw[size_t(i + 1)] : raw[size_t(i)];
+                const float smoothed = 0.15f * prev + 0.70f * raw[size_t(i)] + 0.15f * next;
+                target[size_t(i)] = qBound(0.0f, smoothed * scale, 1.0f);
             }
         }
     }
@@ -485,7 +551,7 @@ bool AudioSpectrum::step(float dt)
     bool anyVisible = false;
 
     for (int i = 0; i < kWavePoints; ++i) {
-        m_wave[i] += (waveTarget[i] - m_wave[i]) * waveAlpha;
+        m_wave[i] += (waveTarget[size_t(i)] - m_wave[i]) * waveAlpha;
         if (std::abs(m_wave[i]) < 0.002f)
             m_wave[i] = 0.0f;
         else
@@ -493,7 +559,7 @@ bool AudioSpectrum::step(float dt)
     }
 
     for (int i = 0; i < kBandCount; ++i) {
-        const float t = target[i];
+        const float t = target[size_t(i)];
         float &b = m_bars[i];
         b += (t - b) * (t > b ? attackAlpha : decayAlpha);
         if (b < 0.002f)

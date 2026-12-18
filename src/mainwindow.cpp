@@ -787,17 +787,27 @@ void MainWindow::hyprlandPip(bool on, QSize size)
         if (!m_pipWasFloating)
             cmds.append({lua("float", "action = \"disable\""), "settiled " + win});
     }
+    if (cmds.isEmpty())
+        return;
+    // Batch all dispatchers into one hyprctl call instead of spawning per command.
     static int useLua = -1; // unknown until the first reply
-    for (const auto &[luaCmd, classic] : cmds) {
-        if (useLua != 0) {
-            const QByteArray reply = hyprctl({"dispatch", luaCmd}).trimmed();
-            if (useLua == -1)
-                useLua = reply.startsWith("ok") ? 1 : 0;
-            if (useLua == 1)
-                continue;
-        }
-        hyprctl(QStringList{"dispatch"} + classic.split(' '));
+    auto runBatch = [&hyprctl](const QStringList &parts) {
+        return hyprctl({"--batch", parts.join(QStringLiteral(" ; "))}).trimmed();
+    };
+    if (useLua != 0) {
+        QStringList luaParts;
+        for (const auto &[luaCmd, _] : cmds)
+            luaParts << (QStringLiteral("dispatch ") + luaCmd);
+        const QByteArray reply = runBatch(luaParts);
+        if (useLua == -1)
+            useLua = reply.startsWith("ok") ? 1 : 0;
+        if (useLua == 1)
+            return;
     }
+    QStringList classicParts;
+    for (const auto &[_, classic] : cmds)
+        classicParts << (QStringLiteral("dispatch ") + classic);
+    runBatch(classicParts);
 }
 
 void MainWindow::setHideUi(bool on)

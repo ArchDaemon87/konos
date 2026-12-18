@@ -170,6 +170,9 @@ public:
     // 480-pixel thumbnail into a small tile on every repaint is slow.
     // KeepAspectRatioByExpanding crops to the middle (covers); KeepAspectRatio fits.
     static QPixmap scaled(const QPixmap &pm, const QSize &size, qreal dpr, Qt::AspectRatioMode mode);
+    // Decodes a single representative video frame (or embedded cover art) directly
+    // via libav without spawning external processes.
+    static QImage extractVideoFrame(const QString &path, int maxWidth = 480);
     // Look again next time (e.g. a cover turned up for this file).
     void forget(const QString &path);
     void clearCache();
@@ -181,7 +184,6 @@ private:
     Thumbnailer();
     QString cacheFile(const QString &path) const;
     void pump();
-    void finished(const QString &path, const QString &out, bool ok);
     void loaded(const QString &path, const QImage &image, int result);
     void insert(const QString &path, const QPixmap &pm);
 
@@ -193,5 +195,4 @@ private:
     quint64 m_epoch = 0;     // bumped by clearCache(): older loads are dropped
     QHash<QString, quint64> m_pathEpoch; // per-path epoch bumped by forget(path)
     int m_running = 0;
-    QString m_tool; // "ffmpegthumbnailer", "ffmpeg" or empty
 };

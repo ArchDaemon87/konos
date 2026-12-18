@@ -5,15 +5,72 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QProcess>
+#include <QRegularExpression>
+#include <QScopeGuard>
 #include <QStandardPaths>
-#include <QTimer>
-#include <memory>
+#include <QThreadPool>
+#include <algorithm>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+
+namespace {
+
+QString cleanSubtitleText(QString t)
+{
+    if (t.contains('{')) {
+        static const QRegularExpression assTags(R"(\{[^}]*\})");
+        t.replace(assTags, QString());
+    }
+    if (t.contains('<')) {
+        static const QRegularExpression htmlTags(R"(<[^>]*>)");
+        t.replace(htmlTags, QString());
+    }
+    t.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ");
+    t.replace('\n', ' ');
+    return t.simplified();
+}
+
+QString extractAssPayload(const QString &assLine)
+{
+    const bool hasDialoguePrefix = assLine.startsWith(QLatin1String("Dialogue:"), Qt::CaseInsensitive);
+    const int commasToSkip = hasDialoguePrefix ? 9 : 8;
+    qsizetype pos = 0;
+    for (int i = 0; i < commasToSkip; ++i) {
+        const qsizetype comma = assLine.indexOf(',', pos);
+        if (comma < 0)
+            return cleanSubtitleText(assLine);
+        pos = comma + 1;
+    }
+    return cleanSubtitleText(assLine.mid(pos));
+}
+
+QByteArray serializeSrt(const QList<SubtitleCue> &cues)
+{
+    auto stamp = [](qint64 ms) {
+        return QString("%1:%2:%3,%4")
+            .arg(ms / 3600000, 2, 10, QChar('0'))
+            .arg(ms / 60000 % 60, 2, 10, QChar('0'))
+            .arg(ms / 1000 % 60, 2, 10, QChar('0'))
+            .arg(ms % 1000, 3, 10, QChar('0'));
+    };
+    QString out;
+    out.reserve(cues.size() * 64);
+    int n = 0;
+    for (const SubtitleCue &c : cues)
+        out += QString("%1\n%2 --> %3\n%4\n\n").arg(++n).arg(stamp(c.start), stamp(c.end), c.text);
+    return out.toUtf8();
+}
+
+} // namespace
 
 SubtitleCues &SubtitleCues::instance()
 {
-    static SubtitleCues s;
-    return s;
+    // Heap-allocated so QThreadPool workers never outlive a static destructor.
+    static SubtitleCues *s = new SubtitleCues;
+    return *s;
 }
 
 QString SubtitleCues::embeddedKey(const QString &video, int index)
@@ -70,20 +127,129 @@ QString SubtitleCues::plainFile(const QString &key)
     const QString path = dir + "/" + base + ".plain.srt";
     if (QFile::exists(path))
         return path;
-    auto stamp = [](qint64 ms) {
-        return QString("%1:%2:%3,%4")
-            .arg(ms / 3600000, 2, 10, QChar('0'))
-            .arg(ms / 60000 % 60, 2, 10, QChar('0'))
-            .arg(ms / 1000 % 60, 2, 10, QChar('0'))
-            .arg(ms % 1000, 3, 10, QChar('0'));
-    };
-    const QList<Cue> cues = m_cues.value(key);
-    QString out;
-    out.reserve(cues.size() * 64);
-    int n = 0;
-    for (const Cue &c : cues)
-        out += QString("%1\n%2 --> %3\n%4\n\n").arg(++n).arg(stamp(c.start), stamp(c.end), c.text);
-    return DataFile::write(path, out.toUtf8()) ? path : QString();
+    return DataFile::write(path, serializeSrt(m_cues.value(key))) ? path : QString();
+}
+
+QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video, int index)
+{
+    if (video.isEmpty() || index < 0)
+        return {};
+    AVFormatContext *fmt = nullptr;
+    AVCodecContext *ctx = nullptr;
+    AVPacket *pkt = nullptr;
+    auto cleanup = qScopeGuard([&] {
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+    });
+
+    const QByteArray encoded = QFile::encodeName(video);
+    if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
+        return {};
+    if (avformat_find_stream_info(fmt, nullptr) < 0)
+        return {};
+
+    int subStream = -1;
+    int seenSub = 0;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            if (seenSub == index) {
+                subStream = int(i);
+                break;
+            }
+            ++seenSub;
+        }
+    }
+    if (subStream < 0)
+        return {};
+
+    AVStream *st = fmt->streams[subStream];
+    if (const AVCodecDescriptor *desc = avcodec_descriptor_get(st->codecpar->codec_id);
+        desc && (desc->props & AV_CODEC_PROP_BITMAP_SUB))
+        return {}; // bitmap subtitle track (PGS, VobSub, DVB, XSUB)
+
+    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec)
+        return {};
+
+    for (unsigned i = 0; i < fmt->nb_streams; ++i)
+        if (int(i) != subStream)
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+
+    ctx = avcodec_alloc_context3(codec);
+    if (!ctx || avcodec_parameters_to_context(ctx, st->codecpar) < 0)
+        return {};
+    ctx->pkt_timebase = st->time_base;
+    if (avcodec_open2(ctx, codec, nullptr) < 0)
+        return {};
+    pkt = av_packet_alloc();
+    if (!pkt)
+        return {};
+
+    const int64_t containerStartUs = fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time : 0;
+    QList<Cue> cues;
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index != subStream) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        AVSubtitle sub{};
+        int gotSub = 0;
+        const int decoded = avcodec_decode_subtitle2(ctx, &sub, &gotSub, pkt);
+        if (decoded >= 0 && gotSub) {
+            int64_t ptsUs = AV_NOPTS_VALUE;
+            if (sub.pts != AV_NOPTS_VALUE)
+                ptsUs = sub.pts;
+            else if (pkt->pts != AV_NOPTS_VALUE)
+                ptsUs = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q);
+            else if (pkt->dts != AV_NOPTS_VALUE)
+                ptsUs = av_rescale_q(pkt->dts, st->time_base, AV_TIME_BASE_Q);
+
+            if (ptsUs != AV_NOPTS_VALUE) {
+                const qint64 baseMs = (ptsUs - containerStartUs) / 1000;
+                const qint64 startMs = qMax<qint64>(0, baseMs + qint64(sub.start_display_time));
+                qint64 endMs = 0;
+                if (sub.end_display_time > sub.start_display_time && sub.end_display_time < 600000)
+                    endMs = baseMs + qint64(sub.end_display_time);
+                else if (pkt->duration > 0)
+                    endMs = startMs + av_rescale_q(pkt->duration, st->time_base, AVRational{1, 1000});
+                else
+                    endMs = startMs + 3000;
+
+                QStringList parts;
+                bool sawBitmap = false;
+                for (unsigned r = 0; r < sub.num_rects; ++r) {
+                    const AVSubtitleRect *rect = sub.rects[r];
+                    if (!rect)
+                        continue;
+                    if (rect->type == SUBTITLE_BITMAP) {
+                        sawBitmap = true;
+                        break;
+                    }
+                    QString line;
+                    if (rect->type == SUBTITLE_TEXT && rect->text)
+                        line = cleanSubtitleText(QString::fromUtf8(rect->text));
+                    else if (rect->type == SUBTITLE_ASS && rect->ass)
+                        line = extractAssPayload(QString::fromUtf8(rect->ass));
+                    if (!line.isEmpty())
+                        parts << line;
+                }
+                if (sawBitmap) {
+                    avsubtitle_free(&sub);
+                    av_packet_unref(pkt);
+                    return {};
+                }
+                const QString text = parts.join(QChar(' ')).trimmed();
+                if (!text.isEmpty() && endMs > startMs)
+                    cues.append({startMs, endMs, text});
+            }
+            avsubtitle_free(&sub);
+        }
+        av_packet_unref(pkt);
+    }
+
+    std::stable_sort(cues.begin(), cues.end(), [](const Cue &a, const Cue &b) { return a.start < b.start; });
+    return cues;
 }
 
 QString SubtitleCues::cacheFile(const QString &video, int index) const
@@ -107,59 +273,24 @@ void SubtitleCues::extract(const QString &key)
             return;
         }
     }
-    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
-    if (ffmpeg.isEmpty() || !QFileInfo(video).isFile()) {
-        m_failures.insert(key, ffmpeg.isEmpty() ? tr("Install ffmpeg to see the timing of subtitles inside videos.")
-                                                : tr("Timing is only available for files on this computer."));
+    if (!QFileInfo(video).isFile()) {
+        m_failures.insert(key, tr("Timing is only available for files on this computer."));
         return;
     }
     m_loading.insert(key);
-    auto *proc = new QProcess(this);
-    proc->setProgram(ffmpeg);
-    proc->setArguments({"-nostdin", "-v", "error", "-i", "file:" + video, "-map", QString("0:s:%1").arg(index), "-f",
-                        "srt", "-"});
-    auto done = std::make_shared<bool>(false);
-    auto buffer = std::make_shared<QByteArray>();
-    auto *timeout = new QTimer(proc);
-    timeout->setSingleShot(true);
-    timeout->setInterval(60000);
-    auto settle = [this, proc, key, cached, done, timeout, buffer](bool ok) {
-        if (*done)
-            return;
-        *done = true;
-        timeout->stop();
-        m_loading.remove(key);
-        const QList<Cue> cues = ok ? parse(*buffer) : QList<Cue>();
-        if (cues.isEmpty()) {
-            m_failures.insert(key, tr("No timing available for this track (it may be picture-based)."));
-        } else {
-            m_cues.insert(key, cues);
+    QThreadPool::globalInstance()->start([this, key, video, index, cached] {
+        const QList<Cue> cues = extractEmbeddedCues(video, index);
+        if (!cues.isEmpty()) {
             QDir().mkpath(QFileInfo(cached).absolutePath());
-            DataFile::write(cached, *buffer);
+            DataFile::write(cached, serializeSrt(cues));
         }
-        proc->deleteLater();
-        emit ready(key);
-    };
-    connect(proc, &QProcess::readyReadStandardOutput, proc, [proc, buffer, settle] {
-        constexpr qsizetype kMaxBytes = 20 * 1024 * 1024;
-        buffer->append(proc->readAllStandardOutput());
-        if (buffer->size() > kMaxBytes) {
-            proc->kill();
-            settle(false);
-        }
+        QMetaObject::invokeMethod(this, [this, key, cues] {
+            m_loading.remove(key);
+            if (cues.isEmpty())
+                m_failures.insert(key, tr("No timing available for this track (it may be picture-based)."));
+            else
+                m_cues.insert(key, cues);
+            emit ready(key);
+        }, Qt::QueuedConnection);
     });
-    connect(timeout, &QTimer::timeout, proc, [proc, settle] {
-        proc->kill();
-        settle(false);
-    });
-    connect(proc, &QProcess::errorOccurred, this, [settle](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
-            settle(false);
-    });
-    connect(proc, &QProcess::finished, this, [proc, buffer, settle](int code, QProcess::ExitStatus status) {
-        buffer->append(proc->readAllStandardOutput());
-        settle(code == 0 && status == QProcess::NormalExit);
-    });
-    timeout->start();
-    proc->start();
 }

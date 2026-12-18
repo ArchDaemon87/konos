@@ -3,9 +3,13 @@
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
+#include <atomic>
+
+class QThread;
 
 // Tags (title, artist, album, genre, cover) of everything in the music folders,
 // read directly with TagLib on a background thread and kept in music.json so
@@ -101,6 +105,8 @@ private:
     QHash<QString, Track> m_tracks;
     QSet<QString> m_excluded;
     bool m_loaded = false, m_scanning = false, m_rescanAgain = false;
+    std::atomic<bool> m_cancel{false};
+    QPointer<QThread> m_walker;
     QTimer m_notify, m_save;
 };
 

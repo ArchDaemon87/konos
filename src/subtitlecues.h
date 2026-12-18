@@ -7,11 +7,10 @@
 #include <QObject>
 #include <QSet>
 
-class QProcess;
-
-// When each line of a subtitle track is on screen, for the subtitle timeline.
-// Subtitle files (.srt, .vtt, .ass/.ssa) are read directly; text tracks inside
-// a video are pulled out with ffmpeg (when installed) and cached on disk.
+// When each line of a subtitle track is on screen, for native subtitle
+// rendering and the subtitle timeline. Subtitle files (.srt, .vtt, .ass/.ssa)
+// are read directly; text tracks inside a video are decoded in-process via
+// libavformat/libavcodec and cached on disk.
 class SubtitleCues : public QObject {
     Q_OBJECT
 public:
@@ -32,6 +31,8 @@ public:
     QString failure(const QString &key) const { return m_failures.value(key); }
 
     static QList<Cue> parse(const QByteArray &data); // SRT, WebVTT or SSA/ASS
+    // Extracts text subtitle cues from the index-th subtitle stream of video via libav.
+    static QList<Cue> extractEmbeddedCues(const QString &video, int index);
     // A plain SRT copy of a Ready track (no fonts, colours or positions),
     // written to the cache; empty if the track isn't ready.
     QString plainFile(const QString &key);

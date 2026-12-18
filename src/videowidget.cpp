@@ -554,71 +554,102 @@ void VideoWidget::paintSubtitles(QPainter &p) const
         return;
 
     const EffectsData &ed = fx().data();
-    const int px = ed.subSizePixels > 0 ? qBound(10, ed.subSizePixels, 140)
-                                        : qBound(14, qRound(target.height() / qMax(6, ed.subSize)), 96);
-    QFont f(ed.subFont.isEmpty() ? font().family() : ed.subFont);
-    f.setPixelSize(px);
-    f.setWeight(QFont::DemiBold);
-    const QFontMetricsF fm(f);
-    const qreal maxW = qMax(80.0, target.width() * 0.90);
+    const QSize targetSz = target.size().toSize();
+    const qreal dpr = devicePixelRatioF();
+    const QString fontFamily = ed.subFont.isEmpty() ? font().family() : ed.subFont;
+    const bool hit = !m_subCache.image.isNull() && m_subCache.text == text && m_subCache.targetSize == targetSz &&
+                     qFuzzyCompare(m_subCache.dpr, dpr) && m_subCache.font == fontFamily &&
+                     m_subCache.color == ed.subColor.rgba() && m_subCache.outline == ed.subOutline.rgba() &&
+                     m_subCache.size == ed.subSize && m_subCache.sizePixels == ed.subSizePixels &&
+                     m_subCache.outlineThickness == ed.subOutlineThickness &&
+                     m_subCache.bgOpacity == ed.subBackgroundOpacity && m_subCache.margin == ed.subMargin;
+    if (!hit) {
+        const int px = ed.subSizePixels > 0 ? qBound(10, ed.subSizePixels, 140)
+                                            : qBound(14, qRound(target.height() / qMax(6, ed.subSize)), 96);
+        QFont f(fontFamily);
+        f.setPixelSize(px);
+        f.setWeight(QFont::DemiBold);
+        const QFontMetricsF fm(f);
+        const qreal maxW = qMax(80.0, target.width() * 0.90);
 
-    struct Line {
-        QString text;
-        qreal width = 0;
-    };
-    QList<Line> lines;
-    const QStringList paragraphs = text.split('\n');
-    for (const QString &para : paragraphs) {
-        QTextLayout layout(para, f);
-        layout.beginLayout();
-        while (true) {
-            QTextLine line = layout.createLine();
-            if (!line.isValid())
-                break;
-            line.setLineWidth(maxW);
-            const QString seg = para.mid(line.textStart(), line.textLength()).trimmed();
-            if (!seg.isEmpty())
-                lines.append({seg, fm.horizontalAdvance(seg)});
+        struct Line {
+            QString text;
+            qreal width = 0;
+        };
+        QList<Line> lines;
+        const QStringList paragraphs = text.split('\n');
+        for (const QString &para : paragraphs) {
+            QTextLayout layout(para, f);
+            layout.beginLayout();
+            while (true) {
+                QTextLine line = layout.createLine();
+                if (!line.isValid())
+                    break;
+                line.setLineWidth(maxW);
+                const QString seg = para.mid(line.textStart(), line.textLength()).trimmed();
+                if (!seg.isEmpty())
+                    lines.append({seg, fm.horizontalAdvance(seg)});
+            }
+            layout.endLayout();
         }
-        layout.endLayout();
-    }
-    if (lines.isEmpty())
-        return;
+        if (lines.isEmpty())
+            return;
 
-    const qreal lineH = fm.height() * 1.12;
-    const qreal totalH = lines.size() * lineH;
-    qreal blockW = 0.0;
-    for (const Line &l : lines)
-        blockW = qMax(blockW, l.width);
+        const qreal lineH = fm.height() * 1.12;
+        const qreal totalH = lines.size() * lineH;
+        qreal blockW = 0.0;
+        for (const Line &l : lines)
+            blockW = qMax(blockW, l.width);
 
-    const qreal bottomPad = qMax(20.0, target.height() * 0.045) + ed.subMargin;
-    const qreal topY = qMax(target.top() + 8.0, target.bottom() - bottomPad - totalH);
+        const qreal strokeW = ed.subOutlineThickness > 0 ? qMax(1.0, ed.subOutlineThickness * 0.9) : 0.0;
+        const qreal padX = ed.subBackgroundOpacity > 0 ? qMax(10.0, px * 0.45) : (strokeW + 4.0);
+        const qreal padY = ed.subBackgroundOpacity > 0 ? qMax(5.0, px * 0.22) : (strokeW + 4.0);
+        const qreal boxW = blockW + padX * 2.0;
+        const qreal boxH = totalH + padY * 2.0;
+        const qreal bottomPad = qMax(20.0, target.height() * 0.045) + ed.subMargin;
+        const qreal topY = qMax(8.0, target.height() - bottomPad - totalH);
 
-    p.save();
-    p.setRenderHint(QPainter::Antialiasing, true);
-    if (ed.subBackgroundOpacity > 0) {
-        const qreal padX = qMax(10.0, px * 0.45);
-        const qreal padY = qMax(5.0, px * 0.22);
-        const QRectF bgRect(target.center().x() - blockW * 0.5 - padX, topY - padY,
-                            blockW + padX * 2.0, totalH + padY * 2.0);
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, qBound(0, ed.subBackgroundOpacity, 255)));
-        p.drawRoundedRect(bgRect, 6.0, 6.0);
+        QImage img(qMax(1, int(std::ceil(boxW * dpr))), qMax(1, int(std::ceil(boxH * dpr))),
+                   QImage::Format_ARGB32_Premultiplied);
+        img.setDevicePixelRatio(dpr);
+        img.fill(Qt::transparent);
+
+        QPainter ip(&img);
+        ip.setRenderHint(QPainter::Antialiasing, true);
+        if (ed.subBackgroundOpacity > 0) {
+            ip.setPen(Qt::NoPen);
+            ip.setBrush(QColor(0, 0, 0, qBound(0, ed.subBackgroundOpacity, 255)));
+            ip.drawRoundedRect(QRectF(0.0, 0.0, boxW, boxH), 6.0, 6.0);
+        }
+        QPainterPath textPath;
+        for (int i = 0; i < lines.size(); ++i) {
+            const qreal x = (boxW - lines[i].width) * 0.5;
+            const qreal baselineY = padY + i * lineH + fm.ascent();
+            textPath.addText(x, baselineY, f, lines[i].text);
+        }
+        if (strokeW > 0.0) {
+            QPen outlinePen(ed.subOutline, strokeW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            ip.strokePath(textPath, outlinePen);
+        }
+        ip.fillPath(textPath, ed.subColor);
+        ip.end();
+
+        m_subCache.text = text;
+        m_subCache.targetSize = targetSz;
+        m_subCache.dpr = dpr;
+        m_subCache.font = fontFamily;
+        m_subCache.color = ed.subColor.rgba();
+        m_subCache.outline = ed.subOutline.rgba();
+        m_subCache.size = ed.subSize;
+        m_subCache.sizePixels = ed.subSizePixels;
+        m_subCache.outlineThickness = ed.subOutlineThickness;
+        m_subCache.bgOpacity = ed.subBackgroundOpacity;
+        m_subCache.margin = ed.subMargin;
+        m_subCache.image = std::move(img);
+        m_subCache.offset = QPointF((target.width() - boxW) * 0.5, topY - padY);
     }
 
-    QPainterPath textPath;
-    for (int i = 0; i < lines.size(); ++i) {
-        const qreal x = target.center().x() - lines[i].width * 0.5;
-        const qreal baselineY = topY + i * lineH + fm.ascent();
-        textPath.addText(x, baselineY, f, lines[i].text);
-    }
-    if (ed.subOutlineThickness > 0) {
-        QPen outlinePen(ed.subOutline, qMax(1.0, ed.subOutlineThickness * 0.9), Qt::SolidLine, Qt::RoundCap,
-                        Qt::RoundJoin);
-        p.strokePath(textPath, outlinePen);
-    }
-    p.fillPath(textPath, ed.subColor);
-    p.restore();
+    p.drawImage(target.topLeft() + m_subCache.offset, m_subCache.image);
 }
 
 void VideoWidget::paintAudio(QPainter &p)
@@ -947,22 +978,25 @@ void VideoWidget::paintSpectrum(QPainter &p) const
         grad.setColorAt(0.0, edge);
         grad.setColorAt(0.5, center);
         grad.setColorAt(1.0, edge);
-        p.setPen(Qt::NoPen);
+        QPainterPath barsPath, peaksPath;
         for (int i = 0; i < n; ++i) {
             const qreal x = marginX + i * slotW + gap * 0.5;
             const qreal hh = qBound(0.0, qreal(bars[i]), 1.0) * halfMax;
             if (hh > 1.0) {
                 const qreal r = qMin(radius, hh);
-                p.setBrush(grad);
-                p.drawRoundedRect(QRectF(x, midY - hh, barW, hh * 2.0), r, r);
+                barsPath.addRoundedRect(QRectF(x, midY - hh, barW, hh * 2.0), r, r);
             }
             const qreal pk = qBound(0.0, qreal(peaks[i]), 1.0) * halfMax;
             if (pk > 2.5) {
-                p.setBrush(peakColor);
-                p.drawRoundedRect(QRectF(x, midY - pk - 5.0, barW, 2.5), 1.25, 1.25);
-                p.drawRoundedRect(QRectF(x, midY + pk + 2.5, barW, 2.5), 1.25, 1.25);
+                peaksPath.addRoundedRect(QRectF(x, midY - pk - 5.0, barW, 2.5), 1.25, 1.25);
+                peaksPath.addRoundedRect(QRectF(x, midY + pk + 2.5, barW, 2.5), 1.25, 1.25);
             }
         }
+        p.setPen(Qt::NoPen);
+        if (!barsPath.isEmpty())
+            p.fillPath(barsPath, grad);
+        if (!peaksPath.isEmpty())
+            p.fillPath(peaksPath, peakColor);
         p.restore();
         return;
     }
@@ -981,31 +1015,33 @@ void VideoWidget::paintSpectrum(QPainter &p) const
     grad.setColorAt(0.55, midGrad);
     grad.setColorAt(1.0, topGrad);
 
-    p.setPen(Qt::NoPen);
+    QPainterPath barsPath, peaksPath;
     for (int i = 0; i < n; ++i) {
         const qreal x = marginX + i * slotW + gap * 0.5;
         const qreal h = qBound(0.0, qreal(bars[i]), 1.0) * maxH;
         if (h > 1.0) {
             const qreal y = bottom - h;
             const qreal r = qMin(radius, h * 0.5);
-            QPainterPath path;
-            path.moveTo(x, bottom);
-            path.lineTo(x, y + r);
-            path.quadTo(x, y, x + r, y);
-            path.lineTo(x + barW - r, y);
-            path.quadTo(x + barW, y, x + barW, y + r);
-            path.lineTo(x + barW, bottom);
-            path.closeSubpath();
-            p.fillPath(path, grad);
+            barsPath.moveTo(x, bottom);
+            barsPath.lineTo(x, y + r);
+            barsPath.quadTo(x, y, x + r, y);
+            barsPath.lineTo(x + barW - r, y);
+            barsPath.quadTo(x + barW, y, x + barW, y + r);
+            barsPath.lineTo(x + barW, bottom);
+            barsPath.closeSubpath();
         }
         const qreal pk = qBound(0.0, qreal(peaks[i]), 1.0) * maxH;
         if (pk > 2.5) {
             const qreal capH = 3.0;
             const qreal capY = bottom - pk - capH - 2.0;
-            p.setBrush(peakColor);
-            p.drawRoundedRect(QRectF(x, capY, barW, capH), 1.5, 1.5);
+            peaksPath.addRoundedRect(QRectF(x, capY, barW, capH), 1.5, 1.5);
         }
     }
+    p.setPen(Qt::NoPen);
+    if (!barsPath.isEmpty())
+        p.fillPath(barsPath, grad);
+    if (!peaksPath.isEmpty())
+        p.fillPath(peaksPath, peakColor);
     p.restore();
 }
 

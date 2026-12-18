@@ -183,24 +183,29 @@ QList<CaptureDeviceOverlay::Device> CaptureDeviceOverlay::cameras()
     return out;
 }
 
-QList<CaptureDeviceOverlay::Device> CaptureDeviceOverlay::soundInputs()
+static QList<CaptureDeviceOverlay::Device> parseSoundInputs(const QByteArray &json)
 {
-    QList<Device> out;
-    QProcess p;
-    p.start("pactl", {"-f", "json", "list", "sources"});
-    if (p.waitForFinished(2000) && p.exitCode() == 0) {
-        for (const QJsonValue &v : QJsonDocument::fromJson(p.readAllStandardOutput()).array()) {
-            const QJsonObject o = v.toObject();
-            const QString name = o.value("name").toString();
-            if (name.isEmpty())
-                continue;
-            QString label = o.value("description").toString();
-            if (name.endsWith(".monitor"))
-                label = tr("What's playing on %1").arg(label.remove("Monitor of ").trimmed());
-            out.append({name, label.isEmpty() ? name : label});
-        }
+    QList<CaptureDeviceOverlay::Device> out;
+    for (const QJsonValue &v : QJsonDocument::fromJson(json).array()) {
+        const QJsonObject o = v.toObject();
+        const QString name = o.value("name").toString();
+        if (name.isEmpty())
+            continue;
+        QString label = o.value("description").toString();
+        if (name.endsWith(".monitor"))
+            label = CaptureDeviceOverlay::tr("What's playing on %1").arg(label.remove("Monitor of ").trimmed());
+        out.append({name, label.isEmpty() ? name : label});
     }
     return out;
+}
+
+QList<CaptureDeviceOverlay::Device> CaptureDeviceOverlay::soundInputs()
+{
+    QProcess p;
+    p.start("pactl", {"-f", "json", "list", "sources"});
+    if (p.waitForFinished(2000) && p.exitCode() == 0)
+        return parseSoundInputs(p.readAllStandardOutput());
+    return {};
 }
 
 bool CaptureDeviceOverlay::screenCaptureWorks()
@@ -221,11 +226,8 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     for (const Device &d : cameras())
         m_camera->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Camera"), m_camera));
-    const QList<Device> sounds = soundInputs();
     m_cameraSound = dropdown();
     m_cameraSound->addItem(tr("No sound"), QString());
-    for (const Device &d : sounds)
-        m_cameraSound->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Sound from"), m_cameraSound));
     body()->addWidget(m_cameraBox);
 
@@ -240,10 +242,22 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     m_soundBox = box(lay);
     m_sound = dropdown();
     m_sound->addItem(tr("Default input"), QString());
-    for (const Device &d : sounds)
-        m_sound->addItem(d.name, d.id);
     lay->addWidget(settingRow(tr("Input"), m_sound));
     body()->addWidget(m_soundBox);
+
+    // Populate PulseAudio / PipeWire sources asynchronously so opening the dialog never blocks.
+    auto *pactl = new QProcess(this);
+    connect(pactl, &QProcess::finished, this, [this, pactl](int code, QProcess::ExitStatus status) {
+        if (code == 0 && status == QProcess::NormalExit) {
+            for (const Device &d : parseSoundInputs(pactl->readAllStandardOutput())) {
+                m_cameraSound->addItem(d.name, d.id);
+                m_sound->addItem(d.name, d.id);
+            }
+        }
+        pactl->deleteLater();
+    });
+    connect(pactl, &QProcess::errorOccurred, pactl, &QObject::deleteLater);
+    pactl->start("pactl", {"-f", "json", "list", "sources"});
 
     m_status = caption(QString());
     body()->addWidget(m_status);

@@ -1,4 +1,5 @@
 #include "mediadialogs.h"
+#include "durations.h"
 #include "filedialogs.h"
 #include "library.h"
 #include "player.h"
@@ -70,47 +71,56 @@ QProgressBar *progressBar()
 }
 
 
-// Quoted for a sout chain.
-QString soutQuote(const QString &s)
-{
-    return "'" + QString(s).replace('\\', "\\\\").replace('\'', "\\'") + "'";
-}
 } // namespace
 
 // ---------------------------------------------------------------------------
-// SoutJob
+// SoutJob (event-driven HTTP stream job on the shared libVLC instance)
 
 SoutJob::SoutJob(QObject *parent) : QObject(parent)
 {
-    m_poll.setInterval(250);
-    connect(&m_poll, &QTimer::timeout, this, &SoutJob::poll);
+    if (QCoreApplication::instance())
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &SoutJob::stop);
 }
 
 SoutJob::~SoutJob()
 {
     release();
-    if (m_vlc)
-        libvlc_release(m_vlc);
 }
 
-bool SoutJob::start(const QString &location, const QString &sout, const QStringList &options)
+void SoutJob::onEvent(const libvlc_event_t *event, void *opaque)
+{
+    auto *self = static_cast<SoutJob *>(opaque);
+    const quint64 gen = self->m_gen;
+    const int type = event->type;
+    const float pos = type == libvlc_MediaPlayerPositionChanged ? event->u.media_player_position_changed.new_position : -1.0f;
+    QMetaObject::invokeMethod(self, [self, gen, type, pos] {
+        if (gen != self->m_gen || !self->m_mp)
+            return;
+        if (type == libvlc_MediaPlayerPositionChanged) {
+            if (pos >= 0.0f)
+                emit self->progress(pos);
+            return;
+        }
+        if (type == libvlc_MediaPlayerEndReached || type == libvlc_MediaPlayerEncounteredError) {
+            const bool ok = type == libvlc_MediaPlayerEndReached;
+            self->release();
+            emit self->finished(ok, ok ? QString() : tr("Couldn't stream this item."));
+        }
+    }, Qt::QueuedConnection);
+}
+
+bool SoutJob::start(libvlc_instance_t *vlc, const QString &location, const QString &sout, const QStringList &options)
 {
     release();
-    if (!m_vlc) {
-        const char *args[] = {"--no-video-title-show", "--no-stats", "--no-osd", "--quiet",
-                              "--no-sub-autodetect-file", "--no-metadata-network-access"};
-        m_vlc = libvlc_new(int(std::size(args)), args);
-        if (!m_vlc)
-            return false;
-        libvlc_set_user_agent(m_vlc, "Konos", "Konos/" KONOS_VERSION);
-    }
+    if (!vlc)
+        return false;
     const QUrl url(location);
     const bool isUrl = url.isValid() && url.scheme().size() > 1;
     if ((!isUrl || url.isLocalFile()) && !QFileInfo::exists(isUrl ? url.toLocalFile() : location))
         return false; // VLC would "finish" a missing file without complaint
     libvlc_media_t *media =
-        isUrl && !url.isLocalFile() ? libvlc_media_new_location(m_vlc, location.toUtf8().constData())
-                                    : libvlc_media_new_path(m_vlc, (isUrl ? url.toLocalFile() : location).toUtf8().constData());
+        isUrl && !url.isLocalFile() ? libvlc_media_new_location(vlc, location.toUtf8().constData())
+                                    : libvlc_media_new_path(vlc, (isUrl ? url.toLocalFile() : location).toUtf8().constData());
     if (!media)
         return false;
     libvlc_media_add_option(media, (":sout=" + sout).toUtf8().constData());
@@ -121,13 +131,16 @@ bool SoutJob::start(const QString &location, const QString &sout, const QStringL
     libvlc_media_release(media);
     if (!m_mp)
         return false;
+    ++m_gen;
+    libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
+    libvlc_event_attach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
+    libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEvent, this);
+    libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
     m_location = location;
-    m_started = false;
     if (libvlc_media_player_play(m_mp) != 0) {
         release();
         return false;
     }
-    m_poll.start();
     return true;
 }
 
@@ -138,30 +151,16 @@ void SoutJob::stop()
 
 void SoutJob::release()
 {
-    m_poll.stop();
+    ++m_gen;
     if (m_mp) {
+        libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
+        libvlc_event_detach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
+        libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEvent, this);
+        libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
         libvlc_media_player_stop(m_mp);
         libvlc_media_player_release(m_mp);
         m_mp = nullptr;
     }
-}
-
-void SoutJob::poll()
-{
-    if (!m_mp)
-        return;
-    const libvlc_state_t s = libvlc_media_player_get_state(m_mp);
-    if (s == libvlc_Playing)
-        m_started = true;
-    if (s == libvlc_Ended || s == libvlc_Error) {
-        const bool ok = s == libvlc_Ended; // a short item can end before it was ever seen playing
-        release();
-        emit finished(ok, ok ? QString() : tr("VLC couldn't read or encode this item."));
-        return;
-    }
-    const float pos = libvlc_media_player_get_position(m_mp);
-    if (pos >= 0)
-        emit progress(pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -208,16 +207,11 @@ QList<CaptureDeviceOverlay::Device> CaptureDeviceOverlay::soundInputs()
     return {};
 }
 
-bool CaptureDeviceOverlay::screenCaptureWorks()
-{
-    return qEnvironmentVariable("XDG_SESSION_TYPE") != "wayland" && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
-}
-
 CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
-    : PanelOverlay(tr("Open Capture Device"), {620, 380}, window), m_playFn(std::move(play))
+    : PanelOverlay(tr("Open Capture Device"), {620, 360}, window), m_playFn(std::move(play))
 {
-    m_kind = new SegmentedControl({tr("Camera"), tr("Screen"), tr("Sound Input")});
-    m_kind->setFixedWidth(420);
+    m_kind = new SegmentedControl({tr("Camera"), tr("Sound Input")});
+    m_kind->setFixedWidth(300);
     body()->addWidget(m_kind, 0, Qt::AlignLeft);
 
     QVBoxLayout *lay;
@@ -230,14 +224,6 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     m_cameraSound->addItem(tr("No sound"), QString());
     lay->addWidget(settingRow(tr("Sound from"), m_cameraSound));
     body()->addWidget(m_cameraBox);
-
-    m_screenBox = box(lay);
-    m_fps = dropdown();
-    for (int fps : {10, 15, 30, 60})
-        m_fps->addItem(tr("%1 frames a second").arg(fps), fps);
-    m_fps->setCurrentIndex(2);
-    lay->addWidget(settingRow(tr("Frame rate"), m_fps));
-    body()->addWidget(m_screenBox);
 
     m_soundBox = box(lay);
     m_sound = dropdown();
@@ -273,7 +259,7 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     connect(m_kind, &SegmentedControl::currentChanged, this, &CaptureDeviceOverlay::updateKind);
     connect(cancel, &QPushButton::clicked, this, &PanelOverlay::close);
     connect(m_play, &QPushButton::clicked, this, &CaptureDeviceOverlay::go);
-    m_kind->setCurrentIndex(m_camera->count() == 0 && !screenCaptureWorks() ? 2 : 0);
+    m_kind->setCurrentIndex(m_camera->count() == 0 ? 1 : 0);
     updateKind();
 }
 
@@ -281,20 +267,13 @@ void CaptureDeviceOverlay::updateKind()
 {
     const int k = m_kind->currentIndex();
     m_cameraBox->setVisible(k == 0);
-    m_screenBox->setVisible(k == 1);
-    m_soundBox->setVisible(k == 2);
+    m_soundBox->setVisible(k == 1);
     bool ok = true;
     QString status;
     if (k == 0 && m_camera->count() == 0) {
         ok = false;
         status = tr("No camera found. Plug one in, then open this again.");
-    } else if (k == 1 && !screenCaptureWorks()) {
-        ok = false;
-        status = tr("VLC 3 can only capture the screen in an X11 session. Under Wayland, use your desktop's "
-                    "screen recorder instead.");
     } else if (k == 1) {
-        status = tr("Plays the whole screen. Press R while it plays to record it.");
-    } else if (k == 2) {
         status = tr("Plays the sound coming in. Press R while it plays to record it.");
     }
     m_status->setText(status);
@@ -305,22 +284,116 @@ void CaptureDeviceOverlay::go()
 {
     QString mrl;
     QStringList options;
-    switch (m_kind->currentIndex()) {
-    case 0:
+    if (m_kind->currentIndex() == 0) {
         mrl = "v4l2://" + m_camera->currentData().toString();
         if (const QString sound = m_cameraSound->currentData().toString(); !sound.isEmpty())
             options << ":input-slave=pulse://" + sound;
-        break;
-    case 1:
-        mrl = "screen://";
-        options << QString(":screen-fps=%1").arg(m_fps->currentData().toInt());
-        break;
-    default:
+    } else {
         mrl = "pulse://" + m_sound->currentData().toString();
-        break;
     }
     m_playFn(mrl, options);
     close();
+}
+
+// ---------------------------------------------------------------------------
+// ConvertJob (async FFmpeg with automatic VA-API GPU encoding + CPU fallback)
+
+ConvertJob::ConvertJob(QObject *parent) : QObject(parent) {}
+
+ConvertJob::~ConvertJob()
+{
+    stop();
+}
+
+bool ConvertJob::start(const QStringList &primaryArgs, const QStringList &fallbackArgs, qint64 durationMs)
+{
+    stop();
+    if (QStandardPaths::findExecutable("ffmpeg").isEmpty())
+        return false;
+    m_fallbackArgs = fallbackArgs;
+    m_durationMs = durationMs;
+    m_stopping = false;
+    launch(primaryArgs, !fallbackArgs.isEmpty());
+    return m_proc != nullptr;
+}
+
+void ConvertJob::launch(const QStringList &args, bool canFallback)
+{
+    cleanup();
+    m_outBuf.clear();
+    m_errBuf.clear();
+    auto *proc = new QProcess(this);
+    m_proc = proc;
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
+        if (proc != m_proc)
+            return;
+        m_outBuf.append(proc->readAllStandardOutput());
+        while (true) {
+            const qsizetype nl = m_outBuf.indexOf('\n');
+            if (nl < 0)
+                break;
+            const QByteArray line = m_outBuf.left(nl).trimmed();
+            m_outBuf.remove(0, nl + 1);
+            if (line.startsWith("out_time_us=") && m_durationMs > 0) {
+                bool ok = false;
+                const qint64 us = line.mid(12).toLongLong(&ok);
+                if (ok && us >= 0)
+                    emit progress(qBound(0.0, double(us) / (double(m_durationMs) * 1000.0), 0.99));
+            }
+        }
+    });
+    connect(proc, &QProcess::readyReadStandardError, this, [this, proc] {
+        if (proc == m_proc && m_errBuf.size() < 4096)
+            m_errBuf.append(proc->readAllStandardError());
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (proc != m_proc || m_stopping)
+            return;
+        if (err == QProcess::FailedToStart) {
+            cleanup();
+            emit finished(false, tr("Couldn't start FFmpeg."));
+        }
+    });
+    connect(proc, &QProcess::finished, this, [this, proc, canFallback](int code, QProcess::ExitStatus status) {
+        if (proc != m_proc)
+            return;
+        const bool ok = code == 0 && status == QProcess::NormalExit;
+        if (m_stopping) {
+            cleanup();
+            return;
+        }
+        if (!ok && canFallback && !m_fallbackArgs.isEmpty()) {
+            const QStringList retry = m_fallbackArgs;
+            m_fallbackArgs.clear();
+            launch(retry, false);
+            return;
+        }
+        const QString errLine = QString::fromUtf8(m_errBuf).trimmed().section('\n', -1);
+        cleanup();
+        emit finished(ok, ok ? QString() : (errLine.isEmpty() ? tr("Couldn't convert this item.") : errLine));
+    });
+    proc->start(QStringLiteral("ffmpeg"), args);
+}
+
+void ConvertJob::stop()
+{
+    m_stopping = true;
+    m_fallbackArgs.clear();
+    cleanup();
+}
+
+void ConvertJob::cleanup()
+{
+    if (!m_proc)
+        return;
+    QProcess *p = m_proc;
+    m_proc = nullptr;
+    p->disconnect(this);
+    if (p->state() != QProcess::NotRunning) {
+        p->kill();
+        p->waitForFinished(500);
+    }
+    p->deleteLater();
 }
 
 // ---------------------------------------------------------------------------
@@ -328,35 +401,63 @@ void CaptureDeviceOverlay::go()
 
 QList<ConvertOverlay::Profile> ConvertOverlay::profiles()
 {
-    const QString file = ":std{access=file,mux=%3,dst=%2}";
     return {
-        {tr("Video — H.264 + AAC (MP4)"), "mp4",
-         "#transcode{vcodec=h264,venc=x264{preset=fast,crf=21},acodec=mp4a,ab=192,channels=2,samplerate=48000,"
-         "scodec=none%1}" + file.arg("%2", "mp4"), true},
-        {tr("Video — H.265 + AAC (MP4, smaller, slower)"), "mp4",
-         "#transcode{vcodec=hevc,acodec=mp4a,ab=192,channels=2,samplerate=48000,scodec=none%1}" + file.arg("%2", "mp4"),
-         true},
-        {tr("Video — Theora + Vorbis (OGG)"), "ogv",
-         "#transcode{vcodec=theo,vb=2500,acodec=vorb,ab=192,channels=2,samplerate=44100,scodec=none%1}" +
-             file.arg("%2", "ogg"), true},
-        {tr("Audio — MP3"), "mp3", "#transcode{acodec=mp3,ab=192,channels=2,samplerate=44100%1}" + file.arg("%2", "raw"),
-         false},
-        {tr("Audio — FLAC (lossless)"), "flac", "#transcode{acodec=flac%1}" + file.arg("%2", "raw"), false},
-        {tr("Audio — Ogg Vorbis"), "ogg", "#transcode{acodec=vorb,ab=192,channels=2,samplerate=44100%1}" + file.arg("%2", "ogg"),
-         false},
-        {tr("Audio — WAV (uncompressed)"), "wav", "#transcode{acodec=s16l,channels=2,samplerate=44100%1}" + file.arg("%2", "wav"),
-         false},
+        {tr("Video — H.264 + AAC (MP4)"), "mp4", "libx264", "h264_vaapi", "aac", "192k", true},
+        {tr("Video — H.265 + AAC (MP4, smaller, slower)"), "mp4", "libx265", "hevc_vaapi", "aac", "192k", true},
+        {tr("Video — VP9 + Opus (WebM)"), "webm", "libvpx-vp9", QString(), "libopus", "160k", true},
+        {tr("Audio — Opus"), "opus", QString(), QString(), "libopus", "160k", false},
+        {tr("Audio — MP3"), "mp3", QString(), QString(), "libmp3lame", "192k", false},
+        {tr("Audio — FLAC (lossless)"), "flac", QString(), QString(), "flac", QString(), false},
+        {tr("Audio — WAV (uncompressed)"), "wav", QString(), QString(), "pcm_s16le", QString(), false},
     };
 }
 
-QString ConvertOverlay::soutFor(const Profile &p, const QString &dest, int maxHeight)
+QStringList ConvertOverlay::ffmpegArgs(const Profile &p, const QString &src, const QString &dest, int maxHeight,
+                                       bool useVaapi)
 {
-    const QString extra = p.video && maxHeight > 0 ? QString(",maxheight=%1").arg(maxHeight) : QString();
-    return QString(p.chain).arg(extra, soutQuote(dest));
+    const QUrl url(src);
+    const QString input = (url.isValid() && url.isLocalFile()) ? url.toLocalFile()
+                          : (url.isValid() && url.scheme().size() > 1) ? src
+                                                                       : ("file:" + src);
+    QStringList args = {"-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats"};
+    const bool vaapi = useVaapi && p.video && !p.vaapiCodec.isEmpty();
+    if (vaapi)
+        args << "-vaapi_device" << "/dev/dri/renderD128";
+    args << "-i" << input;
+
+    if (p.video) {
+        args << "-map" << "0:v:0" << "-map" << "0:a:0?" << "-sn";
+        if (vaapi) {
+            QString vf = QStringLiteral("format=nv12,hwupload");
+            if (maxHeight > 0)
+                vf = QStringLiteral("scale=-2:'min(%1,ih)',format=nv12,hwupload").arg(maxHeight);
+            args << "-vf" << vf << "-c:v" << p.vaapiCodec << "-qp" << (p.vaapiCodec == "hevc_vaapi" ? "24" : "21");
+        } else {
+            if (maxHeight > 0)
+                args << "-vf" << QStringLiteral("scale=-2:'min(%1,ih)'").arg(maxHeight);
+            args << "-c:v" << p.videoCodec;
+            if (p.videoCodec == "libx264")
+                args << "-preset" << "fast" << "-crf" << "21" << "-pix_fmt" << "yuv420p";
+            else if (p.videoCodec == "libx265")
+                args << "-preset" << "medium" << "-crf" << "24" << "-pix_fmt" << "yuv420p";
+            else if (p.videoCodec == "libvpx-vp9")
+                args << "-crf" << "30" << "-b:v" << "0" << "-row-mt" << "1";
+        }
+        if (p.ext == "mp4")
+            args << "-movflags" << "+faststart";
+    } else {
+        args << "-vn" << "-sn";
+    }
+
+    args << "-c:a" << p.audioCodec;
+    if (!p.audioBitrate.isEmpty())
+        args << "-b:a" << p.audioBitrate;
+    args << dest;
+    return args;
 }
 
 ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
-    : PanelOverlay(tr("Convert / Save"), {720, 720}, window), m_job(new SoutJob(this))
+    : PanelOverlay(tr("Convert / Save"), {720, 720}, window), m_job(new ConvertJob(this))
 {
     auto *head = new QHBoxLayout;
     head->addWidget(caption(tr("Files to convert")), 1);
@@ -426,10 +527,10 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
             close();
         }
     });
-    connect(m_job, &SoutJob::progress, this, [this](double pos) {
+    connect(m_job, &ConvertJob::progress, this, [this](double pos) {
         m_bar->setValue(int((m_at + pos) / qMax(1, m_list->count()) * 1000));
     });
-    connect(m_job, &SoutJob::finished, this, [this](bool ok, const QString &error) {
+    connect(m_job, &ConvertJob::finished, this, [this](bool ok, const QString &error) {
         if (ok) {
             ++m_done;
             m_list->item(m_at)->setText(QFileInfo(m_dest).fileName() + "  ✓");
@@ -502,10 +603,12 @@ void ConvertOverlay::next()
     QDir().mkpath(QFileInfo(m_dest).path());
     m_status->setText(tr("Converting %1 of %2: %3").arg(m_at + 1).arg(m_list->count()).arg(Library::displayName(file)));
     m_list->setCurrentRow(m_at);
-    QStringList options;
-    if (!p.video)
-        options << ":no-sout-video" << ":no-sout-spu";
-    if (!m_job->start(file, soutFor(p, m_dest, m_size->currentData().toInt()), options)) {
+    const int maxHeight = m_size->currentData().toInt();
+    const bool hasVaapi = !p.vaapiCodec.isEmpty() && QFileInfo::exists(QStringLiteral("/dev/dri/renderD128"));
+    const QStringList primary = ffmpegArgs(p, file, m_dest, maxHeight, hasVaapi);
+    const QStringList fallback = hasVaapi ? ffmpegArgs(p, file, m_dest, maxHeight, false) : QStringList();
+    const qint64 durMs = Durations::probeDurationMs(file);
+    if (!m_job->start(primary, fallback, durMs)) {
         ++m_failed;
         m_list->item(m_at)->setText(Library::displayName(file) + "  — " + tr("couldn't be opened"));
         QMetaObject::invokeMethod(this, &ConvertOverlay::next, Qt::QueuedConnection);
@@ -738,7 +841,7 @@ void StreamOverlay::startHttp()
                                "options={repeat-headers=1}},vb=4000,"
                                "acodec=mp4a,ab=192,channels=2,samplerate=48000,scodec=none}" + out
                              : "#" + out.mid(1);
-    if (!httpJob()->start(m_source, sout)) {
+    if (!httpJob()->start(m_player->instance(), m_source, sout)) {
         m_status->setText(tr("Couldn't start the stream."));
         return;
     }

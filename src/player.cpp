@@ -1735,13 +1735,52 @@ void Player::debugDump() const
 // ---------------------------------------------------------------------------
 // Video memory callbacks (vout thread)
 
+namespace {
+
+struct PlaneLayout {
+    unsigned pitchY = 0;
+    unsigned pitchC = 0;
+    size_t yBytes = 0;
+    size_t cBytes = 0;
+    size_t totalBytes = 0;
+    bool semiPlanar = false;
+};
+
+PlaneLayout computePlaneLayout(Player::PixelFormat fmt, unsigned w, unsigned h)
+{
+    PlaneLayout l;
+    const bool is16 = fmt == Player::PixelFormat::P010 || fmt == Player::PixelFormat::I0AL;
+    l.semiPlanar = fmt == Player::PixelFormat::NV12 || fmt == Player::PixelFormat::P010;
+    const unsigned bpp = is16 ? 2u : 1u;
+    l.pitchY = (w * bpp + 31u) & ~31u;
+    l.pitchC = l.semiPlanar ? ((w * bpp + 31u) & ~31u) : (((w / 2u) * bpp + 31u) & ~31u);
+    l.yBytes = (size_t(l.pitchY) * (h + 16u) + 31u) & ~size_t(31);
+    l.cBytes = (size_t(l.pitchC) * (h / 2u + 16u) + 31u) & ~size_t(31);
+    l.totalBytes = l.yBytes + (l.semiPlanar ? l.cBytes : 2u * l.cBytes);
+    return l;
+}
+
+} // namespace
+
 unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigned *height, unsigned *pitches,
                            unsigned *lines)
 {
     auto *self = static_cast<Player *>(*opaque);
-    // Planar YUV at the decoded size: VLC hands pictures over without any
-    // colour conversion or scaling; VideoWidget does both on the GPU.
-    memcpy(chroma, "I420", 4);
+    // Match the decoder's native layout so VA-API skips CPU NV12->I420 conversion
+    // and 10-bit HEVC/AV1/HDR streams keep full 10-bit precision into OpenGL.
+    PixelFormat pixFmt = PixelFormat::I420;
+    if (memcmp(chroma, "VAOP", 4) == 0 || memcmp(chroma, "NV12", 4) == 0) {
+        pixFmt = PixelFormat::NV12;
+        memcpy(chroma, "NV12", 4);
+    } else if (memcmp(chroma, "VAO0", 4) == 0 || memcmp(chroma, "P010", 4) == 0) {
+        pixFmt = PixelFormat::P010;
+        memcpy(chroma, "P010", 4);
+    } else if (memcmp(chroma, "I0AL", 4) == 0 || memcmp(chroma, "I09L", 4) == 0 || memcmp(chroma, "I0CL", 4) == 0) {
+        pixFmt = PixelFormat::I0AL;
+        memcpy(chroma, "I0AL", 4);
+    } else {
+        memcpy(chroma, "I420", 4);
+    }
 
     // VLC passes the padded buffer size here; use the track's visible size.
     // Never call libvlc_media_player_get_media() here: stop() holds the same
@@ -1796,29 +1835,26 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
     // Report the chosen dimensions back to libVLC so pitches/lines match *width/*height.
     *width = w;
     *height = h;
-    const unsigned pitchY = (w + 31) & ~31u;
-    const unsigned pitchC = (w / 2 + 31) & ~31u;
-    // Keep every plane's byte offset a multiple of 32 for SIMD/libVLC alignment.
-    const size_t yBytes = (size_t(pitchY) * (h + 16) + 31) & ~size_t(31);
-    const size_t cBytes = (size_t(pitchC) * (h / 2 + 16) + 31) & ~size_t(31);
-    const size_t size = yBytes + 2 * cBytes;
+    const PlaneLayout layout = computePlaneLayout(pixFmt, w, h);
     {
         QMutexLocker lock(&self->m_frameMutex);
+        self->m_pixelFormat = pixFmt;
         self->m_width = w;
         self->m_height = h;
         self->m_displayWidth = dw;
         self->m_displayHeight = dh;
-        self->m_pitchY = pitchY;
-        self->m_pitchC = pitchC;
+        self->m_pitchY = layout.pitchY;
+        self->m_pitchC = layout.pitchC;
         for (int i = 0; i < kFrameSlots; ++i) {
             auto buf = std::make_shared<FrameBuffer>();
-            buf->allocate(size);
+            buf->allocate(layout.totalBytes);
+            buf->format = pixFmt;
             buf->width = w;
             buf->height = h;
             buf->displayWidth = dw;
             buf->displayHeight = dh;
-            buf->pitchY = pitchY;
-            buf->pitchC = pitchC;
+            buf->pitchY = layout.pitchY;
+            buf->pitchC = layout.pitchC;
             buf->bt709 = h >= 720;
             self->m_slots[i] = std::move(buf);
             self->m_slotLocked[i] = false;
@@ -1827,10 +1863,12 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
         self->m_lastUnlocked = -1;
         self->m_nextSlot = 0;
     }
-    pitches[0] = pitchY;
-    pitches[1] = pitches[2] = pitchC;
+    pitches[0] = layout.pitchY;
+    pitches[1] = layout.pitchC;
+    pitches[2] = layout.semiPlanar ? 0u : layout.pitchC;
     lines[0] = h;
-    lines[1] = lines[2] = h / 2;
+    lines[1] = h / 2;
+    lines[2] = layout.semiPlanar ? 0u : h / 2;
     QMetaObject::invokeMethod(self, [self, dw, dh] { emit self->videoSizeChanged(QSize(int(dw), int(dh))); },
                               Qt::QueuedConnection);
     return kFrameSlots - 1;
@@ -1881,32 +1919,30 @@ void *Player::vmemLock(void *opaque, void **planes)
     }
     if (pick < 0)
         pick = 0;
+    const PlaneLayout layout = computePlaneLayout(self->m_pixelFormat, self->m_width, self->m_height);
     // If the GUI thread still holds a shared_ptr to this slot's buffer, allocate
     // a fresh buffer so the decoder never writes over a frame being read.
     auto &slot = self->m_slots[pick];
     if (!slot || slot.use_count() > 1) {
-        const size_t yBytes = (size_t(self->m_pitchY) * (self->m_height + 16) + 31) & ~size_t(31);
-        const size_t cBytes = (size_t(self->m_pitchC) * (self->m_height / 2 + 16) + 31) & ~size_t(31);
         auto fresh = std::make_shared<FrameBuffer>();
-        fresh->allocate(yBytes + 2 * cBytes);
+        fresh->allocate(layout.totalBytes);
+        fresh->format = self->m_pixelFormat;
         fresh->width = self->m_width;
         fresh->height = self->m_height;
         fresh->displayWidth = self->m_displayWidth;
         fresh->displayHeight = self->m_displayHeight;
-        fresh->pitchY = self->m_pitchY;
-        fresh->pitchC = self->m_pitchC;
+        fresh->pitchY = layout.pitchY;
+        fresh->pitchC = layout.pitchC;
         fresh->bt709 = self->m_height >= 720;
         slot = std::move(fresh);
     }
     self->m_slotLocked[pick] = true;
     self->m_nextSlot = (pick + 1) % kFrameSlots;
 
-    const size_t yBytes = (size_t(self->m_pitchY) * (self->m_height + 16) + 31) & ~size_t(31);
-    const size_t cBytes = (size_t(self->m_pitchC) * (self->m_height / 2 + 16) + 31) & ~size_t(31);
     uchar *base = slot->data;
     planes[0] = base;
-    planes[1] = base + yBytes;
-    planes[2] = base + yBytes + cBytes;
+    planes[1] = base + layout.yBytes;
+    planes[2] = layout.semiPlanar ? nullptr : (base + layout.yBytes + layout.cBytes);
     return reinterpret_cast<void *>(uintptr_t(pick + 1));
 }
 
@@ -1957,11 +1993,11 @@ void Player::withFrame(const std::function<void(const Frame &)> &fn) const
     }
     if (!buf || !buf->data || buf->width == 0 || buf->height == 0 || buf->serial == 0)
         return;
-    const size_t yBytes = (size_t(buf->pitchY) * (buf->height + 16) + 31) & ~size_t(31);
-    const size_t cBytes = (size_t(buf->pitchC) * (buf->height / 2 + 16) + 31) & ~size_t(31);
+    const PlaneLayout layout = computePlaneLayout(buf->format, buf->width, buf->height);
     const uchar *base = buf->data;
-    const Frame frame{{base, base + yBytes, base + yBytes + cBytes},
-                      {int(buf->pitchY), int(buf->pitchC), int(buf->pitchC)},
+    const Frame frame{buf->format,
+                      {base, base + layout.yBytes, layout.semiPlanar ? nullptr : (base + layout.yBytes + layout.cBytes)},
+                      {int(buf->pitchY), int(buf->pitchC), layout.semiPlanar ? 0 : int(buf->pitchC)},
                       QSize(int(buf->width), int(buf->height)),
                       QSize(int(dw ? dw : buf->displayWidth), int(dh ? dh : buf->displayHeight)),
                       buf->serial,
@@ -1991,11 +2027,41 @@ QImage Player::snapshot() const
         QImage img(f.size, QImage::Format_RGB32);
         for (int y = 0; y < f.size.height(); ++y) {
             const uchar *py = f.planes[0] + y * f.pitches[0];
-            const uchar *pu = f.planes[1] + (y / 2) * f.pitches[1];
-            const uchar *pv = f.planes[2] + (y / 2) * f.pitches[2];
+            const uchar *p1 = f.planes[1] + (y / 2) * f.pitches[1];
+            const uchar *p2 = f.planes[2] ? (f.planes[2] + (y / 2) * f.pitches[2]) : nullptr;
             auto *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
             for (int x = 0; x < f.size.width(); ++x) {
-                const int c = (py[x] - 16) * 76309, d = pu[x / 2] - 128, e = pv[x / 2] - 128;
+                int yv = 0, uv = 128, vv = 128;
+                switch (f.format) {
+                case PixelFormat::I420:
+                    yv = py[x];
+                    uv = p1[x / 2];
+                    vv = p2[x / 2];
+                    break;
+                case PixelFormat::NV12:
+                    yv = py[x];
+                    uv = p1[(x / 2) * 2];
+                    vv = p1[(x / 2) * 2 + 1];
+                    break;
+                case PixelFormat::P010: {
+                    const auto *y16 = reinterpret_cast<const quint16 *>(py);
+                    const auto *c16 = reinterpret_cast<const quint16 *>(p1);
+                    yv = y16[x] >> 8;
+                    uv = c16[(x / 2) * 2] >> 8;
+                    vv = c16[(x / 2) * 2 + 1] >> 8;
+                    break;
+                }
+                case PixelFormat::I0AL: {
+                    const auto *y16 = reinterpret_cast<const quint16 *>(py);
+                    const auto *u16 = reinterpret_cast<const quint16 *>(p1);
+                    const auto *v16 = reinterpret_cast<const quint16 *>(p2);
+                    yv = y16[x] >> 2;
+                    uv = u16[x / 2] >> 2;
+                    vv = v16[x / 2] >> 2;
+                    break;
+                }
+                }
+                const int c = (yv - 16) * 76309, d = uv - 128, e = vv - 128;
                 dst[x] = qRgb(qBound(0, (c + rv * e + 32768) >> 16, 255),
                               qBound(0, (c - gu * d - gv * e + 32768) >> 16, 255),
                               qBound(0, (c + bu * d + 32768) >> 16, 255));

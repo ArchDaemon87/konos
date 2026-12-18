@@ -164,9 +164,12 @@ public:
     // Extra VLC options for one location (capture devices), used whenever it opens.
     void setMediaOptions(const QString &location, const QStringList &options) { m_mediaOptions[location] = options; }
 
-    // The latest decoded picture: I420 planes at the decoded size. The display
-    // size has the sample aspect ratio applied; the GPU scales between them.
+    // The latest decoded picture at the decoded size (I420, NV12, 10-bit P010,
+    // or 10-bit I0AL). The display size has the sample aspect ratio applied;
+    // VideoWidget performs YUV→RGB, upscaling, and color grading on the GPU.
+    enum class PixelFormat { I420, NV12, P010, I0AL };
     struct Frame {
+        PixelFormat format = PixelFormat::I420;
         const uchar *planes[3];
         int pitches[3];
         QSize size;
@@ -310,6 +313,7 @@ private:
     struct FrameBuffer {
         uchar *data = nullptr;
         size_t bytes = 0;
+        PixelFormat format = PixelFormat::I420;
         unsigned width = 0, height = 0;
         unsigned displayWidth = 0, displayHeight = 0;
         unsigned pitchY = 0, pitchC = 0;
@@ -333,6 +337,7 @@ private:
     int m_lastUnlocked = -1;
     int m_nextSlot = 0;
     std::shared_ptr<FrameBuffer> m_frontFrame;
+    PixelFormat m_pixelFormat = PixelFormat::I420;
     unsigned m_width = 0, m_height = 0;               // decoded (buffer) size
     unsigned m_displayWidth = 0, m_displayHeight = 0; // with sample aspect ratio applied
     unsigned m_pitchY = 0, m_pitchC = 0;

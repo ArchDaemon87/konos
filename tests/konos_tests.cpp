@@ -23,6 +23,7 @@
 #include "libraryview.h"
 #include "locations.h"
 #include "mainwindow.h"
+#include "mediadialogs.h"
 #include "musicindex.h"
 #include "player.h"
 #include "portalfilepicker.h"
@@ -247,6 +248,7 @@ private slots:
     void nativeSubtitleCueLookupHandlesOverlapAndDelay();
     void libavWaveformAndDurationProbe();
     void libavThumbnailAndEmbeddedSubtitleExtract();
+    void convertProfilesBuildVaapiAndCpuArgs();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1202,6 +1204,34 @@ void KonosTests::libavThumbnailAndEmbeddedSubtitleExtract()
     QCOMPARE(cues.first().end, 1500);
     QCOMPARE(cues.first().text, QString("Hello from libav"));
     QVERIFY(SubtitleCues::extractEmbeddedCues(mkvPath, 5).isEmpty());
+}
+
+void KonosTests::convertProfilesBuildVaapiAndCpuArgs()
+{
+    const auto list = ConvertOverlay::profiles();
+    QVERIFY(list.size() >= 7);
+    const auto &h264 = list.first();
+    QCOMPARE(h264.ext, QString("mp4"));
+    QCOMPARE(h264.vaapiCodec, QString("h264_vaapi"));
+
+    const QStringList vaapiArgs = ConvertOverlay::ffmpegArgs(h264, "/tmp/in.mkv", "/tmp/out.mp4", 1080, true);
+    QVERIFY(vaapiArgs.contains("-vaapi_device"));
+    QVERIFY(vaapiArgs.contains("h264_vaapi"));
+    QVERIFY(vaapiArgs.contains("scale=-2:'min(1080,ih)',format=nv12,hwupload"));
+    QCOMPARE(vaapiArgs.last(), QString("/tmp/out.mp4"));
+
+    const QStringList cpuArgs = ConvertOverlay::ffmpegArgs(h264, "/tmp/in.mkv", "/tmp/out.mp4", 720, false);
+    QVERIFY(!cpuArgs.contains("-vaapi_device"));
+    QVERIFY(cpuArgs.contains("libx264"));
+    QVERIFY(cpuArgs.contains("scale=-2:'min(720,ih)'"));
+
+    // Audio-only Opus profile drops video and uses libopus.
+    const auto &opus = list.at(3);
+    QCOMPARE(opus.ext, QString("opus"));
+    const QStringList audioArgs = ConvertOverlay::ffmpegArgs(opus, "/tmp/song.flac", "/tmp/song.opus", 1080, true);
+    QVERIFY(!audioArgs.contains("-vaapi_device"));
+    QVERIFY(audioArgs.contains("-vn"));
+    QVERIFY(audioArgs.contains("libopus"));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

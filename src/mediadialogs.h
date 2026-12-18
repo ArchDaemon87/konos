@@ -2,9 +2,10 @@
 
 #include "musiceditors.h" // PanelOverlay
 
-#include <QTimer>
+#include <QProcess>
 #include <functional>
 
+struct libvlc_event_t;
 struct libvlc_instance_t;
 struct libvlc_media_player_t;
 struct libvlc_renderer_discoverer_t;
@@ -14,14 +15,14 @@ class Player;
 class QProgressBar;
 class SegmentedControl;
 
-// Runs one item through a VLC stream-output chain ("sout") in an engine of
-// its own, so converting or streaming doesn't touch what's playing.
+// Runs one item through a VLC stream-output chain ("sout") for HTTP network
+// streaming, reusing the application's single libVLC instance (event-driven).
 class SoutJob : public QObject {
     Q_OBJECT
 public:
     explicit SoutJob(QObject *parent = nullptr);
     ~SoutJob() override;
-    bool start(const QString &location, const QString &sout, const QStringList &options = {});
+    bool start(libvlc_instance_t *vlc, const QString &location, const QString &sout, const QStringList &options = {});
     void stop();
     bool isRunning() const { return m_mp != nullptr; }
     QString location() const { return m_location; }
@@ -31,16 +32,14 @@ signals:
     void finished(bool ok, const QString &error);
 
 private:
-    void poll();
+    static void onEvent(const libvlc_event_t *event, void *opaque);
     void release();
-    libvlc_instance_t *m_vlc = nullptr;
     libvlc_media_player_t *m_mp = nullptr;
     QString m_location;
-    QTimer m_poll;
-    bool m_started = false;
+    quint64 m_gen = 0;
 };
 
-// Main menu → "Open Capture Device": a camera, the screen or a sound input.
+// Main menu → "Open Capture Device": a camera or a sound input.
 class CaptureDeviceOverlay : public PanelOverlay {
     Q_OBJECT
 public:
@@ -51,20 +50,45 @@ public:
     struct Device {
         QString id, name;
     };
-    static QList<Device> cameras();       // /dev/videoN that capture video
-    static QList<Device> soundInputs();   // PulseAudio / PipeWire sources
-    static bool screenCaptureWorks();     // VLC 3 only captures X11 screens
+    static QList<Device> cameras();     // /dev/videoN that capture video
+    static QList<Device> soundInputs(); // PulseAudio / PipeWire sources
 
 private:
     void updateKind();
     void go();
 
     SegmentedControl *m_kind;
-    QWidget *m_cameraBox, *m_screenBox, *m_soundBox;
-    Dropdown *m_camera, *m_cameraSound, *m_fps, *m_sound;
+    QWidget *m_cameraBox, *m_soundBox;
+    Dropdown *m_camera, *m_cameraSound, *m_sound;
     QLabel *m_status;
     QPushButton *m_play;
     PlayFn m_playFn;
+};
+
+// Asynchronous FFmpeg transcode job with automatic VA-API GPU encoding and
+// transparent CPU fallback (no polling; reads -progress pipe:1).
+class ConvertJob : public QObject {
+    Q_OBJECT
+public:
+    explicit ConvertJob(QObject *parent = nullptr);
+    ~ConvertJob() override;
+    bool start(const QStringList &primaryArgs, const QStringList &fallbackArgs, qint64 durationMs);
+    void stop();
+    bool isRunning() const { return m_proc != nullptr; }
+
+signals:
+    void progress(double position); // 0–1
+    void finished(bool ok, const QString &error);
+
+private:
+    void launch(const QStringList &args, bool canFallback);
+    void cleanup();
+    QProcess *m_proc = nullptr;
+    QStringList m_fallbackArgs;
+    qint64 m_durationMs = 0;
+    QByteArray m_outBuf;
+    QByteArray m_errBuf;
+    bool m_stopping = false;
 };
 
 // Main menu → "Convert / Save": re-encode files into another format.
@@ -75,11 +99,15 @@ public:
 
     struct Profile {
         QString name, ext;
-        QString chain; // %1: extra transcode options, %2: destination
+        QString videoCodec;   // e.g. "libx264", "libx265", "libvpx-vp9", or empty for audio-only
+        QString vaapiCodec;   // e.g. "h264_vaapi", "hevc_vaapi", or empty
+        QString audioCodec;   // e.g. "aac", "libopus", "libmp3lame", "flac", "pcm_s16le"
+        QString audioBitrate; // e.g. "192k", or empty for lossless
         bool video;
     };
     static QList<Profile> profiles();
-    static QString soutFor(const Profile &p, const QString &dest, int maxHeight);
+    static QStringList ffmpegArgs(const Profile &p, const QString &src, const QString &dest, int maxHeight,
+                                  bool useVaapi);
 
 private:
     void addFiles(const QStringList &files);
@@ -94,7 +122,7 @@ private:
     QProgressBar *m_bar;
     QLabel *m_status;
     QPushButton *m_start, *m_cancel;
-    SoutJob *m_job;
+    ConvertJob *m_job;
     int m_at = -1, m_done = 0, m_failed = 0;
     QString m_dest;
 };

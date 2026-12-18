@@ -179,6 +179,28 @@ VideoWidget::~VideoWidget()
     }
 }
 
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_RG
+#define GL_RG 0x8227
+#endif
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RG8
+#define GL_RG8 0x822B
+#endif
+#ifndef GL_R16
+#define GL_R16 0x822A
+#endif
+#ifndef GL_RG16
+#define GL_RG16 0x822C
+#endif
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+
 static const char *vertexShader = R"(
 attribute vec2 position;
 attribute vec2 texcoord;
@@ -189,10 +211,10 @@ void main()
     gl_Position = vec4(position, 0.0, 1.0);
 })";
 
-// Limited-range YUV to RGB with optional HDR tone-mapping and GPU image
-// adjustments (sharpen, brightness, contrast, saturation, hue, gamma).
-// Textures are as wide as the buffer pitch, so the horizontal coordinate is
-// scaled into the visible part (x) and clamped (y).
+// Limited-range YUV (I420, NV12, 10-bit P010, 10-bit I0AL) to RGB with
+// automatic 5-tap Catmull-Rom GPU upscaling, luminance-preserving ACES filmic
+// HDR tone-mapping, and GPU image adjustments (sharpen, brightness, contrast,
+// saturation, hue, gamma).
 static const char *fragmentShader = R"(
 #ifdef GL_ES
 precision mediump float;
@@ -203,41 +225,76 @@ uniform sampler2D planeU;
 uniform sampler2D planeV;
 uniform vec2 scaleY;
 uniform vec2 scaleC;
-uniform vec4 coef;   // r = v, g = u, g = v, b = u
-uniform float hdr;   // 1: the picture is PQ / BT.2020, tone-map it to SDR
-uniform vec4 adj1;   // brightness, contrast, saturation, gamma
-uniform vec2 adj2;   // hueRadians, sharpen
-uniform vec2 texelY; // 1 pixel step in Y texture coordinates
+uniform vec4 coef;     // r = v, g = u, g = v, b = u
+uniform float hdr;     // 1: PQ / BT.2020 -> SDR filmic tone-map
+uniform vec4 adj1;     // brightness, contrast, saturation, gamma
+uniform vec2 adj2;     // hueRadians, sharpen
+uniform vec2 texelY;   // 1 pixel step in Y texture coordinates
+uniform vec2 texSizeY; // Y texture dimensions in pixels
+uniform vec3 pixMode;  // x: 1=semi-planar (NV12/P010), y: sample scale (1 or 65535/1023), z: 1=Catmull-Rom upscale
 vec3 pqToLinear(vec3 e)
 {
     vec3 p = pow(clamp(e, 1e-6, 1.0), vec3(1.0 / 78.84375));
     return pow(max(p - 0.8359375, 1e-6) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125));
 }
+float sampleCatmullRomY(vec2 p)
+{
+    vec2 samplePos = p * texSizeY;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+    vec2 tc0  = vec2(clamp((texPos1.x - 1.0) * texelY.x, 0.0, scaleY.y), clamp((texPos1.y - 1.0) * texelY.y, 0.0, 1.0));
+    vec2 tc3  = vec2(clamp((texPos1.x + 2.0) * texelY.x, 0.0, scaleY.y), clamp((texPos1.y + 2.0) * texelY.y, 0.0, 1.0));
+    vec2 tc12 = vec2(clamp((texPos1.x + offset12.x) * texelY.x, 0.0, scaleY.y), clamp((texPos1.y + offset12.y) * texelY.y, 0.0, 1.0));
+    float res = 0.0;
+    res += texture2D(planeY, vec2(tc12.x, tc0.y)).r  * (w12.x * w0.y);
+    res += texture2D(planeY, vec2(tc0.x,  tc12.y)).r * (w0.x  * w12.y);
+    res += texture2D(planeY, vec2(tc12.x, tc12.y)).r * (w12.x * w12.y);
+    res += texture2D(planeY, vec2(tc3.x,  tc12.y)).r * (w3.x  * w12.y);
+    res += texture2D(planeY, vec2(tc12.x, tc3.y)).r  * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp((res / max(wSum, 1e-5)) * pixMode.y, 0.0, 1.0);
+}
 void main()
 {
     vec2 yuv = vec2(min(uv.x * scaleY.x, scaleY.y), uv.y);
-    float y = texture2D(planeY, yuv).r;
+    float y = pixMode.z > 0.5 ? sampleCatmullRomY(yuv) : clamp(texture2D(planeY, yuv).r * pixMode.y, 0.0, 1.0);
     if (adj2.y > 0.001) {
-        float n = texture2D(planeY, vec2(min(yuv.x + texelY.x, scaleY.y), yuv.y)).r
-                + texture2D(planeY, vec2(max(yuv.x - texelY.x, 0.0), yuv.y)).r
-                + texture2D(planeY, vec2(yuv.x, min(yuv.y + texelY.y, 1.0))).r
-                + texture2D(planeY, vec2(yuv.x, max(yuv.y - texelY.y, 0.0))).r;
+        float n = (texture2D(planeY, vec2(min(yuv.x + texelY.x, scaleY.y), yuv.y)).r
+                 + texture2D(planeY, vec2(max(yuv.x - texelY.x, 0.0), yuv.y)).r
+                 + texture2D(planeY, vec2(yuv.x, min(yuv.y + texelY.y, 1.0))).r
+                 + texture2D(planeY, vec2(yuv.x, max(yuv.y - texelY.y, 0.0))).r) * pixMode.y;
         y = clamp(y + (y - 0.25 * n) * adj2.y * 1.6, 0.0, 1.0);
     }
     vec2 c = vec2(min(uv.x * scaleC.x, scaleC.y), uv.y);
-    float u = texture2D(planeU, c).r - 0.5;
-    float v = texture2D(planeV, c).r - 0.5;
+    float u, v;
+    if (pixMode.x > 0.5) {
+        vec2 uvPair = texture2D(planeU, c).rg * pixMode.y;
+        u = uvPair.x - 0.5;
+        v = uvPair.y - 0.5;
+    } else {
+        u = texture2D(planeU, c).r * pixMode.y - 0.5;
+        v = texture2D(planeV, c).r * pixMode.y - 0.5;
+    }
     y = 1.164383 * (y - 0.062745);
     vec3 rgb = clamp(vec3(y + coef.x * v, y - coef.y * u - coef.z * v, y + coef.w * u), 0.0, 1.0);
     if (hdr > 0.5) {
-        // PQ to light (1.0 = 203 nit reference white), BT.2020 to BT.709
-        // primaries, then a soft roll-off for highlights up to ~1000 nits.
+        // PQ -> linear light (1.0 = 203 nit SDR reference white), BT.2020 -> BT.709,
+        // then luminance-preserving ACES filmic roll-off for saturated highlights.
         vec3 l = pqToLinear(rgb) * (10000.0 / 203.0);
         l = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187) * l;
-        l = max(l, 1e-6);
-        const float white = 1000.0 / 203.0;
-        l = l * (1.0 + l / (white * white)) / (1.0 + l);
-        rgb = pow(l, vec3(1.0 / 2.2));
+        l = max(l, vec3(0.0));
+        float lum = max(dot(l, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+        float mapped = (lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14);
+        vec3 outL = l * (mapped / lum);
+        float hi = clamp((lum - 1.0) / 4.0, 0.0, 0.35);
+        outL = mix(outL, vec3(mapped), hi);
+        rgb = pow(clamp(outL, 0.0, 1.0), vec3(1.0 / 2.2));
     }
     rgb = ((rgb - 0.5) * adj1.y + 0.5) * adj1.x;
     if (abs(adj1.z - 1.0) > 0.001) {
@@ -281,6 +338,8 @@ void VideoWidget::initializeGL()
     m_locAdj1 = m_program->uniformLocation("adj1");
     m_locAdj2 = m_program->uniformLocation("adj2");
     m_locTexelY = m_program->uniformLocation("texelY");
+    m_locTexSizeY = m_program->uniformLocation("texSizeY");
+    m_locPixMode = m_program->uniformLocation("pixMode");
     m_program->release();
 
     m_vbo.create();
@@ -297,6 +356,7 @@ void VideoWidget::initializeGL()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
+    glGenBuffers(3, m_pbos);
     m_uploaded = 0;
     disconnect(m_glDestroyConn);
     m_glDestroyConn = connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
@@ -314,11 +374,17 @@ void VideoWidget::releaseGL()
     if (hasCtx && (m_textures[0] || m_textures[1] || m_textures[2]))
         glDeleteTextures(3, m_textures);
     m_textures[0] = m_textures[1] = m_textures[2] = 0;
+    if (hasCtx && (m_pbos[0] || m_pbos[1] || m_pbos[2]))
+        glDeleteBuffers(3, m_pbos);
+    m_pbos[0] = m_pbos[1] = m_pbos[2] = 0;
     if (hasCtx && m_vbo.isCreated())
         m_vbo.destroy();
     delete m_program;
     m_program = nullptr;
-    m_planeSizes[0] = m_planeSizes[1] = m_planeSizes[2] = QSize();
+    for (int i = 0; i < 3; ++i) {
+        m_planeSizes[i] = QSize();
+        m_planeFormats[i] = 0;
+    }
     m_uploaded = 0;
 }
 
@@ -328,21 +394,43 @@ bool VideoWidget::paintVideo()
         return false;
     bool painted = false;
     m_player->withFrame([&](const Player::Frame &f) {
+        const bool semiPlanar = f.format == Player::PixelFormat::NV12 || f.format == Player::PixelFormat::P010;
+        const bool is16 = f.format == Player::PixelFormat::P010 || f.format == Player::PixelFormat::I0AL;
+        const int planeCount = semiPlanar ? 2 : 3;
+        const int yTexW = is16 ? (f.pitches[0] / 2) : f.pitches[0];
+        const int cTexW = semiPlanar ? (is16 ? (f.pitches[1] / 4) : (f.pitches[1] / 2))
+                                     : (is16 ? (f.pitches[1] / 2) : f.pitches[1]);
+
         // Upload only new pictures; repaints for UI changes reuse the textures.
+        // Uses modern GL_R8/GL_RG8/GL_R16/GL_RG16 with async PBO buffer orphaning.
         if (f.serial != m_uploaded) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            for (int i = 0; i < 3; ++i) {
-                const QSize size(f.pitches[i], i == 0 ? f.size.height() : f.size.height() / 2);
+            for (int i = 0; i < planeCount; ++i) {
+                const bool isChroma = i > 0;
+                const QSize size(isChroma ? cTexW : yTexW, isChroma ? f.size.height() / 2 : f.size.height());
+                const GLint internalFmt = (isChroma && semiPlanar) ? (is16 ? GL_RG16 : GL_RG8)
+                                                                   : (is16 ? GL_R16 : GL_R8);
+                const GLenum dataFmt = (isChroma && semiPlanar) ? GL_RG : GL_RED;
+                const GLenum dataType = is16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+                const size_t bytes = size_t(f.pitches[i]) * size_t(size.height());
+
                 glBindTexture(GL_TEXTURE_2D, m_textures[i]);
-                if (size != m_planeSizes[i]) {
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, size.width(), size.height(), 0, GL_LUMINANCE,
-                                 GL_UNSIGNED_BYTE, f.planes[i]);
+                if (m_pbos[i]) {
+                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbos[i]);
+                    glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(bytes), nullptr, GL_STREAM_DRAW);
+                    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), f.planes[i]);
+                }
+                const void *srcPtr = m_pbos[i] ? nullptr : static_cast<const void *>(f.planes[i]);
+                if (size != m_planeSizes[i] || internalFmt != m_planeFormats[i]) {
+                    glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, size.width(), size.height(), 0, dataFmt, dataType,
+                                 srcPtr);
                     m_planeSizes[i] = size;
+                    m_planeFormats[i] = internalFmt;
                 } else {
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size.width(), size.height(), GL_LUMINANCE,
-                                    GL_UNSIGNED_BYTE, f.planes[i]);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size.width(), size.height(), dataFmt, dataType, srcPtr);
                 }
             }
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             // Back to the default: Qt's text drawing uploads its glyphs with
             // this setting too, and garbles them at 1.
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -373,20 +461,27 @@ bool VideoWidget::paintVideo()
         };
 
         m_program->bind();
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < planeCount; ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, m_textures[i]);
         }
         glActiveTexture(GL_TEXTURE0);
         const float wy = float(f.size.width()), wc = float(f.size.width() / 2);
         const float hy = float(qMax(1, f.size.height()));
-        m_program->setUniformValue(m_locScaleY, wy / f.pitches[0], (wy - 0.5f) / f.pitches[0]);
-        m_program->setUniformValue(m_locScaleC, wc / f.pitches[1], (wc - 0.5f) / f.pitches[1]);
+        const float yTexWf = float(qMax(1, yTexW)), cTexWf = float(qMax(1, cTexW));
+        const qreal dpr = devicePixelRatioF();
+        const bool upscaling = (target.width() * dpr > src.width() * 1.05) ||
+                               (target.height() * dpr > src.height() * 1.05);
+        const float sampleScale = f.format == Player::PixelFormat::I0AL ? (65535.0f / 1023.0f) : 1.0f;
+        m_program->setUniformValue(m_locScaleY, wy / yTexWf, (wy - 0.5f) / yTexWf);
+        m_program->setUniformValue(m_locScaleC, wc / cTexWf, (wc - 0.5f) / cTexWf);
         m_program->setUniformValue(m_locHdr, m_hdr ? 1.0f : 0.0f);
         const EffectsData &ed = fx().data();
         m_program->setUniformValue(m_locAdj1, ed.brightness, ed.contrast, ed.saturation, ed.gamma);
         m_program->setUniformValue(m_locAdj2, ed.hue * (3.14159265f / 180.0f), ed.sharpen);
-        m_program->setUniformValue(m_locTexelY, 1.0f / float(qMax(1, f.pitches[0])), 1.0f / hy);
+        m_program->setUniformValue(m_locTexelY, 1.0f / yTexWf, 1.0f / hy);
+        m_program->setUniformValue(m_locTexSizeY, yTexWf, hy);
+        m_program->setUniformValue(m_locPixMode, semiPlanar ? 1.0f : 0.0f, sampleScale, upscaling ? 1.0f : 0.0f);
         if (f.bt709)
             m_program->setUniformValue(m_locCoef, 1.792741f, 0.213249f, 0.532909f, 2.112402f);
         else

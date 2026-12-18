@@ -47,8 +47,7 @@ checkdepends=(
 )
 optdepends=(
   'libdvdcss: playback of encrypted DVDs'
-  'vlc-plugin-x264: H.264 transcoding in Convert & Save'
-  'vlc-plugin-x265: HEVC transcoding in Convert & Save'
+  'vlc-plugin-x264: H.264 re-encoding for HTTP network streaming'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')

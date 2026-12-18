@@ -769,7 +769,8 @@ Thumbnailer &Thumbnailer::instance()
 
 Thumbnailer::Thumbnailer()
 {
-    m_memory.setMaxCost(32 * 1024); // KB: ~300–500 thumbnails without hogging RAM
+    // 128 MB holds ~320+ thumbnails at 320px (zero eviction thrashing on ultrawide grids).
+    m_memory.setMaxCost(128 * 1024);
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs");
 }
 
@@ -795,7 +796,7 @@ static QString folderCover(const QString &dir)
 
 static QCache<QString, QPixmap> &scaledCache()
 {
-    static QCache<QString, QPixmap> cache(16 * 1024); // KB
+    static QCache<QString, QPixmap> cache(64 * 1024); // KB
     return cache;
 }
 
@@ -816,15 +817,15 @@ void Thumbnailer::forget(const QString &path)
 namespace {
 enum LoadResult { Loaded, NoSource, Failed };
 
-// A picture at most 480 pixels across: album art is often several
-// megapixels, and the JPEG decoder can downscale while it reads.
+// A picture at most 320 pixels across: crisp on library tiles (even at HiDPI)
+// while using less than half the RAM of 480px covers.
 QImage readScaled(const QString &file)
 {
     QImageReader reader(file);
     reader.setAutoTransform(true);
     const QSize full = reader.size();
-    if (full.isValid() && (full.width() > 480 || full.height() > 480))
-        reader.setScaledSize(full.scaled(480, 480, Qt::KeepAspectRatio));
+    if (full.isValid() && (full.width() > 320 || full.height() > 320))
+        reader.setScaledSize(full.scaled(320, 320, Qt::KeepAspectRatio));
     return reader.read();
 }
 } // namespace
@@ -1065,7 +1066,7 @@ void Thumbnailer::pump()
         const quint64 pathEpoch = m_pathEpoch.value(path);
         ++m_running;
         QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
-            const QImage image = extractVideoFrame(path, 480);
+            const QImage image = extractVideoFrame(path, 320);
             if (!image.isNull()) {
                 QSaveFile sf(out);
                 sf.setDirectWriteFallback(false);

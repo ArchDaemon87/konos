@@ -122,7 +122,7 @@ QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
             qint64 secs = 0;
             for (const QString &p : hms)
                 secs = secs * 60 + p.toLongLong();
-            const QString frac = (s.section('.', 1) + "000").left(3);
+            const QString frac = QString(s.section('.', 1) + "000").left(3);
             return secs * 1000 + frac.toInt();
         };
         const QStringList lines = text.split('\n');

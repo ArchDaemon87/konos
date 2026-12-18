@@ -117,6 +117,18 @@ private:
         QPointF offset;
     };
     mutable SubtitleCache m_subCache;
+    struct AudioTextCache {
+        int width = 0;
+        QString rawTitle, rawArtist, rawAlbum;
+        QString title, artist, album, dot;
+        int titleWidth = 0, artistWidth = 0, albumWidth = 0, dotWidth = 0;
+    };
+    mutable AudioTextCache m_audioText;
+    struct SpectrumColors {
+        bool valid = false;
+        QColor base, mid, top, peak;
+    };
+    mutable SpectrumColors m_specColors;
     QString m_artPath;
     QPoint m_pressPos;
 

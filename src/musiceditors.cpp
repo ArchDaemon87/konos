@@ -652,8 +652,8 @@ AlbumEditorOverlay::AlbumEditorOverlay(const QStringList &tracks, QWidget *windo
     right->addWidget(caption(tr("Fill in from MusicBrainz")));
     auto *bar = new QHBoxLayout;
     m_query = field(tr("Album and artist"));
-    m_query->setText((m_album->text() + " " + (m_albumArtist->text().isEmpty() ? (first ? first->artist : QString())
-                                                                               : m_albumArtist->text()))
+    m_query->setText(QString(m_album->text() + " " + (m_albumArtist->text().isEmpty() ? (first ? first->artist : QString())
+                                                                                      : m_albumArtist->text()))
                          .trimmed());
     auto *find = button(tr("Search"));
     bar->addWidget(m_query, 1);
@@ -720,7 +720,7 @@ void AlbumEditorOverlay::searchMusicBrainz()
                                                                   ? m_albumArtist->placeholderText().trimmed()
                                                                   : m_albumArtist->text().trimmed();
     auto quoted = [](QString s) { return "\"" + s.replace('"', ' ') + "\""; };
-    if (!album.isEmpty() && text == (album + " " + artist).trimmed())
+    if (!album.isEmpty() && text == QString(album + " " + artist).trimmed())
         query = "release:" + quoted(album) + (artist.isEmpty() ? QString() : " AND artist:" + quoted(artist));
     musicBrainz("release/", {{"query", query}, {"limit", "25"}}, [this, generation](const QJsonObject &reply,
                                                                                   const QString &error) {
@@ -957,7 +957,7 @@ AlbumArtOverlay::AlbumArtOverlay(const QStringList &tracks, QWidget *window)
     auto *bar = new QHBoxLayout;
     m_source = sourcePicker(ArtSources::albumSources(), "art/albumSource");
     m_query = field(tr("Album and artist"));
-    m_query->setText((m_album + " " + m_artist).trimmed());
+    m_query->setText(QString(m_album + " " + m_artist).trimmed());
     auto *find = button(tr("Search"));
     bar->addWidget(m_source);
     bar->addWidget(m_query, 1);

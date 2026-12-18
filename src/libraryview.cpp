@@ -1051,7 +1051,7 @@ QString LibraryView::networkFeedKey() const
 {
     const QString &p = m_loc.path;
     if (p == "radio")
-        return m_remoteQuery.isEmpty() ? "radio:top" : "radio:search:" + m_remoteQuery;
+        return m_remoteQuery.isEmpty() ? QStringLiteral("radio:top") : QString("radio:search:" + m_remoteQuery);
     if (p == "podcasts")
         return m_remoteQuery.isEmpty() ? QString() : "podcasts:search:" + m_remoteQuery;
     if (p.startsWith("m3u:") || p.startsWith("rss:"))

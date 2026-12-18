@@ -837,10 +837,10 @@ void StreamOverlay::startHttp()
     const QString out = QString(":http{mux=ts,dst=:%1/stream}").arg(port);
     const QString sout = m_quality->currentData().toBool()
                              ? // Headers at every keyframe, so a device can join mid-stream.
-                             "#transcode{vcodec=h264,venc=x264{preset=veryfast,tune=zerolatency,keyint=50,"
-                               "options={repeat-headers=1}},vb=4000,"
-                               "acodec=mp4a,ab=192,channels=2,samplerate=48000,scodec=none}" + out
-                             : "#" + out.mid(1);
+                             QString("#transcode{vcodec=h264,venc=x264{preset=veryfast,tune=zerolatency,keyint=50,"
+                                     "options={repeat-headers=1}},vb=4000,"
+                                     "acodec=mp4a,ab=192,channels=2,samplerate=48000,scodec=none}" + out)
+                             : QString("#" + out.mid(1));
     if (!httpJob()->start(m_player->instance(), m_source, sout)) {
         m_status->setText(tr("Couldn't start the stream."));
         return;

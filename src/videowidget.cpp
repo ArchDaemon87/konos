@@ -35,6 +35,9 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         update();
     });
     connect(player, &Player::mediaChanged, this, [this] {
+        m_subCache.image = QImage();
+        m_subCache.text.clear();
+        m_audioText.width = 0;
         loadArtwork();
         updateSpectrumTimer();
         update();
@@ -42,6 +45,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(player, &Player::stateChanged, this, qOverload<>(&QWidget::update));
     connect(&theme(), &Theme::changed, this, [this] {
         m_vinylCache = QPixmap();
+        m_specColors.valid = false;
         update();
     });
     // The record slides out and turns while music plays: synced to screen
@@ -51,7 +55,17 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     m_vinylTimer->setInterval(16);
     connect(m_vinylTimer, &QTimer::timeout, this, &VideoWidget::stepVinyl);
     connect(player, &Player::stateChanged, this, &VideoWidget::updateVinylTimer);
-    connect(player, &Player::videoSizeChanged, this, &VideoWidget::updateVinylTimer);
+    connect(player, &Player::videoSizeChanged, this, [this](const QSize &sz) {
+        if (!sz.isEmpty() && !m_player->visualizerActive()) {
+            // Release music-only pixmaps while watching video.
+            m_art = QPixmap();
+            m_artScaled = QPixmap();
+            m_artScaledPx = QSize();
+            m_vinylCache = QPixmap();
+            m_artPath.clear();
+        }
+        updateVinylTimer();
+    });
 
     m_spectrum = new AudioSpectrum(this);
     m_spectrumTimer = new QTimer(this);
@@ -781,32 +795,51 @@ void VideoWidget::paintAudio(QPainter &p)
         p.drawPixmap(QPointF(art.center().x() - is / 2.0, art.center().y() - is / 2.0),
                      theme().pixmap("note", theme().accent(), is, devicePixelRatioF()));
     }
-    QFont f = font();
-    f.setPixelSize(20);
-    f.setWeight(QFont::Medium);
-    p.setFont(f);
+    QFont titleFont = font();
+    titleFont.setPixelSize(20);
+    titleFont.setWeight(QFont::Medium);
+    QFont subFont = font();
+    subFont.setPixelSize(15);
+    subFont.setWeight(QFont::Normal);
+
+    const QString rawTitle = m_player->title();
+    const QString rawArtist = m_player->artist();
+    const QString rawAlbum = m_player->album();
+    if (m_audioText.width != width() || m_audioText.rawTitle != rawTitle || m_audioText.rawArtist != rawArtist ||
+        m_audioText.rawAlbum != rawAlbum) {
+        const QFontMetrics titleFm(titleFont);
+        const QFontMetrics fm(subFont);
+        const int room = qMax(60, (width() - 80) / 2);
+        m_audioText.width = width();
+        m_audioText.rawTitle = rawTitle;
+        m_audioText.rawArtist = rawArtist;
+        m_audioText.rawAlbum = rawAlbum;
+        m_audioText.title = titleFm.elidedText(rawTitle, Qt::ElideRight, width() - 80);
+        m_audioText.titleWidth = titleFm.horizontalAdvance(m_audioText.title);
+        m_audioText.artist = fm.elidedText(rawArtist, Qt::ElideRight, room);
+        m_audioText.album = fm.elidedText(rawAlbum, Qt::ElideRight, room);
+        m_audioText.dot = m_audioText.artist.isEmpty() || m_audioText.album.isEmpty() ? QString() : QStringLiteral("  ·  ");
+        m_audioText.artistWidth = m_audioText.artist.isEmpty() ? 0 : fm.horizontalAdvance(m_audioText.artist);
+        m_audioText.albumWidth = m_audioText.album.isEmpty() ? 0 : fm.horizontalAdvance(m_audioText.album);
+        m_audioText.dotWidth = fm.horizontalAdvance(m_audioText.dot);
+    }
+
+    p.setFont(titleFont);
     p.setPen(theme().tone(QColor(0xe6, 0xe6, 0xe6)));
-    const QFontMetrics titleFm(f);
-    const QString title = titleFm.elidedText(m_player->title(), Qt::ElideRight, width() - 80);
-    const int titleWidth = titleFm.horizontalAdvance(title);
-    m_titleRect = QRectF((width() - titleWidth) / 2.0, art.bottom() + 20, titleWidth, 30);
-    p.drawText(m_titleRect, Qt::AlignCenter, title);
+    m_titleRect = QRectF((width() - m_audioText.titleWidth) / 2.0, art.bottom() + 20, m_audioText.titleWidth, 30);
+    p.drawText(m_titleRect, Qt::AlignCenter, m_audioText.title);
     if (m_hoverLink == TitleLink)
         p.drawLine(QPointF(m_titleRect.left(), m_titleRect.bottom() - 2),
                    QPointF(m_titleRect.right(), m_titleRect.bottom() - 2));
 
     // Artist and album under the title, each a link to its page.
-    f.setPixelSize(15);
-    f.setWeight(QFont::Normal);
-    p.setFont(f);
-    const QFontMetrics fm(f);
-    const int room = qMax(60, (width() - 80) / 2);
-    const QString artist = fm.elidedText(m_player->artist(), Qt::ElideRight, room);
-    const QString album = fm.elidedText(m_player->album(), Qt::ElideRight, room);
-    const QString dot = artist.isEmpty() || album.isEmpty() ? QString() : QStringLiteral("  ·  ");
-    const int artistWidth = artist.isEmpty() ? 0 : fm.horizontalAdvance(artist);
-    const int albumWidth = album.isEmpty() ? 0 : fm.horizontalAdvance(album);
-    const int dotWidth = fm.horizontalAdvance(dot);
+    p.setFont(subFont);
+    const QString &artist = m_audioText.artist;
+    const QString &album = m_audioText.album;
+    const QString &dot = m_audioText.dot;
+    const int artistWidth = m_audioText.artistWidth;
+    const int albumWidth = m_audioText.albumWidth;
+    const int dotWidth = m_audioText.dotWidth;
     const QRectF line(0, m_titleRect.bottom() + 4, width(), 24);
     qreal x = (width() - (artistWidth + dotWidth + albumWidth)) / 2.0;
     if (artistWidth > 0) {
@@ -979,15 +1012,23 @@ void VideoWidget::paintSpectrum(QPainter &p) const
     p.setRenderHint(QPainter::Antialiasing, true);
 
     const QString mode = AudioSpectrum::normalizeMode(m_player->visualizer());
-    const QColor base = theme().accent();
-    QColor top = theme().omarchyColor("magenta");
-    if (!top.isValid() || top == base)
-        top = theme().omarchyColor("cyan");
-    if (!top.isValid() || top == base)
-        top = base.lighter(125);
-    const QColor mid = mixColor(base, top, 0.45);
-    QColor peakColor = theme().pal().text;
-    peakColor.setAlpha(225);
+    if (!m_specColors.valid) {
+        m_specColors.base = theme().accent();
+        QColor t = theme().omarchyColor("magenta");
+        if (!t.isValid() || t == m_specColors.base)
+            t = theme().omarchyColor("cyan");
+        if (!t.isValid() || t == m_specColors.base)
+            t = m_specColors.base.lighter(125);
+        m_specColors.top = t;
+        m_specColors.mid = mixColor(m_specColors.base, m_specColors.top, 0.45);
+        m_specColors.peak = theme().pal().text;
+        m_specColors.peak.setAlpha(225);
+        m_specColors.valid = true;
+    }
+    const QColor &base = m_specColors.base;
+    const QColor &top = m_specColors.top;
+    const QColor &mid = m_specColors.mid;
+    const QColor &peakColor = m_specColors.peak;
 
     const qreal marginX = 8.0;
     const qreal usableW = qMax(1.0, width() - 2.0 * marginX);

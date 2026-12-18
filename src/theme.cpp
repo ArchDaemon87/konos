@@ -289,8 +289,8 @@ Theme::Theme(const QString &omarchyDirectory, QObject *parent, const QString &hy
     : QObject(parent),
       m_omDir(omarchyDirectory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : omarchyDirectory),
       m_shellConfig(shellConfigPath.isEmpty()
-                        ? (omarchyDirectory.isEmpty() ? QDir::homePath() + "/.config/omarchy/shell.toml"
-                                                      : omarchyDirectory + "/shell.toml")
+                        ? (omarchyDirectory.isEmpty() ? QString(QDir::homePath() + "/.config/omarchy/shell.toml")
+                                                      : QString(omarchyDirectory + "/shell.toml"))
                         : shellConfigPath)
 {
     m_dark.window = QColor(0x12, 0x12, 0x12);

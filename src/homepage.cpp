@@ -250,7 +250,16 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     v->addStretch();
     setWidget(content);
 
-    connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, [this] { widget()->update(); });
+    connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, [this](const QString &path) {
+        if (!isVisible())
+            return;
+        for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders}) {
+            for (HomeCard *c : std::as_const(row->cards)) {
+                if ((c->art.isEmpty() ? c->path : c->art) == path)
+                    c->update();
+            }
+        }
+    });
     m_reload.setSingleShot(true);
     m_reload.setInterval(1500);
     connect(&m_reload, &QTimer::timeout, this, &HomePage::reload);

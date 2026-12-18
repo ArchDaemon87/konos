@@ -23,7 +23,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
@@ -957,8 +956,8 @@ QWidget *SettingsOverlay::pageLibrary()
     v->addWidget(sectionHeading(tr("Music folders")));
     v->addWidget(folderList("library/musicFolders", page));
     v->addSpacing(8);
-    v->addWidget(note(tr("Folders are browsed live; nothing is imported or copied. Thumbnails are generated with "
-                         "ffmpegthumbnailer or ffmpeg when installed.")));
+    v->addWidget(note(tr("Folders are browsed live; nothing is imported or copied. Video thumbnails are generated "
+                         "automatically in the background.")));
 
     auto *restoreRemoved = new QPushButton;
     restoreRemoved->setCursor(Qt::PointingHandCursor);

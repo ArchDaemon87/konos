@@ -101,6 +101,22 @@ private:
     mutable int m_vinylCacheRadius = 0;
     mutable qreal m_vinylCacheDpr = 0;
     mutable bool m_vinylCacheDark = true;
+    struct SubtitleCache {
+        QString text;
+        QSize targetSize;
+        qreal dpr = 0;
+        QString font;
+        QRgb color = 0;
+        QRgb outline = 0;
+        int size = 0;
+        int sizePixels = 0;
+        int outlineThickness = 0;
+        int bgOpacity = 0;
+        int margin = 0;
+        QImage image;
+        QPointF offset;
+    };
+    mutable SubtitleCache m_subCache;
     QString m_artPath;
     QPoint m_pressPos;
 

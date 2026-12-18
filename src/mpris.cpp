@@ -72,6 +72,7 @@ MprisServer::MprisServer(Player *player, BoolFn nextEnabled, BoolFn previousEnab
         QVariantMap changed;
         changed["Metadata"] = metadata();
         changed["CanPlay"] = canPlay();
+        changed["CanPause"] = canPlay();
         changed["CanSeek"] = canSeek();
         changed["CanGoNext"] = canGoNext();
         changed["CanGoPrevious"] = canGoPrevious();

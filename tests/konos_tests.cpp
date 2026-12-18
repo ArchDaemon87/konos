@@ -28,6 +28,7 @@
 #include "portalfilepicker.h"
 #include "prefs.h"
 #include "shortcuts.h"
+#include "subtitlecues.h"
 #include "subtitleparse.h"
 #include "taglibopen.h"
 #include "theme.h"
@@ -245,6 +246,7 @@ private slots:
     void tagLibReadsAudioTagsAndDuration();
     void nativeSubtitleCueLookupHandlesOverlapAndDelay();
     void libavWaveformAndDurationProbe();
+    void libavThumbnailAndEmbeddedSubtitleExtract();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1161,6 +1163,45 @@ void KonosTests::libavWaveformAndDurationProbe()
     // 1.0 s at 10 ms per bucket = ~100 buckets, each around ~0.5 amplitude.
     QVERIFY(buckets.size() >= 90 && buckets.size() <= 110);
     QVERIFY(buckets.at(50) > 0.4f && buckets.at(50) < 0.6f);
+}
+
+void KonosTests::libavThumbnailAndEmbeddedSubtitleExtract()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // Invalid paths must return safely without crashing.
+    QVERIFY(Thumbnailer::extractVideoFrame(dir.filePath("missing.mkv")).isNull());
+    QVERIFY(SubtitleCues::extractEmbeddedCues(dir.filePath("missing.mkv"), 0).isEmpty());
+
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg CLI not available to synthesize test MKV");
+
+    const QString srtPath = dir.filePath("sub.srt");
+    {
+        QFile f(srtPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("1\n00:00:00,500 --> 00:00:01,500\n<i>Hello from libav</i>\n");
+    }
+    const QString mkvPath = dir.filePath("sample.mkv");
+    QProcess p;
+    p.start(ffmpeg, {"-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=2:r=10",
+                     "-i", srtPath, "-c:v", "mpeg4", "-c:s", "srt", mkvPath});
+    QVERIFY(p.waitForFinished(10000));
+    QCOMPARE(p.exitCode(), 0);
+
+    const QImage thumb = Thumbnailer::extractVideoFrame(mkvPath, 240);
+    QVERIFY(!thumb.isNull());
+    QCOMPARE(thumb.width(), 240);
+    QCOMPARE(thumb.height(), 180);
+
+    const QList<SubtitleCue> cues = SubtitleCues::extractEmbeddedCues(mkvPath, 0);
+    QCOMPARE(cues.size(), 1);
+    QCOMPARE(cues.first().start, 500);
+    QCOMPARE(cues.first().end, 1500);
+    QCOMPARE(cues.first().text, QString("Hello from libav"));
+    QVERIFY(SubtitleCues::extractEmbeddedCues(mkvPath, 5).isEmpty());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

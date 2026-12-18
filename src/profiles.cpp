@@ -107,10 +107,46 @@ void Profiles::switchTo(const QString &name)
     for (const QString &key : changedKeys)
         emit prefs().changed(key);
     Theme::loadSaved();
+    const EffectsData before = fx().data();
     fx().load();
-    for (auto g : {Effects::Equalizer, Effects::AudioFilters, Effects::VideoAdjust,
-                   Effects::Crop, Effects::SubtitleStyle})
-        fx().commit(g);
+    const EffectsData &after = fx().data();
+    const bool eqChanged = before.eqEnabled != after.eqEnabled || before.eqPreset != after.eqPreset ||
+                           before.eqPreamp != after.eqPreamp || before.eqBands != after.eqBands ||
+                           before.eqTwoPass != after.eqTwoPass;
+    const bool audioChanged = before.compEnabled != after.compEnabled || before.compRmsPeak != after.compRmsPeak ||
+                              before.compAttack != after.compAttack || before.compRelease != after.compRelease ||
+                              before.compThreshold != after.compThreshold || before.compRatio != after.compRatio ||
+                              before.compKnee != after.compKnee || before.compMakeup != after.compMakeup ||
+                              before.spatialEnabled != after.spatialEnabled || before.spatialMode != after.spatialMode ||
+                              before.reverbSize != after.reverbSize || before.reverbWidth != after.reverbWidth ||
+                              before.reverbWet != after.reverbWet || before.reverbDry != after.reverbDry ||
+                              before.reverbDamp != after.reverbDamp || before.widenEnabled != after.widenEnabled ||
+                              before.widenDelay != after.widenDelay || before.widenFeedback != after.widenFeedback ||
+                              before.widenCrossfeed != after.widenCrossfeed || before.widenDry != after.widenDry ||
+                              before.normalize != after.normalize;
+    const bool videoChanged = before.hue != after.hue || before.brightness != after.brightness ||
+                              before.contrast != after.contrast || before.saturation != after.saturation ||
+                              before.gamma != after.gamma || before.sharpen != after.sharpen;
+    const bool cropChanged = before.cropTop != after.cropTop || before.cropBottom != after.cropBottom ||
+                             before.cropLeft != after.cropLeft || before.cropRight != after.cropRight ||
+                             before.cropLinkVertical != after.cropLinkVertical ||
+                             before.cropLinkHorizontal != after.cropLinkHorizontal;
+    const bool subChanged = before.subFont != after.subFont || before.subColor != after.subColor ||
+                            before.subOutline != after.subOutline || before.subSize != after.subSize ||
+                            before.subSizePixels != after.subSizePixels ||
+                            before.subOutlineThickness != after.subOutlineThickness ||
+                            before.subBackgroundOpacity != after.subBackgroundOpacity ||
+                            before.subMargin != after.subMargin || before.subEmbeddedStyle != after.subEmbeddedStyle;
+    if (eqChanged)
+        fx().commit(Effects::Equalizer);
+    if (audioChanged)
+        fx().commit(Effects::AudioFilters);
+    if (videoChanged)
+        fx().commit(Effects::VideoAdjust);
+    if (cropChanged)
+        fx().commit(Effects::Crop);
+    if (subChanged)
+        fx().commit(Effects::SubtitleStyle);
     emit Shortcuts::instance().changed();
     emit changed();
 }

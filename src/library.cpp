@@ -15,12 +15,19 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QImageReader>
-#include <QProcess>
+#include <QSaveFile>
+#include <QScopeGuard>
 #include <QThreadPool>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUrl>
 #include <memory>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
+}
 
 bool Library::isVideoFile(const QString &path) { return locations::isVideo(path); }
 bool Library::isAudioFile(const QString &path) { return locations::isAudio(path); }
@@ -763,10 +770,6 @@ Thumbnailer &Thumbnailer::instance()
 Thumbnailer::Thumbnailer()
 {
     m_memory.setMaxCost(96 * 1024); // KB: a few hundred thumbnails
-    if (!QStandardPaths::findExecutable("ffmpegthumbnailer").isEmpty())
-        m_tool = "ffmpegthumbnailer";
-    else if (!QStandardPaths::findExecutable("ffmpeg").isEmpty())
-        m_tool = "ffmpeg";
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs");
 }
 
@@ -865,7 +868,7 @@ QPixmap Thumbnailer::get(const QString &path)
             image = QImage(cached); // an empty marker means it couldn't be made
             result = image.isNull() ? Failed : Loaded;
         } else {
-            result = NoSource; // make one with ffmpeg
+            result = NoSource; // decode a representative frame in-process with libav
         }
         QMetaObject::invokeMethod(this, [this, path, image, result, epoch, pathEpoch] {
             if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path)) // not forgotten meanwhile
@@ -881,7 +884,7 @@ void Thumbnailer::loaded(const QString &path, const QImage &image, int result)
     if (result == Loaded) {
         insert(path, QPixmap::fromImage(image));
         emit ready(path);
-    } else if (result == NoSource && !m_tool.isEmpty() && !Library::isUrl(path)) {
+    } else if (result == NoSource && !Library::isUrl(path)) {
         m_pending.insert(path);
         m_queue.enqueue(path);
         pump();
@@ -913,71 +916,177 @@ QPixmap Thumbnailer::scaled(const QPixmap &pm, const QSize &size, qreal dpr, Qt:
     return out;
 }
 
+QImage Thumbnailer::extractVideoFrame(const QString &path, int maxWidth)
+{
+    if (path.isEmpty() || maxWidth < 16)
+        return {};
+    AVFormatContext *fmt = nullptr;
+    AVCodecContext *ctx = nullptr;
+    SwsContext *sws = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *frame = nullptr;
+    auto cleanup = qScopeGuard([&] {
+        sws_freeContext(sws);
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+    });
+
+    const QByteArray encoded = QFile::encodeName(path);
+    if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
+        return {};
+    if (avformat_find_stream_info(fmt, nullptr) < 0)
+        return {};
+
+    int videoStream = -1;
+    const AVCodec *codec = nullptr;
+    int attachedPic = -1;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        AVStream *s = fmt->streams[i];
+        if (s->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+            continue;
+        if (s->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+            if (attachedPic < 0 && s->attached_pic.data && s->attached_pic.size > 0)
+                attachedPic = int(i);
+            continue;
+        }
+        if (videoStream < 0) {
+            if (const AVCodec *c = avcodec_find_decoder(s->codecpar->codec_id)) {
+                videoStream = int(i);
+                codec = c;
+            }
+        }
+    }
+
+    // Audio / container with an embedded cover picture and no real video stream.
+    if (videoStream < 0) {
+        if (attachedPic >= 0) {
+            const AVPacket &pic = fmt->streams[attachedPic]->attached_pic;
+            QImage img = QImage::fromData(pic.data, pic.size);
+            if (!img.isNull() && (img.width() > maxWidth || img.height() > maxWidth))
+                img = img.scaled(maxWidth, maxWidth, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            return img;
+        }
+        return {};
+    }
+
+    for (unsigned i = 0; i < fmt->nb_streams; ++i)
+        if (int(i) != videoStream)
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+
+    ctx = avcodec_alloc_context3(codec);
+    if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[videoStream]->codecpar) < 0)
+        return {};
+    ctx->thread_count = 2;
+    if (avcodec_open2(ctx, codec, nullptr) < 0)
+        return {};
+    pkt = av_packet_alloc();
+    frame = av_frame_alloc();
+    if (!pkt || !frame)
+        return {};
+
+    AVStream *st = fmt->streams[videoStream];
+    const int64_t baseTs = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+    qint64 seekMs = 2000;
+    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        const qint64 durMs = fmt->duration / (AV_TIME_BASE / 1000);
+        seekMs = durMs < 4000 ? 0 : qBound(qint64(2000), durMs * 12 / 100, qint64(600000));
+    }
+
+    auto decodeFirstFrame = [&](qint64 atMs) -> bool {
+        const int64_t targetTs = baseTs + av_rescale_q(atMs, AVRational{1, 1000}, st->time_base);
+        av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(ctx);
+        int readLimit = 96;
+        while (readLimit-- > 0 && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index != videoStream) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            const int sent = avcodec_send_packet(ctx, pkt);
+            av_packet_unref(pkt);
+            if (sent < 0 && sent != AVERROR(EAGAIN))
+                break;
+            while (avcodec_receive_frame(ctx, frame) == 0) {
+                if (frame->width > 0 && frame->height > 0)
+                    return true;
+                av_frame_unref(frame);
+            }
+        }
+        avcodec_send_packet(ctx, nullptr);
+        while (avcodec_receive_frame(ctx, frame) == 0) {
+            if (frame->width > 0 && frame->height > 0)
+                return true;
+            av_frame_unref(frame);
+        }
+        return false;
+    };
+
+    bool gotFrame = decodeFirstFrame(seekMs);
+    if (!gotFrame && seekMs > 0)
+        gotFrame = decodeFirstFrame(0);
+    if (!gotFrame)
+        return {};
+
+    AVRational sar = frame->sample_aspect_ratio;
+    if (sar.num <= 0 || sar.den <= 0)
+        sar = st->sample_aspect_ratio;
+    double displayW = double(frame->width);
+    if (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
+        displayW = displayW * double(sar.num) / double(sar.den);
+    const double aspect = displayW / double(qMax(1, frame->height));
+    const int dstW = qMax(2, qMin(maxWidth, int(qRound(displayW))) & ~1);
+    const int dstH = qMax(2, int(qRound(double(dstW) / qMax(0.1, aspect))) & ~1);
+
+    sws = sws_getContext(frame->width, frame->height, AVPixelFormat(frame->format), dstW, dstH, AV_PIX_FMT_RGB32,
+                         SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws)
+        return {};
+
+    QImage img(dstW, dstH, QImage::Format_RGB32);
+    uint8_t *dstData[4] = {img.bits(), nullptr, nullptr, nullptr};
+    int dstStride[4] = {int(img.bytesPerLine()), 0, 0, 0};
+    sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstStride);
+    return img;
+}
+
 void Thumbnailer::pump()
 {
     while (m_running < 3 && !m_queue.isEmpty()) {
         const QString path = m_queue.dequeue();
         const QString out = cacheFile(path);
-        auto *proc = new QProcess(this);
-        proc->setProcessChannelMode(QProcess::MergedChannels);
-        QStringList args;
-        if (m_tool == "ffmpegthumbnailer")
-            args = {"-i", path, "-o", out, "-s", "480", "-t", "12%", "-q", "8", "-c", "jpeg"};
-        else
-            args = {"-nostdin", "-loglevel", "error", "-y", "-ss", "2", "-i", "file:" + path, "-frames:v", "1",
-                    "-vf", "scale=480:-2", out};
+        const quint64 epoch = m_epoch;
+        const quint64 pathEpoch = m_pathEpoch.value(path);
         ++m_running;
-        auto done = std::make_shared<bool>(false);
-        auto *timeout = new QTimer(proc);
-        timeout->setSingleShot(true);
-        timeout->setInterval(15000);
-        auto settle = [this, proc, path, out, done, timeout](bool ok) {
-            if (*done)
-                return;
-            *done = true;
-            timeout->stop();
-            --m_running;
-            proc->deleteLater();
-            finished(path, out, ok);
-            pump();
-        };
-        connect(timeout, &QTimer::timeout, proc, [proc, settle] {
-            proc->kill();
-            settle(false);
+        QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
+            const QImage image = extractVideoFrame(path, 480);
+            if (!image.isNull()) {
+                QSaveFile sf(out);
+                sf.setDirectWriteFallback(false);
+                if (sf.open(QIODevice::WriteOnly) && image.save(&sf, "JPG", 88))
+                    sf.commit();
+            } else {
+                // Leave an empty marker so we don't retry broken files every launch.
+                QFile marker(out);
+                if (marker.open(QIODevice::WriteOnly))
+                    marker.close();
+            }
+            QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
+                --m_running;
+                m_pending.remove(path);
+                if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path)) {
+                    if (image.isNull())
+                        m_failed.insert(path);
+                    else {
+                        insert(path, QPixmap::fromImage(image));
+                        emit ready(path);
+                    }
+                }
+                pump();
+            }, Qt::QueuedConnection);
         });
-        connect(proc, &QProcess::errorOccurred, this, [settle](QProcess::ProcessError err) {
-            if (err == QProcess::FailedToStart)
-                settle(false);
-        });
-        connect(proc, &QProcess::finished, this, [settle, out](int code, QProcess::ExitStatus status) {
-            settle(code == 0 && status == QProcess::NormalExit && QFileInfo(out).size() > 0);
-        });
-        timeout->start();
-        proc->start(m_tool, args);
     }
-}
-
-void Thumbnailer::finished(const QString &path, const QString &out, bool ok)
-{
-    m_pending.remove(path);
-    if (!ok) {
-        m_failed.insert(path);
-        // Leave an empty marker so we don't retry broken files every launch.
-        QFile marker(out);
-        if (marker.open(QIODevice::WriteOnly))
-            marker.close();
-        return;
-    }
-    m_loading.insert(path);
-    const quint64 epoch = m_epoch;
-    const quint64 pathEpoch = m_pathEpoch.value(path);
-    QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
-        const QImage image(out);
-        QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
-            if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path))
-                loaded(path, image, image.isNull() ? Failed : Loaded);
-        }, Qt::QueuedConnection);
-    });
 }
 
 void Thumbnailer::clearCache()

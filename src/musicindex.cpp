@@ -156,10 +156,13 @@ MusicIndex::MusicIndex()
     connect(&m_save, &QTimer::timeout, this, &MusicIndex::save);
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            m_cancel.store(true, std::memory_order_relaxed);
             if (m_save.isActive()) {
                 m_save.stop();
                 save();
             }
+            if (m_walker && m_walker->isRunning())
+                m_walker->wait(1500);
         });
     }
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
@@ -365,12 +368,14 @@ void MusicIndex::rescan()
                 pendingDirs.enqueue(root);
             }
         }
-        while (!pendingDirs.isEmpty()) {
+        while (!pendingDirs.isEmpty() && !m_cancel.load(std::memory_order_relaxed)) {
             const QString dirPath = pendingDirs.dequeue();
             QDir dir(dirPath);
             const QFileInfoList entries =
                 dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable);
             for (const QFileInfo &fi : entries) {
+                if (m_cancel.load(std::memory_order_relaxed))
+                    break;
                 if (fi.isDir()) {
                     const QString canon = fi.canonicalFilePath();
                     if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
@@ -391,11 +396,13 @@ void MusicIndex::rescan()
                 }
             }
         }
+        if (m_cancel.load(std::memory_order_relaxed))
+            return;
         const int count = int(toParse.size());
         QList<Track> updated(count);
         const int workers = count >= 16 ? qBound(2, QThread::idealThreadCount(), 8) : 1;
         if (workers == 1) {
-            for (int i = 0; i < count; ++i)
+            for (int i = 0; i < count && !m_cancel.load(std::memory_order_relaxed); ++i)
                 updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
         } else {
             std::vector<std::thread> pool;
@@ -406,16 +413,19 @@ void MusicIndex::rescan()
                 const int end = qMin(count, begin + chunk);
                 if (begin >= end)
                     break;
-                pool.emplace_back([begin, end, &toParse, &updated, &artDir] {
-                    for (int i = begin; i < end; ++i)
+                pool.emplace_back([this, begin, end, &toParse, &updated, &artDir] {
+                    for (int i = begin; i < end && !m_cancel.load(std::memory_order_relaxed); ++i)
                         updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
                 });
             }
             for (auto &th : pool)
                 th.join();
         }
+        if (m_cancel.load(std::memory_order_relaxed))
+            return;
         QMetaObject::invokeMethod(this, [this, existing, updated] { scanned(existing, updated); }, Qt::QueuedConnection);
     });
+    m_walker = walker;
     connect(walker, &QThread::finished, walker, &QObject::deleteLater);
     walker->start(QThread::LowPriority);
 }

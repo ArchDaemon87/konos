@@ -46,7 +46,6 @@ checkdepends=(
   'dbus'
 )
 optdepends=(
-  'ffmpegthumbnailer: faster video thumbnails in the library'
   'libdvdcss: playback of encrypted DVDs'
   'vlc-plugin-x264: H.264 transcoding in Convert & Save'
   'vlc-plugin-x265: HEVC transcoding in Convert & Save'

@@ -769,7 +769,7 @@ Thumbnailer &Thumbnailer::instance()
 
 Thumbnailer::Thumbnailer()
 {
-    m_memory.setMaxCost(96 * 1024); // KB: a few hundred thumbnails
+    m_memory.setMaxCost(32 * 1024); // KB: ~300–500 thumbnails without hogging RAM
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs");
 }
 
@@ -795,8 +795,13 @@ static QString folderCover(const QString &dir)
 
 static QCache<QString, QPixmap> &scaledCache()
 {
-    static QCache<QString, QPixmap> cache(32 * 1024); // KB
+    static QCache<QString, QPixmap> cache(16 * 1024); // KB
     return cache;
+}
+
+void Thumbnailer::trimScaledCache()
+{
+    scaledCache().clear();
 }
 
 void Thumbnailer::forget(const QString &path)

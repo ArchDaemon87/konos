@@ -495,7 +495,7 @@ void DefaultTrackPicker::rebuild()
     std::sort(langs.begin(), langs.end());
     insertSeparator(this->count());
     for (const auto &[name, code] : langs)
-        addItem(name, "lang:" + code);
+        addItem(name, QString("lang:" + code));
     int at = findData(rule);
     if (at < 0) {
         addItem(ShowPresets::describeRule(rule), rule);

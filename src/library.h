@@ -176,6 +176,7 @@ public:
     // Look again next time (e.g. a cover turned up for this file).
     void forget(const QString &path);
     void clearCache();
+    static void trimScaledCache();
 
 signals:
     void ready(const QString &path);

@@ -36,7 +36,7 @@ private:
 
     Worker *m_worker = nullptr;
     QString m_cacheFor;
-    QCache<qint64, QImage> m_cache{32 * 1024}; // KB (~32 MB LRU)
+    QCache<qint64, QImage> m_cache{12 * 1024}; // KB (~12 MB LRU, ~120+ preview frames)
     QTimer m_idle;
 };
 

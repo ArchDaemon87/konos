@@ -115,7 +115,7 @@ QString joined(const QStringList &parts)
 
 bool tagged(const QString &query, const QString &album, const QString &artist)
 {
-    return !album.isEmpty() && query == (album + " " + artist).trimmed();
+    return !album.isEmpty() && query == QString(album + " " + artist).trimmed();
 }
 
 QString quoted(QString s) { return "\"" + s.replace('"', ' ') + "\""; }

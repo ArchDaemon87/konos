@@ -75,7 +75,7 @@ private:
 
     QHash<QString, Feed> m_feeds;
     QHash<QString, QDateTime> m_fetched;
-    QCache<QString, QPixmap> m_images{48 * 1024}; // KB, so a long radio session can't grow without end
+    QCache<QString, QPixmap> m_images{16 * 1024}; // KB, so a long radio session can't grow without end
     QSet<QString> m_imageFailed;                  // not asked for again this run
     QSet<QString> m_imagePending;
     QQueue<QString> m_imageQueue;

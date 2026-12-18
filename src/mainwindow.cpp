@@ -122,7 +122,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
             setView(View::Library);
     });
 
-    m_positionTimer.setInterval(5000);
+    m_positionTimer.setInterval(15000);
     connect(&m_positionTimer, &QTimer::timeout, this, &MainWindow::savePosition);
 
     m_hideTimer.setSingleShot(true);
@@ -281,7 +281,7 @@ void MainWindow::connectPlayer()
         m_actPlay->setText(playing ? tr("Pause") : tr("Play"));
         m_actPlay->setProperty("iconName", playing ? "pause" : "play");
         m_actPlay->setIcon(theme().icon(playing ? "pause" : "play", theme().accent()));
-        if (playing) {
+        if (playing && !Disc::isDiscLocation(m_current)) {
             if (!m_positionTimer.isActive())
                 m_positionTimer.start();
         } else {
@@ -615,8 +615,10 @@ void MainWindow::setFullscreen(bool on)
     }
     m_actFullscreen->setText(on ? tr("Exit Fullscreen") : tr("Fullscreen"));
     updateLayout();
-    if (on)
+    if (on) {
+        Thumbnailer::trimScaledCache();
         showControlsTemporarily();
+    }
 }
 
 void MainWindow::placeOverlayControls()

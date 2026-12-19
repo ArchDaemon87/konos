@@ -792,18 +792,24 @@ void Library::forgetLocations(const QStringList &locations)
         if (it->kind == "file" && matches(it->target)) {
             stale = true;
         } else if (it->kind == "music") {
-            const QStringList parts = it->target.split('\n');
+            const QStringList parts =
+                it->target.contains(QChar('\x1f')) ? it->target.split(QChar('\x1f')) : it->target.split(QChar('\n'));
             const QString view = parts.value(0);
-            const QString group = parts.value(1);
-            const QString album = parts.value(2);
-            if (album.startsWith("a:") && musicIndex().tracksIn(MusicIndex::Album, album.mid(2)).isEmpty())
+            const QString rawGroup = parts.value(1);
+            const QString rawAlbum = parts.value(2);
+            const QString group = rawGroup.startsWith(QLatin1String("g:")) ? rawGroup.mid(2) : rawGroup;
+            const QString album = rawAlbum.startsWith(QLatin1String("a:")) ? rawAlbum.mid(2) : rawAlbum;
+            if (!album.isEmpty() && musicIndex().tracksIn(MusicIndex::Album, album).isEmpty())
                 stale = true;
-            else if (group.startsWith("g:") && view == "albums" &&
-                     musicIndex().tracksIn(MusicIndex::Album, group.mid(2)).isEmpty())
+            else if (!group.isEmpty() && view == QLatin1String("albums") &&
+                     musicIndex().tracksIn(MusicIndex::Album, group).isEmpty())
                 stale = true;
-            else if (group.startsWith("g:") && view == "artists" &&
-                     musicIndex().tracksIn(MusicIndex::AlbumArtist, group.mid(2)).isEmpty() &&
-                     musicIndex().tracksIn(MusicIndex::Artist, group.mid(2)).isEmpty())
+            else if (!group.isEmpty() && view == QLatin1String("artists") &&
+                     musicIndex().tracksIn(MusicIndex::AlbumArtist, group).isEmpty() &&
+                     musicIndex().tracksIn(MusicIndex::Artist, group).isEmpty())
+                stale = true;
+            else if (!group.isEmpty() && view == QLatin1String("genres") &&
+                     musicIndex().tracksIn(MusicIndex::Genre, group).isEmpty())
                 stale = true;
         }
         if (stale) {
@@ -1258,7 +1264,12 @@ QPixmap Thumbnailer::scaled(const QPixmap &pm, const QSize &size, qreal dpr, Qt:
         return pm;
     auto &cache = scaledCache();
     const QSize px = (QSizeF(size) * dpr).toSize();
-    const QString key = QStringLiteral("%1|%2x%3|%4").arg(pm.cacheKey()).arg(px.width()).arg(px.height()).arg(int(mode));
+    const QString key = QStringLiteral("%1|%2x%3|%4|%5")
+                            .arg(pm.cacheKey())
+                            .arg(px.width())
+                            .arg(px.height())
+                            .arg(qRound(dpr * 100.0))
+                            .arg(int(mode));
     if (QPixmap *hit = cache.object(key))
         return *hit;
     QPixmap out = pm.scaled(px, mode, Qt::SmoothTransformation);
@@ -1348,15 +1359,20 @@ QImage Thumbnailer::extractVideoFrame(const QString &path, int maxWidth)
     }
 
     auto decodeFirstFrame = [&](qint64 atMs) -> bool {
-        const int64_t targetTs = baseTs + av_rescale_q(atMs, AVRational{1, 1000}, st->time_base);
-        av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        if (st->time_base.num > 0 && st->time_base.den > 0) {
+            const int64_t targetTs = baseTs + av_rescale_q(atMs, AVRational{1, 1000}, st->time_base);
+            av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        }
         avcodec_flush_buffers(ctx);
-        int readLimit = 96;
-        while (readLimit-- > 0 && av_read_frame(fmt, pkt) >= 0) {
+        int videoPackets = 0;
+        int totalPackets = 0;
+        while (videoPackets < 96 && totalPackets < 2000 && av_read_frame(fmt, pkt) >= 0) {
+            ++totalPackets;
             if (pkt->stream_index != videoStream) {
                 av_packet_unref(pkt);
                 continue;
             }
+            ++videoPackets;
             const int sent = avcodec_send_packet(ctx, pkt);
             av_packet_unref(pkt);
             if (sent < 0 && sent != AVERROR(EAGAIN))
@@ -1396,6 +1412,16 @@ QImage Thumbnailer::extractVideoFrame(const QString &path, int maxWidth)
                          SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!sws)
         return {};
+    const int cs = frame->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709
+                   : (frame->colorspace == AVCOL_SPC_BT2020_NCL || frame->colorspace == AVCOL_SPC_BT2020_CL)
+                       ? SWS_CS_BT2020
+                   : (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG)
+                       ? SWS_CS_ITU601
+                   : (frame->width >= 1280 || frame->height >= 720) ? SWS_CS_ITU709
+                                                                    : SWS_CS_ITU601;
+    const int srcRange = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    sws_setColorspaceDetails(sws, sws_getCoefficients(cs), srcRange, sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16,
+                             1 << 16);
 
     QImage img(dstW, dstH, QImage::Format_RGB32);
     uint8_t *dstData[4] = {img.bits(), nullptr, nullptr, nullptr};
@@ -1409,26 +1435,29 @@ void Thumbnailer::pump()
     while (m_running < 3 && !m_queue.isEmpty()) {
         const QString path = m_queue.dequeue();
         const QString out = cacheFile(path);
-        const quint64 epoch = m_epoch;
+        const quint64 epoch = m_epoch.load(std::memory_order_acquire);
         const quint64 pathEpoch = m_pathEpoch.value(path);
         ++m_running;
         QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
             const QImage image = extractVideoFrame(path, 320);
-            if (!image.isNull()) {
-                QSaveFile sf(out);
-                sf.setDirectWriteFallback(false);
-                if (sf.open(QIODevice::WriteOnly) && image.save(&sf, "JPG", 88))
-                    sf.commit();
-            } else {
-                // Leave an empty marker so we don't retry broken files every launch.
-                QFile marker(out);
-                if (marker.open(QIODevice::WriteOnly))
-                    marker.close();
+            if (m_epoch.load(std::memory_order_acquire) == epoch) {
+                QDir().mkpath(QFileInfo(out).absolutePath());
+                if (!image.isNull()) {
+                    QSaveFile sf(out);
+                    sf.setDirectWriteFallback(false);
+                    if (sf.open(QIODevice::WriteOnly) && image.save(&sf, "JPG", 88))
+                        sf.commit();
+                } else if (QFileInfo::exists(path)) {
+                    // Only cache failure marker when the source file is actually accessible.
+                    QFile marker(out);
+                    if (marker.open(QIODevice::WriteOnly))
+                        marker.close();
+                }
             }
             QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
                 --m_running;
                 m_pending.remove(path);
-                if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path)) {
+                if (epoch == m_epoch.load(std::memory_order_acquire) && pathEpoch == m_pathEpoch.value(path)) {
                     if (image.isNull())
                         m_failed.insert(path);
                     else {
@@ -1450,12 +1479,13 @@ void Thumbnailer::clearCache()
     m_queue.clear();
     m_pending.clear();
     m_pathEpoch.clear();
-    ++m_epoch;
+    m_epoch.fetch_add(1, std::memory_order_acq_rel);
     m_loading.clear();
     const QString path = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs";
     QThreadPool::globalInstance()->start([path] {
         QDir dir(path);
-        dir.removeRecursively();
-        QDir().mkpath(path);
+        const QStringList entries = dir.entryList(QDir::Files | QDir::NoDotAndDotDot);
+        for (const QString &name : entries)
+            dir.remove(name);
     });
 }

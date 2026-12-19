@@ -139,7 +139,7 @@ protected:
         case SortAlbum:
             return byText(AlbumRole);
         case SortName:
-            return textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString()) < 0;
+            return byName();
         case 2:
             return a.data(DateRole).toDateTime() < b.data(DateRole).toDateTime();
         case 3:
@@ -878,7 +878,7 @@ void LibraryView::reload()
     }
     QString empty;
     int order = 0;
-    auto entryFor = [](const QString &loc) {
+    auto entryFor = [](const QString &loc, bool statFile = true) {
         LibraryEntry e;
         e.kind = Library::kindFor(loc);
         e.path = loc;
@@ -887,8 +887,8 @@ void LibraryView::reload()
             e.name = library().streamName(loc);
         if (const MusicIndex::Track *t = e.kind == EntryKind::Audio ? musicIndex().track(loc) : nullptr)
             e.name = t->label();
-        const QFileInfo fi(loc);
-        if (!Library::isUrl(loc)) {
+        if (statFile && !Library::isUrl(loc)) {
+            const QFileInfo fi(loc);
             e.size = fi.size();
             e.modified = fi.lastModified();
         }
@@ -992,7 +992,7 @@ void LibraryView::reload()
         QStringList nextAlbums;
         QString nextCover;
         for (const QString &loc : m_queue) {
-            LibraryEntry e = entryFor(loc);
+            LibraryEntry e = entryFor(loc, false);
             const MusicIndex::Track *t = mq.on && e.kind == EntryKind::Audio ? musicIndex().track(loc) : nullptr;
             if (t)
                 e.name = t->displayTitle();

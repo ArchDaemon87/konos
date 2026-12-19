@@ -1,6 +1,7 @@
 #include "videowidget.h"
 #include "audiospectrum.h"
 #include "effects.h"
+#include "locations.h"
 #include "player.h"
 #include "prefs.h"
 #include "theme.h"
@@ -384,7 +385,7 @@ void VideoWidget::initializeGL()
 
 void VideoWidget::releaseGL()
 {
-    const bool hasCtx = QOpenGLContext::currentContext() != nullptr;
+    const bool hasCtx = context() && QOpenGLContext::currentContext() == context();
     if (hasCtx && (m_textures[0] || m_textures[1] || m_textures[2]))
         glDeleteTextures(3, m_textures);
     m_textures[0] = m_textures[1] = m_textures[2] = 0;
@@ -429,12 +430,18 @@ bool VideoWidget::paintVideo()
                 const size_t bytes = size_t(f.pitches[i]) * size_t(size.height());
 
                 glBindTexture(GL_TEXTURE_2D, m_textures[i]);
+                bool usePbo = false;
                 if (m_pbos[i]) {
                     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbos[i]);
                     glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(bytes), nullptr, GL_STREAM_DRAW);
-                    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), f.planes[i]);
+                    if (glGetError() == GL_NO_ERROR) {
+                        glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), f.planes[i]);
+                        usePbo = true;
+                    } else {
+                        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                    }
                 }
-                const void *srcPtr = m_pbos[i] ? nullptr : static_cast<const void *>(f.planes[i]);
+                const void *srcPtr = usePbo ? nullptr : static_cast<const void *>(f.planes[i]);
                 if (size != m_planeSizes[i] || internalFmt != m_planeFormats[i]) {
                     glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, size.width(), size.height(), 0, dataFmt, dataType,
                                  srcPtr);
@@ -484,8 +491,9 @@ bool VideoWidget::paintVideo()
         const float hy = float(qMax(1, f.size.height()));
         const float yTexWf = float(qMax(1, yTexW)), cTexWf = float(qMax(1, cTexW));
         const qreal dpr = devicePixelRatioF();
-        const bool upscaling = (target.width() * dpr > src.width() * 1.05) ||
-                               (target.height() * dpr > src.height() * 1.05);
+        const QSizeF orientedSrc = orientedSize(src.size());
+        const bool upscaling = (target.width() * dpr > orientedSrc.width() * 1.05) ||
+                               (target.height() * dpr > orientedSrc.height() * 1.05);
         const float sampleScale = f.format == Player::PixelFormat::I0AL ? (65535.0f / 1023.0f) : 1.0f;
         m_program->setUniformValue(m_locScaleY, wy / yTexWf, (wy - 0.5f) / yTexWf);
         m_program->setUniformValue(m_locScaleC, wc / cTexWf, (wc - 0.5f) / cTexWf);
@@ -658,7 +666,8 @@ void VideoWidget::paintSubtitles(QPainter &p) const
     if (text.isEmpty())
         return;
     const QSize frame = m_player->videoSize();
-    const QRectF target = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+    const QRectF rawTarget = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+    const QRectF target = rawTarget.intersected(QRectF(rect()));
     if (target.width() < 40 || target.height() < 40)
         return;
 
@@ -777,13 +786,14 @@ void VideoWidget::paintAudio(QPainter &p)
     if (!m_art.isNull()) {
         const qreal dpr = devicePixelRatioF();
         const QSize targetPx(qRound(side * dpr), qRound(side * dpr));
-        if (m_artScaled.isNull() || m_artScaledPx != targetPx) {
+        if (m_artScaled.isNull() || m_artScaledPx != targetPx || !qFuzzyCompare(m_artScaledDpr, dpr)) {
             QPixmap scaled = m_art.scaled(targetPx, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
             scaled = scaled.copy((scaled.width() - targetPx.width()) / 2, (scaled.height() - targetPx.height()) / 2,
                                  targetPx.width(), targetPx.height());
             scaled.setDevicePixelRatio(dpr);
             m_artScaled = scaled;
             m_artScaledPx = targetPx;
+            m_artScaledDpr = dpr;
         }
         p.save();
         p.setClipPath(clip);
@@ -978,6 +988,13 @@ void VideoWidget::updateSpectrumTimer()
     const bool wantAnim = keepCapture && m_player->isPlaying();
     m_spectrum->setActive(keepCapture);
     m_spectrum->setPlaying(wantAnim);
+    if (!keepCapture &&
+        (!m_player->hasMedia() || m_player->hasVideo() || locations::isVideo(m_player->location()))) {
+        // Switching to video/idle: immediately clear decaying bars and stop timer.
+        m_spectrumVisible = false;
+        m_spectrumTimer->stop();
+        return;
+    }
     if (wantAnim) {
         m_spectrumVisible = true;
         if (!m_spectrumTimer->isActive()) {

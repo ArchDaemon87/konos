@@ -269,7 +269,6 @@ void MainWindow::buildUi()
             m_shuffleHistory.clear();
             playIndex(at);
             showPlayer();
-            updateQueueViews();
         });
         connect(lv, &LibraryView::playNextRequested, this, [this, lv](const QStringList &items) {
             emit lv->queueInsertRequested(items, m_index + 1); // at the end when nothing follows
@@ -279,11 +278,13 @@ void MainWindow::buildUi()
             if (i < 0 || i >= m_queue.size())
                 return;
             m_queue.removeAt(i);
+            m_shuffleHistory.clear();
             if (i < m_index)
                 --m_index;
             else if (i == m_index) {
                 if (m_queue.isEmpty()) {
                     m_index = -1;
+                    m_current.clear();
                     m_player->stop();
                 } else {
                     playIndex(qMin(i, int(m_queue.size()) - 1));
@@ -295,7 +296,9 @@ void MainWindow::buildUi()
         connect(lv, &LibraryView::queueClearRequested, this, [this] {
             savePosition();
             m_queue.clear();
+            m_shuffleHistory.clear();
             m_index = -1;
+            m_current.clear();
             m_player->stop();
             updateQueueViews();
         });
@@ -318,13 +321,19 @@ void MainWindow::buildUi()
             if (rows.isEmpty())
                 return;
             QList<int> order;
+            order.reserve(n);
+            const int insertAt = qBound(0, at, n);
+            int rowCursor = 0;
             for (int i = 0; i <= n; ++i) {
-                if (i == qBound(0, at, n))
+                if (i == insertAt)
                     order << rows;
-                if (i < n && !rows.contains(i))
+                while (rowCursor < rows.size() && rows[rowCursor] < i)
+                    ++rowCursor;
+                if (i < n && (rowCursor >= rows.size() || rows[rowCursor] != i))
                     order << i;
             }
             QStringList moved;
+            moved.reserve(n);
             for (int i : order)
                 moved << m_queue.at(i);
             if (moved == m_queue)
@@ -353,6 +362,7 @@ void MainWindow::buildUi()
                 const int next = qMin(m_index, int(m_queue.size()) - 1);
                 if (next < 0) {
                     m_index = -1;
+                    m_current.clear();
                     m_player->stop();
                 } else {
                     playIndex(next);
@@ -438,6 +448,7 @@ void MainWindow::buildUi()
     connect(m_library, &LibraryView::sectionShown, this, [this](Section s) {
         m_nav->setCurrent(s);
         m_nav->setMusicView(s == Section::Music ? m_library->musicView() : QString());
+        m_nav->setVideoView(s == Section::Videos ? m_library->videoView() : QString());
     });
 
     connect(m_controls, &ControlBar::previousClicked, this, &MainWindow::previous);
@@ -594,8 +605,10 @@ void MainWindow::createActions()
         m_toast->show(tr("Bookmark added"), {}, {}, 1500);
     });
     key("escape", [this] {
-        for (Overlay *overlay : findChildren<Overlay *>()) {
-            if (overlay->isVisible()) {
+        // Walk direct children in reverse stacking (Z) order so the topmost overlay closes first.
+        const QObjectList &kids = children();
+        for (auto it = kids.crbegin(); it != kids.crend(); ++it) {
+            if (auto *overlay = qobject_cast<Overlay *>(*it); overlay && overlay->isVisible()) {
                 overlay->dismiss();
                 return;
             }

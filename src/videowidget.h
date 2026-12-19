@@ -97,6 +97,7 @@ private:
     QPixmap m_art;
     mutable QPixmap m_artScaled;
     mutable QSize m_artScaledPx;
+    mutable qreal m_artScaledDpr = 0;
     mutable QPixmap m_vinylCache;
     mutable int m_vinylCacheRadius = 0;
     mutable qreal m_vinylCacheDpr = 0;

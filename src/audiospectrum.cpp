@@ -190,11 +190,21 @@ struct AudioSpectrum::Capture {
     pa_threaded_mainloop *ml = nullptr;
     pa_context *ctx = nullptr;
     pa_stream *stream = nullptr;
+    pa_operation *queryOp = nullptr;
     uint32_t monitoredIdx = PA_INVALID_INDEX;
     bool usingFallback = false;
     uint32_t foundIdx = PA_INVALID_INDEX;
     bool foundUncorked = false;
     QByteArray pidStr;
+
+    void cancelQuery()
+    {
+        if (queryOp) {
+            pa_operation_cancel(queryOp);
+            pa_operation_unref(queryOp);
+            queryOp = nullptr;
+        }
+    }
 
     void closeStream()
     {
@@ -293,6 +303,10 @@ struct AudioSpectrum::Capture {
         if (eol < 0)
             return;
         if (eol > 0) {
+            if (cap->queryOp) {
+                pa_operation_unref(cap->queryOp);
+                cap->queryOp = nullptr;
+            }
             if (cap->foundIdx != PA_INVALID_INDEX)
                 cap->openStream(cap->foundIdx);
             else if (!cap->stream)
@@ -315,10 +329,10 @@ struct AudioSpectrum::Capture {
     {
         if (!ctx || pa_context_get_state(ctx) != PA_CONTEXT_READY)
             return;
+        cancelQuery();
         foundIdx = PA_INVALID_INDEX;
         foundUncorked = false;
-        if (pa_operation *op = pa_context_get_sink_input_info_list(ctx, onSinkInputInfo, this))
-            pa_operation_unref(op);
+        queryOp = pa_context_get_sink_input_info_list(ctx, onSinkInputInfo, this);
     }
 
     static void onSubscribe(pa_context *, pa_subscription_event_type_t t, uint32_t idx, void *userdata)
@@ -333,17 +347,31 @@ struct AudioSpectrum::Capture {
             } else if (kind == PA_SUBSCRIPTION_EVENT_NEW || kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
                 cap->querySinkInputs();
             }
+        } else if (facility == PA_SUBSCRIPTION_EVENT_SERVER && cap->usingFallback) {
+            // Default sink may have changed: re-resolve @DEFAULT_MONITOR@.
+            cap->closeStream();
+            cap->openStream(PA_INVALID_INDEX);
         }
     }
 
     static void onContextState(pa_context *c, void *userdata)
     {
         auto *cap = static_cast<Capture *>(userdata);
-        if (pa_context_get_state(c) == PA_CONTEXT_READY) {
+        const pa_context_state_t st = pa_context_get_state(c);
+        if (st == PA_CONTEXT_READY) {
             pa_context_set_subscribe_callback(c, onSubscribe, cap);
-            if (pa_operation *op = pa_context_subscribe(c, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr))
+            if (pa_operation *op = pa_context_subscribe(
+                    c, pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK_INPUT | PA_SUBSCRIPTION_MASK_SERVER),
+                    nullptr, nullptr))
                 pa_operation_unref(op);
             cap->querySinkInputs();
+        } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
+            QMetaObject::invokeMethod(cap->owner, [owner = cap->owner] {
+                if (!owner->m_active)
+                    return;
+                owner->stopCapture();
+                owner->m_reconnectTimer.start(600);
+            }, Qt::QueuedConnection);
         }
     }
 };
@@ -370,10 +398,17 @@ AudioSpectrum::AudioSpectrum(QObject *parent)
       m_peakVel(kBandCount, 0.0f),
       m_wave(kWavePoints, 0.0f)
 {
+    m_clock.start();
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, [this] {
+        if (m_active && !m_capture)
+            startCapture();
+    });
 }
 
 AudioSpectrum::~AudioSpectrum()
 {
+    m_reconnectTimer.stop();
     stopCapture();
 }
 
@@ -382,6 +417,7 @@ void AudioSpectrum::setActive(bool active)
     if (m_active == active)
         return;
     m_active = active;
+    m_reconnectTimer.stop();
     if (active)
         startCapture();
     else
@@ -409,9 +445,11 @@ void AudioSpectrum::startCapture()
         return;
     }
     pa_context_set_state_callback(cap->ctx, Capture::onContextState, cap);
-    if (pa_context_connect(cap->ctx, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0 ||
-        pa_threaded_mainloop_start(cap->ml) < 0) {
+    const bool connected = pa_context_connect(cap->ctx, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) >= 0;
+    if (!connected || pa_threaded_mainloop_start(cap->ml) < 0) {
         pa_context_set_state_callback(cap->ctx, nullptr, nullptr);
+        if (connected)
+            pa_context_disconnect(cap->ctx);
         pa_context_unref(cap->ctx);
         pa_threaded_mainloop_free(cap->ml);
         delete cap;
@@ -429,6 +467,7 @@ void AudioSpectrum::stopCapture()
     Capture *cap = m_capture;
     m_capture = nullptr;
     pa_threaded_mainloop_lock(cap->ml);
+    cap->cancelQuery();
     cap->closeStream();
     if (cap->ctx) {
         pa_context_set_subscribe_callback(cap->ctx, nullptr, nullptr);
@@ -447,7 +486,7 @@ void AudioSpectrum::stopCapture()
         m_ring.fill(0.0f);
         m_ringPos = 0;
     }
-    m_lastAudioMs.store(0, std::memory_order_relaxed);
+    m_lastAudioMs.store(-1000, std::memory_order_relaxed);
 }
 
 void AudioSpectrum::pushSamples(const float *samples, int count)
@@ -465,7 +504,7 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
             std::memcpy(m_ring.data(), samples + first, size_t(count - first) * sizeof(float));
         m_ringPos = (m_ringPos + count) % kFftSize;
     }
-    m_lastAudioMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
+    m_lastAudioMs.store(m_clock.elapsed(), std::memory_order_relaxed);
 }
 
 QVector<float> AudioSpectrum::computeBands(const float *samples, int count, int sampleRate, int bandCount)
@@ -483,7 +522,7 @@ bool AudioSpectrum::step(float dt)
     std::array<float, kBandCount> target{};
     std::array<float, kWavePoints> waveTarget{};
 
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = m_clock.elapsed();
     const bool fresh = m_active && m_playing && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
     if (fresh) {
         std::array<float, kFftSize> linear{};

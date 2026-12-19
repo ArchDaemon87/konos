@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QQueue>
 #include <QVector>
+#include <atomic>
 
 // Loudness outline of an audio (or video) file for the seek bar and the
 // subtitle timeline. Decodes the audio stream directly with libavformat and
@@ -21,7 +22,7 @@ public:
     QVector<float> detail(const QString &path);
 
     // Synchronous 10 ms loudness peak extraction via libavcodec (exposed for tests).
-    static QVector<float> decodeBuckets(const QString &path);
+    static QVector<float> decodeBuckets(const QString &path, const std::atomic<bool> *cancel = nullptr);
 
     static constexpr int kBins = 1000;
     static constexpr int kDetailRate = 20;
@@ -36,6 +37,7 @@ private:
     void finish(const QString &path, const QVector<float> &buckets);
 
     bool m_running = false;
+    std::atomic<bool> m_cancel{false};
     QString m_current;
     QQueue<QString> m_queue;
     QCache<QString, QVector<float>> m_memory;

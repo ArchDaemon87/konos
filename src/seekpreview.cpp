@@ -116,6 +116,8 @@ struct SeekPreviewer::Worker : public QThread {
         if (!openDecoder(path))
             return {};
         AVStream *st = fmt->streams[videoStream];
+        if (st->time_base.num <= 0 || st->time_base.den <= 0)
+            return {};
         const int64_t baseTs = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
         const int64_t targetTs = baseTs + av_rescale_q(timeMs, AVRational{1, 1000}, st->time_base);
         av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
@@ -123,13 +125,20 @@ struct SeekPreviewer::Worker : public QThread {
 
         // Decode the first keyframe/frame at or near the seek point.
         bool gotFrame = false;
-        int packetsRead = 0;
-        while (!gotFrame && packetsRead < 120 && av_read_frame(fmt, pkt) >= 0) {
+        int videoPackets = 0;
+        int totalPackets = 0;
+        while (!gotFrame && videoPackets < 120 && totalPackets < 1200 && av_read_frame(fmt, pkt) >= 0) {
+            ++totalPackets;
             if (pkt->stream_index == videoStream) {
-                ++packetsRead;
-                if (avcodec_send_packet(ctx, pkt) == 0) {
+                ++videoPackets;
+                const int sent = avcodec_send_packet(ctx, pkt);
+                if (sent == 0 || sent == AVERROR(EAGAIN)) {
                     if (avcodec_receive_frame(ctx, frame) == 0)
                         gotFrame = true;
+                    else if (sent == AVERROR(EAGAIN)) {
+                        if (avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frame) == 0)
+                            gotFrame = true;
+                    }
                 }
             }
             av_packet_unref(pkt);
@@ -144,7 +153,7 @@ struct SeekPreviewer::Worker : public QThread {
         if (!sws || swsSrcW != frame->width || swsSrcH != frame->height || swsSrcFmt != frame->format ||
             swsDstSize != size) {
             sws = sws_getCachedContext(sws, frame->width, frame->height, AVPixelFormat(frame->format),
-                                       size.width(), size.height(), AV_PIX_FMT_BGRA, SWS_BILINEAR,
+                                       size.width(), size.height(), AV_PIX_FMT_RGB32, SWS_BILINEAR,
                                        nullptr, nullptr, nullptr);
             swsSrcW = frame->width;
             swsSrcH = frame->height;
@@ -153,7 +162,17 @@ struct SeekPreviewer::Worker : public QThread {
         }
         QImage img;
         if (sws) {
-            img = QImage(size, QImage::Format_ARGB32);
+            const int cs = frame->colorspace == AVCOL_SPC_BT709        ? SWS_CS_ITU709
+                           : (frame->colorspace == AVCOL_SPC_BT2020_NCL || frame->colorspace == AVCOL_SPC_BT2020_CL)
+                               ? SWS_CS_BT2020
+                           : (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG)
+                               ? SWS_CS_ITU601
+                           : (frame->width >= 1280 || frame->height >= 720) ? SWS_CS_ITU709
+                                                                            : SWS_CS_ITU601;
+            const int srcRange = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+            sws_setColorspaceDetails(sws, sws_getCoefficients(cs), srcRange, sws_getCoefficients(SWS_CS_ITU709), 1, 0,
+                                     1 << 16, 1 << 16);
+            img = QImage(size, QImage::Format_RGB32);
             uint8_t *dstData[4] = {img.bits(), nullptr, nullptr, nullptr};
             int dstLinesize[4] = {int(img.bytesPerLine()), 0, 0, 0};
             sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
@@ -193,8 +212,8 @@ struct SeekPreviewer::Worker : public QThread {
                 continue;
             const QImage img = decodeAt(path, timeMs, size);
             if (!img.isNull()) {
-                QMetaObject::invokeMethod(owner, [owner = this->owner, path, timeMs, img] {
-                    if (owner->m_cacheFor != path)
+                QMetaObject::invokeMethod(owner, [owner = this->owner, path, size, timeMs, img] {
+                    if (owner->m_cacheFor != path || owner->m_cacheSize != size)
                         return;
                     const qsizetype kb = qMax<qsizetype>(1, img.sizeInBytes() / 1024);
                     owner->m_cache.insert(timeMs, new QImage(img), int(kb));
@@ -261,16 +280,17 @@ void SeekPreviewer::request(const QString &location, qint64 timeMs, const QSize 
     const QUrl url(location);
     const QString path = url.isLocalFile() ? url.toLocalFile() : location;
     const qint64 key = bucket(qMax<qint64>(0, timeMs));
-    if (m_cacheFor != path) {
+    const int w = qMax(2, width & ~1);
+    const QSize size(w, qMax(2, int(qRound(double(w) * aspect.height() / aspect.width())) & ~1));
+    if (m_cacheFor != path || m_cacheSize != size) {
         m_cache.clear();
         m_cacheFor = path;
+        m_cacheSize = size;
     }
     if (QImage *hit = m_cache.object(key)) {
         emit frameReady(key, *hit);
         return;
     }
-    const int w = qMax(2, width & ~1);
-    const QSize size(w, qMax(2, int(qRound(double(w) * aspect.height() / aspect.width())) & ~1));
     ensureWorker();
     {
         QMutexLocker lock(&m_worker->mutex);

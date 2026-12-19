@@ -9,6 +9,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
+#include <atomic>
 
 #include "locations.h"
 
@@ -218,7 +219,7 @@ private:
     QSet<QString> m_pending;
     QSet<QString> m_failed;
     QSet<QString> m_loading; // being read on a worker thread
-    quint64 m_epoch = 0;     // bumped by clearCache(): older loads are dropped
+    std::atomic<quint64> m_epoch{0}; // bumped by clearCache(): older loads are dropped
     QHash<QString, quint64> m_pathEpoch; // per-path epoch bumped by forget(path)
     int m_running = 0;
 };

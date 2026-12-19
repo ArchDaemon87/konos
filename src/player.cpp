@@ -28,20 +28,23 @@ Player::FrameBuffer::~FrameBuffer()
         ::operator delete(data, std::align_val_t{32});
 }
 
-void Player::FrameBuffer::allocate(size_t n)
+bool Player::FrameBuffer::allocate(size_t n)
 {
     if (data && bytes == n)
-        return;
+        return true;
     if (data) {
         ::operator delete(data, std::align_val_t{32});
         data = nullptr;
         bytes = 0;
     }
     if (n > 0) {
-        data = static_cast<uchar *>(::operator new(n, std::align_val_t{32}));
+        data = static_cast<uchar *>(::operator new(n, std::align_val_t{32}, std::nothrow));
+        if (!data)
+            return false;
         std::memset(data, 0, n);
         bytes = n;
     }
+    return true;
 }
 #include <vlc/libvlc_dialog.h>
 
@@ -152,6 +155,11 @@ Player::Player(QObject *parent) : QObject(parent)
             emit frameReady();
         }
     });
+
+    m_restartTimer.setSingleShot(true);
+    connect(&m_restartTimer, &QTimer::timeout, this, &Player::restart);
+    m_overlayCheckTimer.setSingleShot(true);
+    connect(&m_overlayCheckTimer, &QTimer::timeout, this, &Player::checkOverlayDecoding);
 
     createInstance();
 }
@@ -293,6 +301,8 @@ void Player::createInstance()
 
 void Player::destroyInstance()
 {
+    m_restartTimer.stop();
+    m_overlayCheckTimer.stop();
     m_eventGen.fetch_add(1, std::memory_order_release);
     bool hadRenderer = false;
     if (m_renderer) { // it belongs to this instance
@@ -326,15 +336,22 @@ void Player::destroyInstance()
 void Player::reinitialize()
 {
     const QString location = m_location;
-    const qint64 at = time();
+    const bool wasActive = m_state == Playing || m_state == Opening || m_state == Buffering || m_state == Paused;
+    const bool disc = isDisc();
+    const bool videoDisc = disc && !location.startsWith(QLatin1String("cdda://"));
+    const qint64 at = videoDisc ? 0 : time();
     const bool paused = m_state == Paused;
     const int savedAudio = audioTrack();
     const int savedSub = subtitleTrack();
+    const int savedTitle = (disc && !m_inMenu) ? currentTitle() : -1;
+    const int savedChapter = (disc && !m_inMenu) ? currentChapter() : -1;
     destroyInstance();
     createInstance();
-    if (!location.isEmpty()) {
+    if (wasActive && !location.isEmpty()) {
         m_pendingAudioTrack = savedAudio;
         m_pendingSubTrack = savedSub;
+        m_pendingTitle = savedTitle;
+        m_pendingChapter = savedChapter;
         open(location, at, paused);
     }
 }
@@ -418,6 +435,19 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
         if (event->u.media_player_es_changed.i_type == libvlc_track_video)
             self->m_videoEs.store(event->u.media_player_es_changed.i_id);
         break;
+    case libvlc_MediaPlayerEncounteredError: {
+        // libvlc_errmsg() is thread-local: capture it on the libVLC callback thread.
+        const char *rawErr = libvlc_errmsg();
+        const QString errMsg = rawErr ? QString::fromUtf8(rawErr) : QString();
+        QMetaObject::invokeMethod(self, [self, gen, errMsg] {
+            if (gen != self->m_eventGen.load(std::memory_order_acquire))
+                return;
+            self->setInMenu(false);
+            self->setState(Error);
+            emit self->errorOccurred(errMsg.isEmpty() ? tr("Couldn't open “%1”.").arg(self->title()) : errMsg);
+        }, Qt::QueuedConnection);
+        return;
+    }
     default:
         break;
     }
@@ -640,6 +670,8 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     }
 
     const bool newItem = location != m_location;
+    m_restartTimer.stop();
+    m_overlayCheckTimer.stop();
     if (startPaused)
         libvlc_media_player_stop(m_mp);
     m_eventGen.fetch_add(1, std::memory_order_release);
@@ -672,7 +704,6 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         libvlc_media_release(m_media);
     }
     m_media = nextMedia;
-    setVmemMedia(m_media);
     for (const QString &o : m_mediaOptions.value(location))
         libvlc_media_add_option(m_media, o.toUtf8().constData());
 
@@ -719,6 +750,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     }
 
     attachMediaEvents(m_media);
+    setVmemMedia(m_media);
     libvlc_media_player_set_media(m_mp, m_media);
     applyAll();
     // Optical video discs get their display name from udev and their tracks from
@@ -852,7 +884,7 @@ void Player::checkOverlayDecoding()
     }
     // Reopen in place with software decoding (bitmap subs or styled ASS).
     m_forceSoftware = true;
-    QTimer::singleShot(0, this, &Player::restart);
+    m_restartTimer.start(0);
 }
 
 QString Player::subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qint64 delayMs, float durationFactor)
@@ -902,7 +934,8 @@ void Player::restart()
     if (m_location.isEmpty() || !m_mp)
         return;
     const bool disc = isDisc();
-    const qint64 at = disc ? 0 : time();
+    const bool videoDisc = disc && !m_location.startsWith(QLatin1String("cdda://"));
+    const qint64 at = videoDisc ? 0 : time();
     m_pendingAudioTrack = audioTrack();
     m_pendingSubTrack = subtitleTrack();
     m_pendingTitle = (disc && !m_inMenu) ? currentTitle() : -1;
@@ -950,6 +983,8 @@ void Player::stop()
 {
     if (!m_mp)
         return;
+    m_restartTimer.stop();
+    m_overlayCheckTimer.stop();
     m_deferredPlay = false;
     m_nativeSubTrack = -1;
     m_nativeSubKey.clear();
@@ -1419,7 +1454,7 @@ bool Player::addSubtitleFile(const QString &path)
     if (libvlc_media_player_add_slave(m_mp, libvlc_media_slave_type_subtitle, uri.toUtf8().constData(), true) != 0)
         return false;
     m_slaves << uri;
-    QTimer::singleShot(100, this, &Player::checkOverlayDecoding);
+    m_overlayCheckTimer.start(100);
     return true;
 }
 
@@ -1826,8 +1861,8 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
             libvlc_media_tracks_release(tracks, n);
         libvlc_media_release(media);
     }
-    w = qMax(2u, (w + 1) & ~1u);
-    h = qMax(2u, (h + 1) & ~1u);
+    w = qBound(2u, (w + 1u) & ~1u, 16384u);
+    h = qBound(2u, (h + 1u) & ~1u, 16384u);
     if (!dw || !dh) {
         dw = w;
         dh = h;
@@ -1838,16 +1873,11 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
     const PlaneLayout layout = computePlaneLayout(pixFmt, w, h);
     {
         QMutexLocker lock(&self->m_frameMutex);
-        self->m_pixelFormat = pixFmt;
-        self->m_width = w;
-        self->m_height = h;
-        self->m_displayWidth = dw;
-        self->m_displayHeight = dh;
-        self->m_pitchY = layout.pitchY;
-        self->m_pitchC = layout.pitchC;
+        std::shared_ptr<FrameBuffer> nextSlots[kFrameSlots];
         for (int i = 0; i < kFrameSlots; ++i) {
             auto buf = std::make_shared<FrameBuffer>();
-            buf->allocate(layout.totalBytes);
+            if (!buf->allocate(layout.totalBytes))
+                return 0;
             buf->format = pixFmt;
             buf->width = w;
             buf->height = h;
@@ -1856,7 +1886,17 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
             buf->pitchY = layout.pitchY;
             buf->pitchC = layout.pitchC;
             buf->bt709 = h >= 720;
-            self->m_slots[i] = std::move(buf);
+            nextSlots[i] = std::move(buf);
+        }
+        self->m_pixelFormat = pixFmt;
+        self->m_width = w;
+        self->m_height = h;
+        self->m_displayWidth = dw;
+        self->m_displayHeight = dh;
+        self->m_pitchY = layout.pitchY;
+        self->m_pitchC = layout.pitchC;
+        for (int i = 0; i < kFrameSlots; ++i) {
+            self->m_slots[i] = std::move(nextSlots[i]);
             self->m_slotLocked[i] = false;
         }
         self->m_frontFrame.reset();

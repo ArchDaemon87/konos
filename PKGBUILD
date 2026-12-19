@@ -15,6 +15,7 @@ depends=(
   'ffmpeg'
   'libvlc'
   'libpulse'
+  'sqlite'
   'taglib'
   'hicolor-icon-theme'
   'xdg-desktop-portal'

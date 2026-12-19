@@ -1,4 +1,5 @@
 #include "collation.h"
+#include "database.h"
 #include "datafile.h"
 #include "library.h"
 #include "disc.h"
@@ -66,48 +67,56 @@ Library::Library()
     m_saveTimer.setInterval(800);
     connect(&m_saveTimer, &QTimer::timeout, this, &Library::save);
     if (QCoreApplication::instance()) {
-        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
-            if (m_saveTimer.isActive()) {
-                m_saveTimer.stop();
-                save();
-            }
-        });
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &Library::flush);
     }
     load();
     // Once Konos is up: forget positions of files that were deleted.
     QTimer::singleShot(10000, this, &Library::pruneMissing);
 }
 
+void Library::flush()
+{
+    if (m_saveTimer.isActive())
+        m_saveTimer.stop();
+    if (m_dirty != DirtyNone)
+        save();
+}
+
+void Library::reloadFromStorage()
+{
+    m_saveTimer.stop();
+    load();
+}
+
 void Library::pruneMissing()
 {
     int removed = 0;
     for (auto it = m_positions.begin(); it != m_positions.end();) {
-        const QString &loc = it.key();
+        const QString loc = it.key();
         // Only local files whose folder is still there: a file on a drive
         // that isn't plugged in right now keeps its position.
         const QFileInfo fi(loc);
         if (!isUrl(loc) && fi.isAbsolute() && !Disc::isDiscLocation(loc) && QFileInfo(fi.absolutePath()).isDir() &&
             !fi.exists()) {
             it = m_positions.erase(it);
+            m_dirtyPositions.insert(loc);
             ++removed;
         } else {
             ++it;
         }
     }
     if (removed)
-        scheduleSave();
+        markDirty(DirtyPositions);
 }
 
-static QString dataFile()
+static QString legacyDataFile()
 {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    return dir + "/library.json";
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/library.json");
 }
 
-void Library::load()
+void Library::loadLegacyJson(const QString &path)
 {
-    const QJsonObject root = DataFile::readJson(dataFile());
+    const QJsonObject root = DataFile::readJson(path);
     for (const auto &v : root.value("recent").toArray())
         m_recent << v.toString();
     const QJsonObject pos = root.value("positions").toObject();
@@ -157,65 +166,334 @@ void Library::load()
         m_folderVisits.insert(it.key(), it.value().toInt());
 }
 
-void Library::scheduleSave(int delayMs)
+void Library::load()
 {
+    m_recent.clear();
+    m_positions.clear();
+    m_playlists.clear();
+    m_playlistOrder.clear();
+    m_streams.clear();
+    m_channelLists.clear();
+    m_names.clear();
+    m_podcasts.clear();
+    m_pins.clear();
+    m_favorites.clear();
+    m_meta.clear();
+    m_folderVisits.clear();
+    m_dirty = DirtyNone;
+    m_dirtyPositions.clear();
+    m_dirtyMeta.clear();
+    m_dirtyFolders.clear();
+    m_positionsReset = false;
+    m_metaReset = false;
+    m_foldersReset = false;
+
+    Database &db = database();
+    if (!db.ensureOpen())
+        return;
+
+    if (db.flag(QStringLiteral("migrated_library")) != QLatin1String("1")) {
+        const QString legacy = legacyDataFile();
+        if (QFile::exists(legacy)) {
+            loadLegacyJson(legacy);
+            m_dirty = DirtyAll;
+            m_positionsReset = true;
+            m_metaReset = true;
+            m_foldersReset = true;
+            save();
+            db.setFlag(QStringLiteral("migrated_library"), QStringLiteral("1"));
+            return;
+        }
+        db.setFlag(QStringLiteral("migrated_library"), QStringLiteral("1"));
+    }
+
+    {
+        Database::Statement st(db, "SELECT location FROM recent ORDER BY ord;");
+        while (st.stepRow())
+            m_recent << st.text(0);
+    }
+    {
+        Database::Statement st(db, "SELECT location, time_ms, length_ms FROM positions;");
+        while (st.stepRow())
+            m_positions.insert(st.text(0), {st.int64(1), st.int64(2)});
+    }
+    {
+        Database::Statement st(db, "SELECT name FROM playlists ORDER BY ord;");
+        while (st.stepRow()) {
+            const QString name = st.text(0);
+            m_playlistOrder << name;
+            m_playlists.insert(name, {});
+        }
+    }
+    {
+        Database::Statement st(db, "SELECT playlist, location FROM playlist_items ORDER BY playlist, ord;");
+        while (st.stepRow()) {
+            const QString pl = st.text(0);
+            if (m_playlists.contains(pl))
+                m_playlists[pl] << st.text(1);
+        }
+    }
+    {
+        Database::Statement st(db, "SELECT kind, url FROM saved_urls ORDER BY kind, ord;");
+        while (st.stepRow()) {
+            const QString kind = st.text(0);
+            const QString url = st.text(1);
+            if (kind == QLatin1String("stream"))
+                m_streams << url;
+            else if (kind == QLatin1String("channelList"))
+                m_channelLists << url;
+            else if (kind == QLatin1String("podcast"))
+                m_podcasts << url;
+        }
+    }
+    {
+        Database::Statement st(db, "SELECT url, title, detail FROM url_names;");
+        while (st.stepRow())
+            m_names.insert(st.text(0), {st.text(1), st.text(2)});
+    }
+    {
+        Database::Statement st(db, "SELECT kind, target, name, section FROM pins ORDER BY ord;");
+        while (st.stepRow())
+            m_pins << Pin{st.text(0), st.text(1), st.text(2), st.integer(3)};
+    }
+    {
+        Database::Statement st(db, "SELECT kind, target, name, detail, art FROM favorites ORDER BY ord;");
+        while (st.stepRow())
+            m_favorites << Favorite{st.text(0), st.text(1), st.text(2), st.text(3), st.text(4)};
+    }
+    {
+        Database::Statement st(db, "SELECT location, title, artist, art FROM media_meta;");
+        while (st.stepRow())
+            m_meta.insert(st.text(0), {st.text(1), st.text(2), st.text(3)});
+    }
+    {
+        Database::Statement st(db, "SELECT path, count FROM folder_visits;");
+        while (st.stepRow())
+            m_folderVisits.insert(st.text(0), st.integer(1));
+    }
+}
+
+void Library::markDirty(unsigned flags, int delayMs)
+{
+    m_dirty |= flags;
     // If an earlier shorter save is already pending, keep it; otherwise arm delayMs.
     if (m_saveTimer.isActive() && m_saveTimer.remainingTime() <= delayMs)
         return;
     m_saveTimer.start(delayMs);
 }
 
-void Library::save() const
+void Library::save()
 {
-    QJsonObject root;
-    root.insert("recent", QJsonArray::fromStringList(m_recent));
-    QJsonObject pos;
-    for (auto it = m_positions.begin(); it != m_positions.end(); ++it)
-        pos.insert(it.key(), QJsonArray{double(it.value().first), double(it.value().second)});
-    root.insert("positions", pos);
-    QJsonArray playlists;
-    for (const QString &name : m_playlistOrder)
-        playlists.append(QJsonObject{{"name", name}, {"items", QJsonArray::fromStringList(m_playlists.value(name))}});
-    root.insert("playlists", playlists);
-    root.insert("streams", QJsonArray::fromStringList(m_streams));
-    root.insert("channelLists", QJsonArray::fromStringList(m_channelLists));
-    QJsonObject names;
-    for (auto it = m_names.begin(); it != m_names.end(); ++it) // only for what's still saved
-        if (m_streams.contains(it.key()) || m_channelLists.contains(it.key()) || m_podcasts.contains(it.key()))
-            names.insert(it.key(), QJsonArray{it->first, it->second});
-    root.insert("names", names);
-    root.insert("podcasts", QJsonArray::fromStringList(m_podcasts));
-    QJsonArray pins;
-    for (const Pin &p : m_pins)
-        pins.append(QJsonObject{{"kind", p.kind}, {"target", p.target}, {"name", p.name}, {"section", p.section}});
-    root.insert("pins", pins);
-    QJsonArray favorites;
-    for (const Favorite &f : m_favorites) {
-        QJsonObject o{{"kind", f.kind}, {"target", f.target}, {"name", f.name}};
-        if (!f.detail.isEmpty())
-            o.insert("detail", f.detail);
-        if (!f.art.isEmpty())
-            o.insert("art", f.art);
-        favorites.append(o);
+    if (m_dirty == DirtyNone)
+        return;
+    Database &db = database();
+    if (!db.ensureOpen())
+        return;
+    Database::Transaction tx(db);
+    if (!tx.active())
+        return;
+
+    if (m_dirty & DirtyRecent) {
+        db.exec("DELETE FROM recent;");
+        Database::Statement ins(db, "INSERT OR REPLACE INTO recent(ord, location) VALUES(?1, ?2);");
+        for (int i = 0; i < m_recent.size(); ++i) {
+            ins.reset();
+            ins.bindInt(1, i);
+            ins.bindText(2, m_recent.at(i));
+            ins.stepDone();
+        }
     }
-    root.insert("favorites", favorites);
-    QJsonObject meta;
-    for (auto it = m_meta.begin(); it != m_meta.end(); ++it) {
-        QJsonObject o;
-        if (!it->title.isEmpty())
-            o.insert("title", it->title);
-        if (!it->artist.isEmpty())
-            o.insert("artist", it->artist);
-        if (!it->art.isEmpty())
-            o.insert("art", it->art);
-        meta.insert(it.key(), o);
+
+    if (m_dirty & DirtyPositions) {
+        if (m_positionsReset) {
+            db.exec("DELETE FROM positions;");
+            Database::Statement ins(
+                db, "INSERT OR REPLACE INTO positions(location, time_ms, length_ms) VALUES(?1, ?2, ?3);");
+            for (auto it = m_positions.constBegin(); it != m_positions.constEnd(); ++it) {
+                ins.reset();
+                ins.bindText(1, it.key());
+                ins.bindInt64(2, it->first);
+                ins.bindInt64(3, it->second);
+                ins.stepDone();
+            }
+        } else {
+            Database::Statement ins(
+                db, "INSERT OR REPLACE INTO positions(location, time_ms, length_ms) VALUES(?1, ?2, ?3);");
+            Database::Statement del(db, "DELETE FROM positions WHERE location = ?1;");
+            for (const QString &loc : m_dirtyPositions) {
+                const auto it = m_positions.constFind(loc);
+                if (it != m_positions.constEnd()) {
+                    ins.reset();
+                    ins.bindText(1, loc);
+                    ins.bindInt64(2, it->first);
+                    ins.bindInt64(3, it->second);
+                    ins.stepDone();
+                } else {
+                    del.reset();
+                    del.bindText(1, loc);
+                    del.stepDone();
+                }
+            }
+        }
     }
-    root.insert("meta", meta);
-    QJsonObject visits;
-    for (auto it = m_folderVisits.begin(); it != m_folderVisits.end(); ++it)
-        visits.insert(it.key(), it.value());
-    root.insert("folderVisits", visits);
-    DataFile::write(dataFile(), QJsonDocument(root).toJson(QJsonDocument::Compact));
+
+    if (m_dirty & DirtyPlaylists) {
+        // ON DELETE CASCADE removes playlist_items automatically.
+        db.exec("DELETE FROM playlists;");
+        Database::Statement insPl(db, "INSERT INTO playlists(name, ord) VALUES(?1, ?2);");
+        Database::Statement insItem(
+            db, "INSERT INTO playlist_items(playlist, ord, location) VALUES(?1, ?2, ?3);");
+        for (int i = 0; i < m_playlistOrder.size(); ++i) {
+            const QString &name = m_playlistOrder.at(i);
+            insPl.reset();
+            insPl.bindText(1, name);
+            insPl.bindInt(2, i);
+            insPl.stepDone();
+            const QStringList items = m_playlists.value(name);
+            for (int j = 0; j < items.size(); ++j) {
+                insItem.reset();
+                insItem.bindText(1, name);
+                insItem.bindInt(2, j);
+                insItem.bindText(3, items.at(j));
+                insItem.stepDone();
+            }
+        }
+    }
+
+    if (m_dirty & DirtyStreams) {
+        db.exec("DELETE FROM saved_urls;");
+        db.exec("DELETE FROM url_names;");
+        Database::Statement insUrl(db, "INSERT INTO saved_urls(kind, ord, url) VALUES(?1, ?2, ?3);");
+        auto writeUrls = [&insUrl](const QString &kind, const QStringList &urls) {
+            for (int i = 0; i < urls.size(); ++i) {
+                insUrl.reset();
+                insUrl.bindText(1, kind);
+                insUrl.bindInt(2, i);
+                insUrl.bindText(3, urls.at(i));
+                insUrl.stepDone();
+            }
+        };
+        writeUrls(QStringLiteral("stream"), m_streams);
+        writeUrls(QStringLiteral("channelList"), m_channelLists);
+        writeUrls(QStringLiteral("podcast"), m_podcasts);
+
+        Database::Statement insName(db, "INSERT OR REPLACE INTO url_names(url, title, detail) VALUES(?1, ?2, ?3);");
+        for (auto it = m_names.constBegin(); it != m_names.constEnd(); ++it) {
+            if (m_streams.contains(it.key()) || m_channelLists.contains(it.key()) || m_podcasts.contains(it.key())) {
+                insName.reset();
+                insName.bindText(1, it.key());
+                insName.bindText(2, it->first);
+                insName.bindText(3, it->second);
+                insName.stepDone();
+            }
+        }
+    }
+
+    if (m_dirty & DirtyPins) {
+        db.exec("DELETE FROM pins;");
+        Database::Statement ins(db, "INSERT INTO pins(ord, kind, target, name, section) VALUES(?1, ?2, ?3, ?4, ?5);");
+        for (int i = 0; i < m_pins.size(); ++i) {
+            const Pin &p = m_pins.at(i);
+            ins.reset();
+            ins.bindInt(1, i);
+            ins.bindText(2, p.kind);
+            ins.bindText(3, p.target);
+            ins.bindText(4, p.name);
+            ins.bindInt(5, p.section);
+            ins.stepDone();
+        }
+    }
+
+    if (m_dirty & DirtyFavorites) {
+        db.exec("DELETE FROM favorites;");
+        Database::Statement ins(
+            db, "INSERT INTO favorites(ord, kind, target, name, detail, art) VALUES(?1, ?2, ?3, ?4, ?5, ?6);");
+        for (int i = 0; i < m_favorites.size(); ++i) {
+            const Favorite &f = m_favorites.at(i);
+            ins.reset();
+            ins.bindInt(1, i);
+            ins.bindText(2, f.kind);
+            ins.bindText(3, f.target);
+            ins.bindText(4, f.name);
+            ins.bindText(5, f.detail);
+            ins.bindText(6, f.art);
+            ins.stepDone();
+        }
+    }
+
+    if (m_dirty & DirtyMeta) {
+        if (m_metaReset) {
+            db.exec("DELETE FROM media_meta;");
+            Database::Statement ins(
+                db, "INSERT OR REPLACE INTO media_meta(location, title, artist, art) VALUES(?1, ?2, ?3, ?4);");
+            for (auto it = m_meta.constBegin(); it != m_meta.constEnd(); ++it) {
+                ins.reset();
+                ins.bindText(1, it.key());
+                ins.bindText(2, it->title);
+                ins.bindText(3, it->artist);
+                ins.bindText(4, it->art);
+                ins.stepDone();
+            }
+        } else {
+            Database::Statement ins(
+                db, "INSERT OR REPLACE INTO media_meta(location, title, artist, art) VALUES(?1, ?2, ?3, ?4);");
+            Database::Statement del(db, "DELETE FROM media_meta WHERE location = ?1;");
+            for (const QString &loc : m_dirtyMeta) {
+                const auto it = m_meta.constFind(loc);
+                if (it != m_meta.constEnd()) {
+                    ins.reset();
+                    ins.bindText(1, loc);
+                    ins.bindText(2, it->title);
+                    ins.bindText(3, it->artist);
+                    ins.bindText(4, it->art);
+                    ins.stepDone();
+                } else {
+                    del.reset();
+                    del.bindText(1, loc);
+                    del.stepDone();
+                }
+            }
+        }
+    }
+
+    if (m_dirty & DirtyFolders) {
+        if (m_foldersReset) {
+            db.exec("DELETE FROM folder_visits;");
+            Database::Statement ins(db, "INSERT OR REPLACE INTO folder_visits(path, count) VALUES(?1, ?2);");
+            for (auto it = m_folderVisits.constBegin(); it != m_folderVisits.constEnd(); ++it) {
+                ins.reset();
+                ins.bindText(1, it.key());
+                ins.bindInt(2, it.value());
+                ins.stepDone();
+            }
+        } else {
+            Database::Statement ins(db, "INSERT OR REPLACE INTO folder_visits(path, count) VALUES(?1, ?2);");
+            Database::Statement del(db, "DELETE FROM folder_visits WHERE path = ?1;");
+            for (const QString &dir : m_dirtyFolders) {
+                const auto it = m_folderVisits.constFind(dir);
+                if (it != m_folderVisits.constEnd()) {
+                    ins.reset();
+                    ins.bindText(1, dir);
+                    ins.bindInt(2, it.value());
+                    ins.stepDone();
+                } else {
+                    del.reset();
+                    del.bindText(1, dir);
+                    del.stepDone();
+                }
+            }
+        }
+    }
+
+    if (tx.commit()) {
+        m_dirty = DirtyNone;
+        m_dirtyPositions.clear();
+        m_dirtyMeta.clear();
+        m_dirtyFolders.clear();
+        m_positionsReset = false;
+        m_metaReset = false;
+        m_foldersReset = false;
+    }
 }
 
 QList<LibraryEntry> Library::listFolder(const QString &dir, int filter) const
@@ -333,7 +611,7 @@ void Library::addRecent(const QString &location)
         m_recent.removeLast();
     if (!isUrl(location) && QFileInfo(location).isFile())
         visitFolder(QFileInfo(location).absolutePath());
-    scheduleSave();
+    markDirty(DirtyRecent);
     emit recentChanged();
 }
 
@@ -345,13 +623,21 @@ void Library::setMeta(const QString &location, const Meta &meta)
     if (old.title == meta.title && old.artist == meta.artist && old.art == meta.art)
         return;
     m_meta.insert(location, meta);
+    m_dirtyMeta.insert(location);
     if (old.art != meta.art)
         Thumbnailer::instance().forget(location);
     // Only what's still in the history is worth keeping.
-    if (m_meta.size() > 200)
-        for (auto it = m_meta.begin(); it != m_meta.end();)
-            it = m_recent.contains(it.key()) ? std::next(it) : m_meta.erase(it);
-    scheduleSave();
+    if (m_meta.size() > 200) {
+        for (auto it = m_meta.begin(); it != m_meta.end();) {
+            if (m_recent.contains(it.key())) {
+                ++it;
+            } else {
+                it = m_meta.erase(it);
+                m_metaReset = true;
+            }
+        }
+    }
+    markDirty(DirtyMeta);
     emit recentChanged();
 }
 
@@ -359,8 +645,10 @@ void Library::visitFolder(const QString &dir)
 {
     if (!prefs().flag("privacy/history") || dir.isEmpty())
         return;
-    ++m_folderVisits[QDir::cleanPath(dir)];
-    scheduleSave();
+    const QString clean = QDir::cleanPath(dir);
+    ++m_folderVisits[clean];
+    m_dirtyFolders.insert(clean);
+    markDirty(DirtyFolders);
 }
 
 QStringList Library::frequentFolders(int count) const
@@ -381,7 +669,7 @@ QStringList Library::frequentFolders(int count) const
 void Library::removeRecent(const QString &location)
 {
     if (m_recent.removeAll(location) > 0) {
-        scheduleSave();
+        markDirty(DirtyRecent);
         emit recentChanged();
     }
 }
@@ -392,7 +680,7 @@ void Library::removeRecents(const QStringList &locations)
     for (const QString &loc : locations)
         any |= m_recent.removeAll(loc) > 0;
     if (any) {
-        scheduleSave();
+        markDirty(DirtyRecent);
         emit recentChanged();
     }
 }
@@ -402,7 +690,11 @@ void Library::clearRecent()
     m_recent.clear();
     m_meta.clear();
     m_folderVisits.clear();
-    scheduleSave();
+    m_metaReset = true;
+    m_dirtyMeta.clear();
+    m_foldersReset = true;
+    m_dirtyFolders.clear();
+    markDirty(DirtyRecent | DirtyMeta | DirtyFolders);
     emit recentChanged();
 }
 
@@ -422,7 +714,8 @@ void Library::forgetLocations(const QStringList &locations)
 
     auto matches = [&drop](const QString &p) { return drop.contains(p) || drop.contains(QDir::cleanPath(p)); };
 
-    bool any = false, recentDirty = false, posDirty = false, plDirty = false, pinsDirty = false, favDirty = false;
+    bool any = false, recentDirty = false, posDirty = false, metaDirty = false, plDirty = false, pinsDirty = false,
+         favDirty = false;
 
     for (auto it = m_recent.begin(); it != m_recent.end();) {
         if (matches(*it)) {
@@ -434,6 +727,7 @@ void Library::forgetLocations(const QStringList &locations)
     }
     for (auto it = m_positions.begin(); it != m_positions.end();) {
         if (matches(it.key())) {
+            m_dirtyPositions.insert(it.key());
             it = m_positions.erase(it);
             posDirty = any = true;
         } else {
@@ -442,8 +736,9 @@ void Library::forgetLocations(const QStringList &locations)
     }
     for (auto it = m_meta.begin(); it != m_meta.end();) {
         if (matches(it.key())) {
+            m_dirtyMeta.insert(it.key());
             it = m_meta.erase(it);
-            any = true;
+            metaDirty = any = true;
         } else {
             ++it;
         }
@@ -508,7 +803,20 @@ void Library::forgetLocations(const QStringList &locations)
 
     if (!any)
         return;
-    scheduleSave();
+    unsigned flags = DirtyNone;
+    if (recentDirty)
+        flags |= DirtyRecent;
+    if (posDirty)
+        flags |= DirtyPositions;
+    if (metaDirty)
+        flags |= DirtyMeta;
+    if (plDirty)
+        flags |= DirtyPlaylists;
+    if (pinsDirty)
+        flags |= DirtyPins;
+    if (favDirty)
+        flags |= DirtyFavorites;
+    markDirty(flags);
     if (recentDirty)
         emit recentChanged();
     if (posDirty)
@@ -541,7 +849,8 @@ void Library::setPosition(const QString &location, qint64 timeMs, qint64 lengthM
         it != m_positions.cend() && qAbs(it->first - timeMs) < 1000 && it->second == lengthMs)
         return;
     m_positions.insert(location, {timeMs, lengthMs});
-    scheduleSave(30000); // flushed immediately on quit; avoid rewriting library.json every 5 s
+    m_dirtyPositions.insert(location);
+    markDirty(DirtyPositions, 2000); // WAL row upsert; flushed immediately on quit
     emit positionsChanged();
 }
 
@@ -549,14 +858,17 @@ void Library::setWatched(const QString &location, bool watched)
 {
     const qint64 len = qMax<qint64>(1, m_positions.value(location).second);
     m_positions.insert(location, {watched ? len : 0, len});
-    scheduleSave();
+    m_dirtyPositions.insert(location);
+    markDirty(DirtyPositions);
     emit positionsChanged();
 }
 
 void Library::clearPositions()
 {
     m_positions.clear();
-    scheduleSave();
+    m_positionsReset = true;
+    m_dirtyPositions.clear();
+    markDirty(DirtyPositions);
     emit positionsChanged();
 }
 
@@ -573,7 +885,7 @@ QString Library::createPlaylist(const QString &name)
         unique = QString("%1 %2").arg(base).arg(i);
     m_playlists.insert(unique, {});
     m_playlistOrder << unique;
-    scheduleSave();
+    markDirty(DirtyPlaylists);
     emit playlistsChanged();
     return unique;
 }
@@ -585,13 +897,15 @@ void Library::renamePlaylist(const QString &from, const QString &to)
         return;
     m_playlists.insert(name, m_playlists.take(from));
     m_playlistOrder[m_playlistOrder.indexOf(from)] = name;
+    bool pinChanged = false;
     for (Pin &p : m_pins) // pinned playlists follow the new name
         if (p.kind == "playlist" && p.target == from) {
             p.target = name;
             p.name = name;
+            pinChanged = true;
             emit pinsChanged();
         }
-    scheduleSave();
+    markDirty(DirtyPlaylists | (pinChanged ? DirtyPins : DirtyNone));
     emit playlistsChanged();
 }
 
@@ -600,7 +914,7 @@ void Library::deletePlaylist(const QString &name)
     m_playlists.remove(name);
     m_playlistOrder.removeAll(name);
     unpin("playlist", name);
-    scheduleSave();
+    markDirty(DirtyPlaylists);
     emit playlistsChanged();
 }
 
@@ -609,7 +923,7 @@ void Library::addToPlaylist(const QString &name, const QStringList &items)
     if (!m_playlists.contains(name))
         return;
     m_playlists[name] << items;
-    scheduleSave();
+    markDirty(DirtyPlaylists);
     emit playlistsChanged();
 }
 
@@ -618,7 +932,7 @@ void Library::removeFromPlaylist(const QString &name, int index)
     if (!m_playlists.contains(name) || index < 0 || index >= m_playlists[name].size())
         return;
     m_playlists[name].removeAt(index);
-    scheduleSave();
+    markDirty(DirtyPlaylists);
     emit playlistsChanged();
 }
 
@@ -639,7 +953,7 @@ void Library::removeFromPlaylist(const QString &name, const QList<int> &indices)
         any = true;
     }
     if (any) {
-        scheduleSave();
+        markDirty(DirtyPlaylists);
         emit playlistsChanged();
     }
 }
@@ -650,7 +964,7 @@ void Library::addStream(const QString &url, const QString &name)
     m_streams.prepend(url);
     if (!name.isEmpty())
         m_names[url].first = name;
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 
@@ -660,14 +974,14 @@ void Library::addChannelList(const QString &url, const QString &name)
     m_channelLists.prepend(url);
     if (!name.isEmpty())
         m_names[url].first = name;
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 
 void Library::removeChannelList(const QString &url)
 {
     m_channelLists.removeAll(url);
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 
@@ -677,14 +991,14 @@ void Library::addPodcast(const QString &feedUrl, const QString &name)
         m_podcasts.append(feedUrl);
     if (!name.isEmpty())
         m_names[feedUrl].first = name;
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 
 void Library::removePodcast(const QString &feedUrl)
 {
     m_podcasts.removeAll(feedUrl);
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 
@@ -694,7 +1008,7 @@ void Library::setStreamInfo(const QString &url, const QString &name, const QStri
     if (m_names.value(url) == info)
         return;
     m_names.insert(url, info);
-    scheduleSave();
+    markDirty(DirtyStreams);
 }
 
 bool Library::isPinned(const QString &kind, const QString &target) const
@@ -707,7 +1021,7 @@ void Library::pin(const Pin &pin)
     if (m_pins.contains(pin))
         return;
     m_pins.append(pin);
-    scheduleSave();
+    markDirty(DirtyPins);
     emit pinsChanged();
 }
 
@@ -715,7 +1029,7 @@ void Library::unpin(const QString &kind, const QString &target)
 {
     if (m_pins.removeAll(Pin{kind, target, {}, 0}) == 0)
         return;
-    scheduleSave();
+    markDirty(DirtyPins);
     emit pinsChanged();
 }
 
@@ -724,7 +1038,7 @@ void Library::movePin(int from, int to)
     if (from < 0 || from >= m_pins.size() || to < 0 || to >= m_pins.size() || from == to)
         return;
     m_pins.move(from, to);
-    scheduleSave();
+    markDirty(DirtyPins);
     emit pinsChanged();
 }
 
@@ -738,7 +1052,7 @@ void Library::addFavorite(const Favorite &favorite)
     if (favorite.target.isEmpty() || m_favorites.contains(favorite))
         return;
     m_favorites.append(favorite);
-    scheduleSave();
+    markDirty(DirtyFavorites);
     emit favoritesChanged();
 }
 
@@ -746,14 +1060,14 @@ void Library::removeFavorite(const QString &kind, const QString &target)
 {
     if (m_favorites.removeAll(Favorite{kind, target, {}, {}, {}}) == 0)
         return;
-    scheduleSave();
+    markDirty(DirtyFavorites);
     emit favoritesChanged();
 }
 
 void Library::removeStream(const QString &url)
 {
     m_streams.removeAll(url);
-    scheduleSave();
+    markDirty(DirtyStreams);
     emit streamsChanged();
 }
 

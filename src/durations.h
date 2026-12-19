@@ -8,7 +8,7 @@
 
 // How long media files are (for "3 items · 48m" in the queue). Known lengths
 // come from the music index or playback; others are probed with TagLib (audio)
-// or libavformat (video) in the background and kept in AppData/durations.json.
+// or libavformat (video) in the background and kept in AppData/konos.db.
 class Durations : public QObject {
     Q_OBJECT
 public:
@@ -19,11 +19,15 @@ public:
     // Synchronous container/tag duration probe in ms, or -1 if unreadable.
     static qint64 probeDurationMs(const QString &path);
 
+    void flush();
+    void reloadFromStorage();
+
 signals:
     void ready(const QString &location);
 
 private:
     Durations();
+    void load();
     void pump();
     void save();
 
@@ -32,6 +36,7 @@ private:
         qint64 ms = 0;
     };
     QHash<QString, Entry> m_byPath; // path -> (mtime, ms); zero stat() calls on hot lookups
+    QSet<QString> m_dirtyPaths;
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
     int m_inFlight = 0;

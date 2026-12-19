@@ -124,6 +124,9 @@ public:
     void addFavorite(const Favorite &favorite);
     void removeFavorite(const QString &kind, const QString &target);
 
+    void flush();
+    void reloadFromStorage();
+
 signals:
     void recentChanged();
     void positionsChanged();
@@ -133,11 +136,25 @@ signals:
     void favoritesChanged();
 
 private:
+    enum DirtyFlag : unsigned {
+        DirtyNone      = 0,
+        DirtyRecent    = 1u << 0,
+        DirtyPositions = 1u << 1,
+        DirtyPlaylists = 1u << 2,
+        DirtyStreams   = 1u << 3,
+        DirtyPins      = 1u << 4,
+        DirtyFavorites = 1u << 5,
+        DirtyMeta      = 1u << 6,
+        DirtyFolders   = 1u << 7,
+        DirtyAll       = 0xFFu
+    };
+
     Library();
     void load();
+    void loadLegacyJson(const QString &path);
     void pruneMissing(); // positions of deleted files
-    void scheduleSave(int delayMs = 800);
-    void save() const;
+    void markDirty(unsigned flags, int delayMs = 800);
+    void save();
 
     QStringList m_recent;
     QHash<QString, QPair<qint64, qint64>> m_positions; // location -> (time, length)
@@ -151,6 +168,14 @@ private:
     QList<Favorite> m_favorites;
     QHash<QString, Meta> m_meta;
     QHash<QString, int> m_folderVisits;
+
+    unsigned m_dirty = DirtyNone;
+    QSet<QString> m_dirtyPositions;
+    QSet<QString> m_dirtyMeta;
+    QSet<QString> m_dirtyFolders;
+    bool m_positionsReset = false;
+    bool m_metaReset = false;
+    bool m_foldersReset = false;
     QTimer m_saveTimer;
 };
 

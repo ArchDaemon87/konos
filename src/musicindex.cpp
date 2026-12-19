@@ -1,3 +1,4 @@
+#include "database.h"
 #include "datafile.h"
 #include "musicindex.h"
 #include "library.h"
@@ -193,65 +194,164 @@ void MusicIndex::ensureScanned()
 
 void MusicIndex::load()
 {
-    const QJsonObject root = DataFile::readJson(indexFile());
-    // Version 1 didn't store years: keep showing it, but read every file again.
-    const bool stale = root.value("version").toInt() < 2;
+    m_tracks.clear();
     m_excluded.clear();
-    for (const QJsonValue &v : root.value("excluded").toArray()) {
-        const QString p = QDir::cleanPath(v.toString());
-        if (!p.isEmpty())
-            m_excluded.insert(p);
+
+    Database &db = database();
+    if (!db.ensureOpen())
+        return;
+
+    // One-time transparent migration from legacy music.json (original file kept untouched).
+    if (db.flag(QStringLiteral("migrated_music")) != QLatin1String("1")) {
+        const QString legacyPath = indexFile();
+        if (QFileInfo::exists(legacyPath)) {
+            const QJsonObject root = DataFile::readJson(legacyPath);
+            // Version 1 didn't store years: keep showing it, but read every file again.
+            const bool stale = root.value("version").toInt() < 2;
+            for (const QJsonValue &v : root.value("excluded").toArray()) {
+                const QString p = QDir::cleanPath(v.toString());
+                if (!p.isEmpty())
+                    m_excluded.insert(p);
+            }
+            const QJsonArray arr = root.value("tracks").toArray();
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                Track t;
+                t.path = o.value("p").toString();
+                t.title = o.value("t").toString();
+                t.artist = o.value("a").toString();
+                t.albumArtist = o.value("aa").toString();
+                t.album = o.value("al").toString();
+                t.genre = o.value("g").toString();
+                t.art = o.value("art").toString();
+                t.number = o.value("n").toInt();
+                t.year = o.value("y").toInt();
+                t.duration = qint64(o.value("d").toDouble());
+                t.mtime = stale ? -1 : qint64(o.value("m").toDouble());
+                if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
+                    m_tracks.insert(t.path, t);
+            }
+            save();
+        }
+        db.setFlag(QStringLiteral("migrated_music"), QStringLiteral("1"));
+        resolveAlbumArtists();
+        return;
     }
-    const QJsonArray arr = root.value("tracks").toArray();
-    for (const QJsonValue &v : arr) {
-        const QJsonObject o = v.toObject();
-        Track t;
-        t.path = o.value("p").toString();
-        t.title = o.value("t").toString();
-        t.artist = o.value("a").toString();
-        t.albumArtist = o.value("aa").toString();
-        t.album = o.value("al").toString();
-        t.genre = o.value("g").toString();
-        t.art = o.value("art").toString();
-        t.number = o.value("n").toInt();
-        t.year = o.value("y").toInt();
-        t.duration = qint64(o.value("d").toDouble());
-        t.mtime = stale ? -1 : qint64(o.value("m").toDouble());
-        if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
-            m_tracks.insert(t.path, t);
+
+    {
+        Database::Statement st(db, "SELECT path FROM music_excluded;");
+        while (st.stepRow()) {
+            const QString p = QDir::cleanPath(st.text(0));
+            if (!p.isEmpty())
+                m_excluded.insert(p);
+        }
+    }
+    {
+        Database::Statement st(
+            db, "SELECT path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime "
+                "FROM music_tracks;");
+        while (st.stepRow()) {
+            Track t;
+            t.path = st.text(0);
+            t.title = st.text(1);
+            t.artist = st.text(2);
+            t.albumArtist = st.text(3);
+            t.album = st.text(4);
+            t.genre = st.text(5);
+            t.art = st.text(6);
+            t.number = st.integer(7);
+            t.year = st.integer(8);
+            t.duration = st.int64(9);
+            t.mtime = st.int64(10);
+            if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
+                m_tracks.insert(t.path, t);
+        }
     }
     resolveAlbumArtists();
 }
 
 void MusicIndex::save() const
 {
-    QJsonArray arr;
-    for (const Track &t : m_tracks) {
-        QJsonObject o{{"p", t.path}, {"m", double(t.mtime)}};
-        auto put = [&o](const char *k, const QString &v) {
-            if (!v.isEmpty())
-                o.insert(k, v);
-        };
-        put("t", t.title);
-        put("a", t.artist);
-        put("aa", t.albumArtist);
-        put("al", t.album);
-        put("g", t.genre);
-        put("art", t.art);
-        if (t.number)
-            o.insert("n", t.number);
-        if (t.year)
-            o.insert("y", t.year);
-        if (t.duration)
-            o.insert("d", double(t.duration));
-        arr.append(o);
+    Database &db = database();
+    if (!db.ensureOpen())
+        return;
+    Database::Transaction tx(db);
+    if (!tx.active())
+        return;
+    db.exec("DELETE FROM music_tracks;");
+    db.exec("DELETE FROM music_excluded;");
+    {
+        Database::Statement ins(
+            db, "INSERT OR REPLACE INTO music_tracks "
+                "(path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
+        for (const Track &t : m_tracks) {
+            ins.reset();
+            ins.bindText(1, t.path);
+            ins.bindText(2, t.title);
+            ins.bindText(3, t.artist);
+            ins.bindText(4, t.albumArtist);
+            ins.bindText(5, t.album);
+            ins.bindText(6, t.genre);
+            ins.bindText(7, t.art);
+            ins.bindInt(8, t.number);
+            ins.bindInt(9, t.year);
+            ins.bindInt64(10, t.duration);
+            ins.bindInt64(11, t.mtime);
+            ins.stepDone();
+        }
     }
-    QStringList excluded = m_excluded.values();
-    excluded.sort();
-    QJsonObject root{{"version", 2}, {"tracks", arr}};
-    if (!excluded.isEmpty())
-        root.insert("excluded", QJsonArray::fromStringList(excluded));
-    DataFile::write(indexFile(), QJsonDocument(root).toJson(QJsonDocument::Compact));
+    {
+        Database::Statement ins(db, "INSERT OR IGNORE INTO music_excluded(path) VALUES(?1);");
+        for (const QString &p : m_excluded) {
+            ins.reset();
+            ins.bindText(1, p);
+            ins.stepDone();
+        }
+    }
+    tx.commit();
+}
+
+void MusicIndex::persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const
+{
+    if (removedPaths.isEmpty() && upsertedTracks.isEmpty())
+        return;
+    Database &db = database();
+    if (!db.ensureOpen())
+        return;
+    Database::Transaction tx(db);
+    if (!tx.active())
+        return;
+    if (!removedPaths.isEmpty()) {
+        Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
+        for (const QString &p : removedPaths) {
+            del.reset();
+            del.bindText(1, p);
+            del.stepDone();
+        }
+    }
+    if (!upsertedTracks.isEmpty()) {
+        Database::Statement ins(
+            db, "INSERT OR REPLACE INTO music_tracks "
+                "(path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
+        for (const Track &t : upsertedTracks) {
+            ins.reset();
+            ins.bindText(1, t.path);
+            ins.bindText(2, t.title);
+            ins.bindText(3, t.artist);
+            ins.bindText(4, t.albumArtist);
+            ins.bindText(5, t.album);
+            ins.bindText(6, t.genre);
+            ins.bindText(7, t.art);
+            ins.bindInt(8, t.number);
+            ins.bindInt(9, t.year);
+            ins.bindInt64(10, t.duration);
+            ins.bindInt64(11, t.mtime);
+            ins.stepDone();
+        }
+    }
+    tx.commit();
 }
 
 MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, const QString &artCacheDir)
@@ -433,15 +533,17 @@ void MusicIndex::rescan()
 void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> &updated)
 {
     m_scanning = false;
-    bool changedAny = false;
+    QStringList removed;
+    QList<Track> upserted;
     for (auto it = m_tracks.begin(); it != m_tracks.end();) {
         if (!existingFiles.contains(it.key()) || m_excluded.contains(QDir::cleanPath(it.key()))) {
+            removed << it.key();
             it = m_tracks.erase(it);
-            changedAny = true;
         } else {
             ++it;
         }
     }
+    upserted.reserve(updated.size());
     for (const Track &t : updated) {
         if (m_excluded.contains(QDir::cleanPath(t.path)))
             continue;
@@ -449,11 +551,11 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
         m_tracks.insert(t.path, t);
         if (old.art != t.art)
             Thumbnailer::instance().forget(t.path);
-        changedAny = true;
+        upserted << t;
     }
-    if (changedAny) {
+    if (!removed.isEmpty() || !upserted.isEmpty()) {
         resolveAlbumArtists();
-        m_save.start();
+        persistDelta(removed, upserted);
     }
     m_notify.start(50);
     if (m_rescanAgain) {
@@ -464,40 +566,90 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
 
 void MusicIndex::excludeTracks(const QStringList &paths)
 {
-    bool modified = false;
+    QStringList addedExcluded;
+    QStringList removedTracks;
     for (const QString &p : paths) {
         if (p.isEmpty())
             continue;
         const QString clean = QDir::cleanPath(p);
         if (!m_excluded.contains(clean)) {
             m_excluded.insert(clean);
-            modified = true;
+            addedExcluded << clean;
         }
-        if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
-            modified = true;
+        if (m_tracks.remove(p) > 0)
+            removedTracks << p;
+        if (clean != p && m_tracks.remove(clean) > 0)
+            removedTracks << clean;
     }
-    if (modified) {
+    if (!addedExcluded.isEmpty() || !removedTracks.isEmpty()) {
         resolveAlbumArtists();
-        save();
+        Database &db = database();
+        if (db.ensureOpen()) {
+            Database::Transaction tx(db);
+            if (tx.active()) {
+                if (!addedExcluded.isEmpty()) {
+                    Database::Statement ins(db, "INSERT OR IGNORE INTO music_excluded(path) VALUES(?1);");
+                    for (const QString &p : addedExcluded) {
+                        ins.reset();
+                        ins.bindText(1, p);
+                        ins.stepDone();
+                    }
+                }
+                if (!removedTracks.isEmpty()) {
+                    Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
+                    for (const QString &p : removedTracks) {
+                        del.reset();
+                        del.bindText(1, p);
+                        del.stepDone();
+                    }
+                }
+                tx.commit();
+            }
+        }
         emit changed();
     }
 }
 
 void MusicIndex::removeTracks(const QStringList &paths)
 {
-    bool modified = false;
+    QStringList removedTracks;
+    QStringList removedExcluded;
     for (const QString &p : paths) {
         if (p.isEmpty())
             continue;
         const QString clean = QDir::cleanPath(p);
-        if (m_tracks.remove(p) > 0 || m_tracks.remove(clean) > 0)
-            modified = true;
+        if (m_tracks.remove(p) > 0)
+            removedTracks << p;
+        if (clean != p && m_tracks.remove(clean) > 0)
+            removedTracks << clean;
         if (m_excluded.remove(clean))
-            modified = true;
+            removedExcluded << clean;
     }
-    if (modified) {
+    if (!removedTracks.isEmpty() || !removedExcluded.isEmpty()) {
         resolveAlbumArtists();
-        save();
+        Database &db = database();
+        if (db.ensureOpen()) {
+            Database::Transaction tx(db);
+            if (tx.active()) {
+                if (!removedTracks.isEmpty()) {
+                    Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
+                    for (const QString &p : removedTracks) {
+                        del.reset();
+                        del.bindText(1, p);
+                        del.stepDone();
+                    }
+                }
+                if (!removedExcluded.isEmpty()) {
+                    Database::Statement del(db, "DELETE FROM music_excluded WHERE path = ?1;");
+                    for (const QString &p : removedExcluded) {
+                        del.reset();
+                        del.bindText(1, p);
+                        del.stepDone();
+                    }
+                }
+                tx.commit();
+            }
+        }
         emit changed();
     }
 }
@@ -512,7 +664,9 @@ void MusicIndex::clearExcluded()
     if (m_excluded.isEmpty())
         return;
     m_excluded.clear();
-    save();
+    Database &db = database();
+    if (db.ensureOpen())
+        db.exec("DELETE FROM music_excluded;");
     emit changed();
     rescan();
 }

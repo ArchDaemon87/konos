@@ -9,11 +9,13 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include "audiospectrum.h"
 #include "collation.h"
+#include "database.h"
 #include "datafile.h"
 #include "drives.h"
 #include "durations.h"
@@ -249,6 +251,7 @@ private slots:
     void libavWaveformAndDurationProbe();
     void libavThumbnailAndEmbeddedSubtitleExtract();
     void convertProfilesBuildVaapiAndCpuArgs();
+    void sqliteMigrationAndPersistence();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -938,6 +941,9 @@ void KonosTests::musicExclusionAndLibraryForget()
     qputenv("XDG_CONFIG_HOME", dataDir.toUtf8());
     qputenv("XDG_DATA_HOME", dataDir.toUtf8());
     auto restoreEnv = qScopeGuard([&] {
+        library().flush();
+        Durations::instance().flush();
+        database().close();
         if (oldConfig.isNull())
             qunsetenv("XDG_CONFIG_HOME");
         else
@@ -1234,6 +1240,127 @@ void KonosTests::convertProfilesBuildVaapiAndCpuArgs()
     QVERIFY(audioArgs.contains("libopus"));
 }
 
+void KonosTests::sqliteMigrationAndPersistence()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    auto cleanup = qScopeGuard([&] {
+        database().close();
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    const QString appDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QVERIFY(QDir().mkpath(appDir));
+
+    // Seed legacy JSON stores to verify automatic one-time SQLite migration.
+    const QString musicJson = appDir + QStringLiteral("/music.json");
+    const QString libraryJson = appDir + QStringLiteral("/library.json");
+    const QString durationsJson = appDir + QStringLiteral("/durations.json");
+
+    const QByteArray musicPayload = R"({
+        "version": 2,
+        "tracks": [
+            {"p":"/music/a.flac","t":"Opening","a":"Band A","aa":"Band A","al":"First","g":"Rock","art":"","n":1,"y":2020,"d":185000,"m":1700000001},
+            {"p":"/music/b.flac","t":"Finale","a":"Band B","aa":"Band B","al":"Second","g":"Jazz","art":"/music/cover.jpg","n":2,"y":2022,"d":240000,"m":1700000002}
+        ],
+        "excluded": ["/music/hidden.mp3"]
+    })";
+    const QByteArray libraryPayload = R"({
+        "recent": ["/videos/ep1.mkv", "/videos/ep2.mkv"],
+        "positions": {"/videos/ep1.mkv": [30000, 120000]},
+        "playlists": [{"name": "Favorites Mix", "items": ["/music/a.flac", "/music/b.flac"]}],
+        "streams": ["https://radio.example/stream.mp3"],
+        "channelLists": ["https://tv.example/list.m3u"],
+        "podcasts": ["https://pod.example/feed.xml"],
+        "names": {"https://radio.example/stream.mp3": ["Example FM", "https://radio.example/logo.png"]},
+        "pins": [{"kind": "playlist", "target": "Favorites Mix", "name": "Favorites Mix", "section": 0}],
+        "favorites": [{"kind": "video", "target": "/videos/ep1.mkv", "name": "ep1.mkv", "detail": "/videos", "art": ""}],
+        "meta": {"/videos/ep1.mkv": {"title": "Episode 1", "artist": "Show", "art": ""}},
+        "folderVisits": {}
+    })";
+    const QByteArray durationsPayload = R"({
+        "/videos/ep1.mkv\n100": 90000,
+        "/videos/ep1.mkv\n200": 120000,
+        "/videos/ep2.mkv\n150": 150000
+    })";
+
+    QVERIFY(writeBytes(musicJson, musicPayload));
+    QVERIFY(writeBytes(libraryJson, libraryPayload));
+    QVERIFY(writeBytes(durationsJson, durationsPayload));
+
+    database().close();
+    musicIndex().reloadFromStorage();
+    library().reloadFromStorage();
+    Durations::instance().reloadFromStorage();
+
+    // Database created and migration flags recorded; legacy JSON backups untouched.
+    QVERIFY(QFile::exists(appDir + QStringLiteral("/konos.db")));
+    QVERIFY(QFile::exists(musicJson));
+    QVERIFY(QFile::exists(libraryJson));
+    QVERIFY(QFile::exists(durationsJson));
+    QCOMPARE(database().flag(QStringLiteral("migrated_music")), QStringLiteral("1"));
+    QCOMPARE(database().flag(QStringLiteral("migrated_library")), QStringLiteral("1"));
+    QCOMPARE(database().flag(QStringLiteral("migrated_durations")), QStringLiteral("1"));
+
+    // Verify migrated MusicIndex data.
+    QCOMPARE(musicIndex().tracks().size(), 2);
+    const MusicIndex::Track *tA = musicIndex().track(QStringLiteral("/music/a.flac"));
+    QVERIFY(tA != nullptr);
+    QCOMPARE(tA->title, QStringLiteral("Opening"));
+    QCOMPARE(tA->artist, QStringLiteral("Band A"));
+    QCOMPARE(tA->duration, qint64(185000));
+    QVERIFY(musicIndex().isExcluded(QStringLiteral("/music/hidden.mp3")));
+
+    // Verify migrated Library data.
+    QCOMPARE(library().recent(), (QStringList{"/videos/ep1.mkv", "/videos/ep2.mkv"}));
+    QCOMPARE(library().resumeTime(QStringLiteral("/videos/ep1.mkv")), qint64(30000));
+    QCOMPARE(library().playlistNames(), (QStringList{"Favorites Mix"}));
+    QCOMPARE(library().playlist(QStringLiteral("Favorites Mix")), (QStringList{"/music/a.flac", "/music/b.flac"}));
+    QCOMPARE(library().streams(), (QStringList{"https://radio.example/stream.mp3"}));
+    QCOMPARE(library().streamName(QStringLiteral("https://radio.example/stream.mp3")), QStringLiteral("Example FM"));
+    QCOMPARE(library().streamImage(QStringLiteral("https://radio.example/stream.mp3")),
+             QStringLiteral("https://radio.example/logo.png"));
+    QCOMPARE(library().channelLists(), (QStringList{"https://tv.example/list.m3u"}));
+    QCOMPARE(library().podcasts(), (QStringList{"https://pod.example/feed.xml"}));
+    QVERIFY(library().isPinned(QStringLiteral("playlist"), QStringLiteral("Favorites Mix")));
+    QVERIFY(library().isFavorite(QStringLiteral("video"), QStringLiteral("/videos/ep1.mkv")));
+    QCOMPARE(library().meta(QStringLiteral("/videos/ep1.mkv")).title, QStringLiteral("Episode 1"));
+
+    // Verify migrated Durations (keeping newest mtime entry per path).
+    QCOMPARE(Durations::instance().duration(QStringLiteral("/videos/ep1.mkv")), qint64(120000));
+    QCOMPARE(Durations::instance().duration(QStringLiteral("/videos/ep2.mkv")), qint64(150000));
+
+    // Mutate via incremental SQLite APIs and verify persistence across close + reopen.
+    library().setPosition(QStringLiteral("/videos/ep2.mkv"), 45000, 150000);
+    const QString pl = library().createPlaylist(QStringLiteral("Roadtrip"));
+    library().addToPlaylist(pl, {QStringLiteral("/music/b.flac")});
+    library().visitFolder(dir.path());
+    library().flush();
+
+    musicIndex().excludeTracks({QStringLiteral("/music/a.flac")});
+
+    database().close();
+    musicIndex().reloadFromStorage();
+    library().reloadFromStorage();
+    Durations::instance().reloadFromStorage();
+
+    QCOMPARE(musicIndex().tracks().size(), 1);
+    QVERIFY(musicIndex().track(QStringLiteral("/music/a.flac")) == nullptr);
+    QVERIFY(musicIndex().isExcluded(QStringLiteral("/music/a.flac")));
+    QCOMPARE(library().resumeTime(QStringLiteral("/videos/ep2.mkv")), qint64(45000));
+    QCOMPARE(library().playlist(QStringLiteral("Roadtrip")), (QStringList{"/music/b.flac"}));
+    QVERIFY(library().frequentFolders(5).contains(QDir::cleanPath(dir.path())));
+    QCOMPARE(Durations::instance().duration(QStringLiteral("/videos/ep2.mkv")), qint64(150000));
+}
+
 void KonosTests::windowLoadsAndAnswersTheKeyboard()
 {
     QTemporaryDir dir;
@@ -1242,6 +1369,9 @@ void KonosTests::windowLoadsAndAnswersTheKeyboard()
     qputenv("XDG_CONFIG_HOME", dir.path().toUtf8());
     qputenv("XDG_DATA_HOME", dir.path().toUtf8());
     auto restoreEnv = qScopeGuard([&] {
+        library().flush();
+        Durations::instance().flush();
+        database().close();
         if (oldConfig.isNull())
             qunsetenv("XDG_CONFIG_HOME");
         else

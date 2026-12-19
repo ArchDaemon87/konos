@@ -12,8 +12,8 @@
 class QThread;
 
 // Tags (title, artist, album, genre, cover) of everything in the music folders,
-// read directly with TagLib on a background thread and kept in music.json so
-// only new or changed files are read again. Powers Music → Songs / Albums / Artists / Genres.
+// read directly with TagLib on a background thread and stored in SQLite (konos.db)
+// with incremental delta updates so large libraries open and rescan instantly.
 class MusicIndex : public QObject {
     Q_OBJECT
 public:
@@ -91,6 +91,9 @@ public:
     };
     static DeleteResult deleteFilesFromDrive(const QStringList &paths, const QStringList &protectedRoots);
 
+    // Reloads the in-memory index from SQLite (migrating music.json once if present).
+    void reloadFromStorage() { load(); }
+
 signals:
     void changed();
 
@@ -98,6 +101,7 @@ private:
     MusicIndex();
     void load();
     void save() const;
+    void persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const;
     void scanned(const QSet<QString> &existingFiles, const QList<Track> &updated);
     static QString groupKey(const Track &t, Field field);
     void resolveAlbumArtists(); // fills in impliedAlbumArtist

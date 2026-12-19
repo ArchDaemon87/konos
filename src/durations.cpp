@@ -53,7 +53,7 @@ void Durations::flush()
 {
     if (m_saveTimer.isActive())
         m_saveTimer.stop();
-    if (!m_dirtyPaths.isEmpty())
+    if (!m_dirtyPaths.isEmpty() || !m_pendingMigrationFlag.isEmpty())
         save(false);
 }
 
@@ -61,6 +61,8 @@ void Durations::load()
 {
     m_byPath.clear();
     m_dirtyPaths.clear();
+    m_failedPaths.clear();
+    m_pendingMigrationFlag.clear();
 
     Database &db = database();
     if (!db.ensureOpen())
@@ -84,21 +86,10 @@ void Durations::load()
                 if (cur == m_byPath.cend() || mtime >= cur->mtime)
                     m_byPath.insert(path, {mtime, ms});
             }
-            Database::Transaction tx(db);
-            if (tx.active()) {
-                bool ok = true;
-                Database::Statement ins(
-                    db, "INSERT OR REPLACE INTO durations(path, mtime, duration) VALUES(?1, ?2, ?3);");
-                for (auto it = m_byPath.constBegin(); ok && it != m_byPath.constEnd(); ++it) {
-                    ins.reset();
-                    ins.bindText(1, it.key());
-                    ins.bindInt64(2, it.value().mtime);
-                    ins.bindInt64(3, it.value().ms);
-                    ok = ins.stepDone();
-                }
-                if (ok && db.setFlag(QStringLiteral("migrated_durations"), QStringLiteral("1")))
-                    tx.commit();
-            }
+            for (auto it = m_byPath.constBegin(); it != m_byPath.constEnd(); ++it)
+                m_dirtyPaths.insert(it.key());
+            m_pendingMigrationFlag = QStringLiteral("migrated_durations");
+            save(true);
             return;
         }
         db.setFlag(QStringLiteral("migrated_durations"), QStringLiteral("1"));
@@ -143,7 +134,7 @@ qint64 Durations::duration(const QString &location)
         return 0; // streams have no fixed length
     if (const auto it = m_byPath.constFind(location); it != m_byPath.cend())
         return it->ms;
-    if (!QFileInfo(location).isFile())
+    if (m_failedPaths.contains(location) || !QFileInfo(location).isFile())
         return 0;
     if (!m_queued.contains(location)) {
         m_queued.insert(location);
@@ -173,6 +164,8 @@ void Durations::pump()
                     m_byPath.insert(path, {mtime, ms});
                     m_dirtyPaths.insert(path);
                     m_saveTimer.start();
+                } else {
+                    m_failedPaths.insert(path);
                 }
                 emit ready(path);
                 pump();
@@ -183,7 +176,7 @@ void Durations::pump()
 
 bool Durations::save(bool retryOnFail)
 {
-    if (m_dirtyPaths.isEmpty())
+    if (m_dirtyPaths.isEmpty() && m_pendingMigrationFlag.isEmpty())
         return true;
     Database &db = database();
     if (!db.ensureOpen()) {
@@ -212,8 +205,11 @@ bool Durations::save(bool retryOnFail)
             break;
         }
     }
+    if (ok && !m_pendingMigrationFlag.isEmpty())
+        ok = db.setFlag(m_pendingMigrationFlag, QStringLiteral("1"));
     if (ok && tx.commit()) {
         m_dirtyPaths.clear();
+        m_pendingMigrationFlag.clear();
         return true;
     }
     if (retryOnFail)

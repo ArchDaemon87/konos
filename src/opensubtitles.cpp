@@ -92,7 +92,8 @@ QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &que
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     if (signedIn())
         req.setRawHeader("Authorization", "Bearer " + prefs().string("opensubtitles/token").toUtf8());
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // Never forward Api-Key / Authorization headers across cross-origin redirects.
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     req.setTransferTimeout(20000);
     return req;
 }
@@ -144,10 +145,17 @@ void OpenSubtitles::search(const Query &q, SearchDone done)
 
     enqueue([this, query, q, done] {
         QNetworkReply *reply = m_net->get(request("/subtitles", query));
+        connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+            constexpr qint64 kMaxJson = 4 << 20;
+            if (got > kMaxJson || total > kMaxJson) {
+                reply->setProperty("tooBig", true);
+                reply->abort();
+            }
+        });
         connect(reply, &QNetworkReply::finished, this, [this, reply, q, done] {
             reply->deleteLater();
-            const QByteArray body = reply->readAll();
-            if (reply->error() != QNetworkReply::NoError) {
+            const QByteArray body = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
+            if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
                 done({}, errorFor(reply, body));
                 return;
             }
@@ -206,9 +214,16 @@ void OpenSubtitles::download(qint64 fileId, DownloadDone done)
     enqueue([this, fileId, done] {
         const QByteArray body = QJsonDocument(QJsonObject{{"file_id", fileId}}).toJson(QJsonDocument::Compact);
         QNetworkReply *reply = m_net->post(request("/download"), body);
+        connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+            constexpr qint64 kMaxJson = 4 << 20;
+            if (got > kMaxJson || total > kMaxJson) {
+                reply->setProperty("tooBig", true);
+                reply->abort();
+            }
+        });
         connect(reply, &QNetworkReply::finished, this, [this, reply, done] {
             reply->deleteLater();
-            const QByteArray data = reply->readAll();
+            const QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
             const QJsonObject json = QJsonDocument::fromJson(data).object();
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             if (status == 401 && signedIn()) {
@@ -262,21 +277,37 @@ void OpenSubtitles::signIn(const QString &user, const QString &password, std::fu
         done(tr("Add an OpenSubtitles API key first."));
         return;
     }
+    const quint64 authGen = ++m_authGen;
     // Sign in against the default host; the reply names the one to use.
     // (A full URL is a test server; keep it.)
     if (!prefs().string("opensubtitles/baseUrl").contains("://"))
         prefs().set("opensubtitles/baseUrl", QString());
     prefs().set("opensubtitles/token", QString());
-    enqueue([this, user, password, done] {
+    enqueue([this, user, password, done, authGen] {
+        if (authGen != m_authGen) {
+            done({});
+            return;
+        }
         const QByteArray body =
             QJsonDocument(QJsonObject{{"username", user}, {"password", password}}).toJson(QJsonDocument::Compact);
         QNetworkReply *reply = m_net->post(request("/login"), body);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, user, done] {
+        connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+            constexpr qint64 kMaxJson = 1 << 20;
+            if (got > kMaxJson || total > kMaxJson) {
+                reply->setProperty("tooBig", true);
+                reply->abort();
+            }
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, user, done, authGen] {
             reply->deleteLater();
-            const QByteArray data = reply->readAll();
+            if (authGen != m_authGen) {
+                done({});
+                return;
+            }
+            const QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
             const QJsonObject json = QJsonDocument::fromJson(data).object();
             const QString token = json.value("token").toString();
-            if (reply->error() != QNetworkReply::NoError || token.isEmpty()) {
+            if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError || token.isEmpty()) {
                 const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 done(status == 401 ? tr("Wrong username or password.") : errorFor(reply, data));
                 return;
@@ -294,6 +325,7 @@ void OpenSubtitles::signIn(const QString &user, const QString &password, std::fu
 
 void OpenSubtitles::signOut()
 {
+    ++m_authGen;
     prefs().set("opensubtitles/token", QString());
     prefs().set("opensubtitles/baseUrl", QString());
     emit accountChanged();

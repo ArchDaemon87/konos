@@ -42,4 +42,5 @@ private:
     bool m_dragging = false;
     int m_dragX = 0;
     qint64 m_dragDelay = 0;
+    int m_wheelAccum = 0;
 };

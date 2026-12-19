@@ -348,6 +348,10 @@ void Player::reinitialize()
     destroyInstance();
     createInstance();
     if (wasActive && !location.isEmpty()) {
+        if (!m_mp) {
+            setState(Error);
+            return;
+        }
         m_pendingAudioTrack = savedAudio;
         m_pendingSubTrack = savedSub;
         m_pendingTitle = savedTitle;
@@ -475,14 +479,6 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             self->setState(Ended);
             emit self->endReached();
             break;
-        case libvlc_MediaPlayerEncounteredError: {
-            self->setInMenu(false);
-            self->setState(Error);
-            const char *err = libvlc_errmsg();
-            emit self->errorOccurred(err ? QString::fromUtf8(err)
-                                         : tr("Couldn't open “%1”.").arg(self->title()));
-            break;
-        }
         case libvlc_MediaPlayerVout: {
             // The video output now exists; push effect settings onto it and sync SAR.
             self->applyAll();
@@ -1965,7 +1961,8 @@ void *Player::vmemLock(void *opaque, void **planes)
     auto &slot = self->m_slots[pick];
     if (!slot || slot.use_count() > 1) {
         auto fresh = std::make_shared<FrameBuffer>();
-        fresh->allocate(layout.totalBytes);
+        if (!fresh->allocate(layout.totalBytes))
+            return nullptr;
         fresh->format = self->m_pixelFormat;
         fresh->width = self->m_width;
         fresh->height = self->m_height;
@@ -1976,6 +1973,8 @@ void *Player::vmemLock(void *opaque, void **planes)
         fresh->bt709 = self->m_height >= 720;
         slot = std::move(fresh);
     }
+    if (!slot || !slot->data)
+        return nullptr;
     self->m_slotLocked[pick] = true;
     self->m_nextSlot = (pick + 1) % kFrameSlots;
 

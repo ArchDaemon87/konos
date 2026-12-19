@@ -48,6 +48,16 @@ bool isHttpUrl(const QUrl &u)
     return u.isValid() && (s == "http" || s == "https") && !u.host().isEmpty();
 }
 
+bool isSafeStreamUrl(const QUrl &u)
+{
+    if (!u.isValid() || u.host().isEmpty())
+        return false;
+    const QString s = u.scheme().toLower();
+    return s == QLatin1String("http") || s == QLatin1String("https") || s == QLatin1String("rtsp") ||
+           s == QLatin1String("rtmp") || s == QLatin1String("rtmps") || s == QLatin1String("mms") ||
+           s == QLatin1String("mmsh");
+}
+
 // "54:12", "3252", "1:02:03" → "54m", "1h 2m"
 QString durationText(const QString &s)
 {
@@ -219,7 +229,7 @@ void NetFeeds::fetch(const QString &key)
                 if (o.value("bitrate").toInt() > 0)
                     detail << tr("%1 kbps").arg(o.value("bitrate").toInt());
                 it.detail = detail.join(" · ");
-                if (!it.title.isEmpty() && !it.url.isEmpty())
+                if (!it.title.isEmpty() && isSafeStreamUrl(QUrl(it.url)))
                     out.items << it;
             }
             if (out.items.isEmpty())
@@ -234,7 +244,7 @@ void NetFeeds::fetch(const QString &key)
                 if (it.image.isEmpty())
                     it.image = o.value("artworkUrl100").toString();
                 it.detail = o.value("artistName").toString();
-                if (!it.title.isEmpty() && !it.url.isEmpty())
+                if (!it.title.isEmpty() && isHttpUrl(QUrl(it.url)))
                     out.items << it;
             }
             if (out.items.isEmpty())
@@ -307,18 +317,23 @@ void NetFeeds::pumpImages()
         connect(reply, &QNetworkReply::finished, this, [this, reply, url, file] {
             reply->deleteLater();
             m_imagePending.remove(url);
-            QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
-            QBuffer buf(&data);
-            QImageReader reader(&buf);
-            reader.setAutoTransform(true);
-            // Big podcast artwork: decode at tile size.
-            if (reader.size().isValid() && reader.size().width() > 400)
-                reader.setScaledSize(reader.size().scaled(400, 400, Qt::KeepAspectRatio));
-            const QImage img = reader.read();
+            QByteArray data = (!reply->property("tooBig").toBool() && reply->error() == QNetworkReply::NoError)
+                                  ? reply->readAll()
+                                  : QByteArray();
             QPixmap pm;
-            if (!img.isNull()) {
-                pm = QPixmap::fromImage(img);
-                img.save(file, "JPG", 88);
+            if (!data.isEmpty()) {
+                QBuffer buf(&data);
+                QImageReader reader(&buf);
+                reader.setAutoTransform(true);
+                // Big podcast artwork: decode at tile size (clamping both width and height).
+                const QSize sz = reader.size();
+                if (sz.isValid() && (sz.width() > 400 || sz.height() > 400))
+                    reader.setScaledSize(sz.scaled(400, 400, Qt::KeepAspectRatio));
+                const QImage img = reader.read();
+                if (!img.isNull()) {
+                    pm = QPixmap::fromImage(img);
+                    img.save(file, "JPG", 88);
+                }
             }
             cacheImage(url, pm);
             emit imageReady(url);
@@ -330,7 +345,7 @@ void NetFeeds::pumpImages()
 void NetFeeds::probe(const QString &url, std::function<void(const QString &, const QString &)> done)
 {
     const QUrl u(url);
-    if (u.scheme() != "http" && u.scheme() != "https") {
+    if (!isHttpUrl(u)) {
         done("stream", {});
         return;
     }
@@ -353,7 +368,7 @@ void NetFeeds::probe(const QString &url, std::function<void(const QString &, con
                 QXmlStreamReader x(*data);
                 while (!x.atEnd() && !x.hasError()) // the channel's title comes first
                     if (x.readNext() == QXmlStreamReader::StartElement && x.name() == u"title") {
-                        title = x.readElementText().trimmed();
+                        title = x.readElementText(QXmlStreamReader::IncludeChildElements).trimmed();
                         break;
                     }
             }
@@ -364,13 +379,19 @@ void NetFeeds::probe(const QString &url, std::function<void(const QString &, con
     };
     // Audio and video streams never end: decide from the first 64 KB.
     connect(reply, &QNetworkReply::readyRead, reply, [reply, data, decide] {
-        data->append(reply->readAll());
+        constexpr qint64 kMaxProbe = 65536;
+        const qint64 room = kMaxProbe + 1 - data->size();
+        if (room > 0)
+            data->append(reply->read(room));
         const QString type = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
-        if (data->size() > 65536 || type.startsWith("audio/") || type.startsWith("video/"))
+        if (data->size() > kMaxProbe || type.startsWith("audio/") || type.startsWith("video/"))
             decide();
     });
     connect(reply, &QNetworkReply::finished, reply, [reply, data, decide] {
-        data->append(reply->readAll());
+        constexpr qint64 kMaxProbe = 65536;
+        const qint64 room = kMaxProbe - data->size();
+        if (room > 0)
+            data->append(reply->read(room));
         decide();
     });
 }
@@ -412,10 +433,13 @@ QList<NetFeeds::Item> NetFeeds::parseM3u(const QByteArray &data, const QUrl &bas
             }
         } else if (!line.startsWith('#')) {
             Item it = pending;
-            it.url = base.resolved(QUrl(line)).toString();
-            if (it.title.isEmpty())
-                it.title = QUrl(it.url).fileName().isEmpty() ? it.url : QUrl(it.url).fileName();
-            out << it;
+            const QUrl resolved = base.resolved(QUrl(line));
+            if (isSafeStreamUrl(resolved)) {
+                it.url = resolved.toString();
+                if (it.title.isEmpty())
+                    it.title = resolved.fileName().isEmpty() ? it.url : resolved.fileName();
+                out << it;
+            }
             pending = Item();
         }
     }
@@ -428,6 +452,7 @@ NetFeeds::Feed NetFeeds::parseRss(const QByteArray &data)
     QXmlStreamReader x(data);
     Item item;
     bool inItem = false;
+    bool inImage = false;
     QString itemDuration;
     while (!x.atEnd()) {
         const auto token = x.readNext();
@@ -437,21 +462,6 @@ NetFeeds::Feed NetFeeds::parseRss(const QByteArray &data)
                 inItem = true;
                 item = Item();
                 itemDuration.clear();
-            } else if (name == u"title") {
-                const QString t = x.readElementText().trimmed();
-                if (inItem)
-                    item.title = t;
-                else if (f.title.isEmpty())
-                    f.title = t;
-            } else if (name == u"enclosure" && inItem) {
-                item.url = x.attributes().value("url").toString();
-            } else if (name == u"link" && inItem && item.url.isEmpty() &&
-                       x.attributes().value("rel") == u"enclosure") {
-                item.url = x.attributes().value("href").toString();
-            } else if ((name == u"pubDate" || name == u"published") && inItem) {
-                item.date = feedDate(x.readElementText());
-            } else if (name == u"duration" && inItem) {
-                itemDuration = durationText(x.readElementText());
             } else if (name == u"image") {
                 // <itunes:image href="…"/> or <image><url>…</url></image>
                 const QString href = x.attributes().value("href").toString();
@@ -460,12 +470,37 @@ NetFeeds::Feed NetFeeds::parseRss(const QByteArray &data)
                         item.image = href;
                     else if (f.image.isEmpty())
                         f.image = href;
+                } else {
+                    inImage = true;
                 }
-            } else if (name == u"url" && !inItem && f.image.isEmpty()) {
-                f.image = x.readElementText().trimmed();
+            } else if (name == u"title" && !inImage) {
+                const QString t = x.readElementText(QXmlStreamReader::IncludeChildElements).trimmed();
+                if (inItem) {
+                    if (item.title.isEmpty())
+                        item.title = t;
+                } else if (f.title.isEmpty()) {
+                    f.title = t;
+                }
+            } else if (name == u"enclosure" && inItem) {
+                const QString u = x.attributes().value("url").toString();
+                if (isHttpUrl(QUrl(u)))
+                    item.url = u;
+            } else if (name == u"link" && inItem && item.url.isEmpty() &&
+                       x.attributes().value("rel") == u"enclosure") {
+                const QString u = x.attributes().value("href").toString();
+                if (isHttpUrl(QUrl(u)))
+                    item.url = u;
+            } else if ((name == u"pubDate" || name == u"published") && inItem) {
+                item.date = feedDate(x.readElementText(QXmlStreamReader::IncludeChildElements));
+            } else if (name == u"duration" && inItem) {
+                itemDuration = durationText(x.readElementText(QXmlStreamReader::IncludeChildElements));
+            } else if (name == u"url" && inImage && !inItem && f.image.isEmpty()) {
+                f.image = x.readElementText(QXmlStreamReader::IncludeChildElements).trimmed();
             } else if ((name == u"description" || name == u"summary") && !inItem && f.description.isEmpty()) {
-                f.description = stripHtml(x.readElementText());
+                f.description = stripHtml(x.readElementText(QXmlStreamReader::IncludeChildElements));
             }
+        } else if (token == QXmlStreamReader::EndElement && name == u"image") {
+            inImage = false;
         } else if (token == QXmlStreamReader::EndElement && (name == u"item" || name == u"entry")) {
             inItem = false;
             QStringList detail;

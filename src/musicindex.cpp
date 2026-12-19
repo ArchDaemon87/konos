@@ -30,8 +30,6 @@
 #include <taglib/tvariant.h>
 
 namespace {
-bool before(const QString &a, const QString &b) { return textBefore(a, b); }
-
 QString artCacheFolder()
 {
     return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/art";
@@ -93,10 +91,13 @@ void MusicIndex::resolveAlbumArtists()
     QHash<QString, QList<Track *>> albums;
     for (Track &t : m_tracks) {
         t.impliedAlbumArtist.clear();
-        if (!t.album.isEmpty())
-            albums[QFileInfo(t.path).absolutePath() + '\n' + t.album] << &t;
-        else if (t.albumArtist.isEmpty())
+        if (!t.album.isEmpty()) {
+            const qsizetype slash = t.path.lastIndexOf('/');
+            const QString dir = slash > 0 ? t.path.left(slash) : QString();
+            albums[dir + '\n' + t.album] << &t;
+        } else if (t.albumArtist.isEmpty()) {
             t.impliedAlbumArtist = withoutFeatured(t.artist);
+        }
     }
     for (const QList<Track *> &songs : albums) {
         // The album artist its tagged songs give, else the artist most of its
@@ -155,7 +156,9 @@ MusicIndex::MusicIndex()
     m_save.setSingleShot(true);
     m_save.setInterval(5000);
     connect(&m_save, &QTimer::timeout, this, [this] {
-        if (!save())
+        if (save(m_pendingMigrationFlag))
+            m_pendingMigrationFlag.clear();
+        else
             m_save.start(5000);
     });
     if (QCoreApplication::instance()) {
@@ -163,7 +166,8 @@ MusicIndex::MusicIndex()
             m_cancel.store(true, std::memory_order_relaxed);
             if (m_save.isActive()) {
                 m_save.stop();
-                save();
+                if (save(m_pendingMigrationFlag))
+                    m_pendingMigrationFlag.clear();
             }
             if (m_walker && m_walker->isRunning())
                 m_walker->wait(1500);
@@ -224,6 +228,7 @@ void MusicIndex::load()
 {
     m_tracks.clear();
     m_excluded.clear();
+    m_pendingMigrationFlag.clear();
 
     Database &db = database();
     if (!db.ensureOpen())
@@ -262,8 +267,10 @@ void MusicIndex::load()
                 if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
                     m_tracks.insert(t.path, t);
             }
-            if (!save(QStringLiteral("migrated_music")))
+            if (!save(QStringLiteral("migrated_music"))) {
+                m_pendingMigrationFlag = QStringLiteral("migrated_music");
                 m_save.start(5000);
+            }
         } else {
             db.setFlag(QStringLiteral("migrated_music"), QStringLiteral("1"));
         }
@@ -493,7 +500,6 @@ void MusicIndex::rescan()
     m_scanning = true;
     m_pendingDeletes.clear();
     const quint64 gen = ++m_scanGen;
-    m_notify.start();
     // Walk and parse tags with TagLib off the UI thread.
     // Track visited canonical directories so symlink loops can never hang or OOM.
     const QStringList roots = musicRoots();
@@ -614,8 +620,8 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
         resolveAlbumArtists();
         if (!persistDelta(removed, upserted))
             m_save.start(5000);
+        m_notify.start(50);
     }
-    m_notify.start(50);
     if (m_rescanAgain) {
         m_rescanAgain = false;
         rescan();
@@ -841,11 +847,25 @@ const MusicIndex::Track *MusicIndex::track(const QString &path) const
 
 QList<MusicIndex::Track> MusicIndex::tracks() const
 {
-    QList<Track> out = m_tracks.values();
-    std::sort(out.begin(), out.end(), [](const Track &a, const Track &b) {
-        const int c = textCollator().compare(a.displayTitle(), b.displayTitle());
-        return c ? c < 0 : before(a.path, b.path);
+    struct Row {
+        const Track *track;
+        QCollatorSortKey titleKey;
+        QCollatorSortKey pathKey;
+    };
+    const QCollator &coll = textCollator();
+    QList<Row> rows;
+    rows.reserve(m_tracks.size());
+    for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it)
+        rows.append({&*it, coll.sortKey(it->displayTitle()), coll.sortKey(it->path)});
+    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+        if (a.titleKey != b.titleKey)
+            return a.titleKey < b.titleKey;
+        return a.pathKey < b.pathKey;
     });
+    QList<Track> out;
+    out.reserve(rows.size());
+    for (const Row &r : rows)
+        out << *r.track;
     return out;
 }
 
@@ -880,39 +900,98 @@ QString MusicIndex::groupKey(const Track &t, Field field)
 
 QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) const
 {
-    QHash<QString, Group> map;
+    struct Acc {
+        Group group;
+        bool coverHasArt = false;
+        int coverNumber = 0;
+    };
+    QHash<QString, Acc> map;
     for (const Track &t : m_tracks) {
         if (within.active && groupKey(t, within.field) != within.key)
             continue;
         const QString key = groupKey(t, field);
-        Group &g = map[key];
+        Acc &acc = map[key];
+        Group &g = acc.group;
+        const bool hasArt = !t.art.isEmpty();
         if (!g.count) {
             g.key = key;
             g.name = displayFor(t, field);
             g.cover = t.path;
             g.artist = t.displayAlbumArtist();
-        } else if (field == Album && t.albumArtist.isEmpty() && t.displayAlbumArtist() != g.artist) {
-            g.artist = tr("Various Artists");
+            acc.coverHasArt = hasArt;
+            acc.coverNumber = t.number;
+        } else {
+            if (field == Album && t.albumArtist.isEmpty() && t.displayAlbumArtist() != g.artist)
+                g.artist = tr("Various Artists");
+            // Prefer a track with a cover, then the album's first track.
+            if ((!acc.coverHasArt && hasArt) ||
+                (acc.coverHasArt == hasArt && t.number && (!acc.coverNumber || t.number < acc.coverNumber))) {
+                g.cover = t.path;
+                acc.coverHasArt = hasArt;
+                acc.coverNumber = t.number;
+            }
         }
-        // Prefer a track with a cover, then the album's first track.
-        const Track *cur = track(g.cover);
-        if (cur && ((cur->art.isEmpty() && !t.art.isEmpty()) ||
-                    (cur->art.isEmpty() == t.art.isEmpty() && t.number && (!cur->number || t.number < cur->number))))
-            g.cover = t.path;
         if (t.year && (!g.year || t.year < g.year))
             g.year = t.year;
         ++g.count;
     }
-    QList<Group> out = map.values();
-    std::sort(out.begin(), out.end(), [](const Group &a, const Group &b) {
+
+    struct Row {
+        Group group;
+        bool unknown = false;
+        QCollatorSortKey nameKey;
+        QCollatorSortKey artistKey;
+    };
+    const QCollator &coll = textCollator();
+    QList<Row> rows;
+    rows.reserve(map.size());
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        Group g = std::move(it.value().group);
+        const bool unk = g.key.isEmpty() || g.key.startsWith('\n');
+        QCollatorSortKey nk = coll.sortKey(g.name);
+        QCollatorSortKey ak = coll.sortKey(g.artist);
+        rows.append({std::move(g), unk, std::move(nk), std::move(ak)});
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
         // "Unknown …" (no tag) goes last.
-        const bool ua = a.key.section('\n', 0, 0).isEmpty(), ub = b.key.section('\n', 0, 0).isEmpty();
-        if (ua != ub)
-            return ub;
-        const int c = textCollator().compare(a.name, b.name);
-        return c ? c < 0 : before(a.artist, b.artist);
+        if (a.unknown != b.unknown)
+            return b.unknown;
+        if (a.nameKey != b.nameKey)
+            return a.nameKey < b.nameKey;
+        return a.artistKey < b.artistKey;
     });
+    QList<Group> out;
+    out.reserve(rows.size());
+    for (Row &r : rows)
+        out.append(std::move(r.group));
     return out;
+}
+
+bool MusicIndex::hasTrackIn(Field field, const QString &key) const
+{
+    for (const Track &t : m_tracks)
+        if (groupKey(t, field) == key)
+            return true;
+    return false;
+}
+
+QString MusicIndex::firstTrackPathIn(Field field, const QString &key) const
+{
+    QString best;
+    bool bestHasArt = false;
+    int bestNum = 0;
+    for (const Track &t : m_tracks) {
+        if (groupKey(t, field) != key)
+            continue;
+        const bool hasArt = !t.art.isEmpty();
+        if (best.isEmpty() || (!bestHasArt && hasArt) ||
+            (bestHasArt == hasArt && t.number && (!bestNum || t.number < bestNum))) {
+            best = t.path;
+            bestHasArt = hasArt;
+            bestNum = t.number;
+        }
+    }
+    return best;
 }
 
 QHash<QString, QStringList> MusicIndex::samplePaths(Field field, int n) const
@@ -936,30 +1015,53 @@ QString MusicIndex::groupName(Field field, const QString &key) const
 
 QList<MusicIndex::Track> MusicIndex::tracksIn(Field field, const QString &key, const Within &within) const
 {
-    QList<Track> out;
-    for (const Track &t : m_tracks)
-        if (groupKey(t, field) == key && (!within.active || groupKey(t, within.field) == within.key))
-            out << t;
-    // An album's year is its earliest track's.
+    QList<const Track *> matched;
     QHash<QString, int> years;
-    for (const Track &t : out) {
-        int &y = years[albumKey(t.album, t.albumArtist)];
-        if (t.year && (!y || t.year < y))
-            y = t.year;
-    }
-    std::sort(out.begin(), out.end(), [field, &years](const Track &a, const Track &b) {
-        if (field == Genre && a.artist != b.artist)
-            return before(a.displayArtist(), b.displayArtist());
-        if (field != Album && a.album != b.album) {
-            const int ya = years.value(albumKey(a.album, a.albumArtist)), yb = years.value(albumKey(b.album, b.albumArtist));
-            if (ya != yb)
-                return (ya ? ya : INT_MAX) < (yb ? yb : INT_MAX);
-            return before(a.displayAlbum(), b.displayAlbum());
+    for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it) {
+        const Track &t = *it;
+        if (groupKey(t, field) != key || (within.active && groupKey(t, within.field) != within.key))
+            continue;
+        matched << &t;
+        if (field != Album && t.year) {
+            int &y = years[albumKey(t.album, t.albumArtist)];
+            if (!y || t.year < y)
+                y = t.year;
         }
-        if (a.number != b.number)
-            return (a.number ? a.number : INT_MAX) < (b.number ? b.number : INT_MAX);
-        const int c = textCollator().compare(a.displayTitle(), b.displayTitle());
-        return c ? c < 0 : before(a.path, b.path);
+    }
+    struct Row {
+        const Track *track;
+        int albumYear = INT_MAX;
+        QCollatorSortKey artistKey;
+        QCollatorSortKey albumKeySort;
+        QCollatorSortKey titleKey;
+        QCollatorSortKey pathKey;
+    };
+    const QCollator &coll = textCollator();
+    QList<Row> rows;
+    rows.reserve(matched.size());
+    for (const Track *t : matched) {
+        const int y = field != Album ? years.value(albumKey(t->album, t->albumArtist)) : 0;
+        rows.append({t, y ? y : INT_MAX, field == Genre ? coll.sortKey(t->displayArtist()) : QCollatorSortKey(coll.sortKey(QString())),
+                     field != Album ? coll.sortKey(t->displayAlbum()) : QCollatorSortKey(coll.sortKey(QString())),
+                     coll.sortKey(t->displayTitle()), coll.sortKey(t->path)});
+    }
+    std::sort(rows.begin(), rows.end(), [field](const Row &a, const Row &b) {
+        if (field == Genre && a.track->artist != b.track->artist)
+            return a.artistKey < b.artistKey;
+        if (field != Album && a.track->album != b.track->album) {
+            if (a.albumYear != b.albumYear)
+                return a.albumYear < b.albumYear;
+            return a.albumKeySort < b.albumKeySort;
+        }
+        if (a.track->number != b.track->number)
+            return (a.track->number ? a.track->number : INT_MAX) < (b.track->number ? b.track->number : INT_MAX);
+        if (a.titleKey != b.titleKey)
+            return a.titleKey < b.titleKey;
+        return a.pathKey < b.pathKey;
     });
+    QList<Track> out;
+    out.reserve(rows.size());
+    for (const Row &r : rows)
+        out << *r.track;
     return out;
 }

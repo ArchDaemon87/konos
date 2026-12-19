@@ -37,6 +37,8 @@ private:
     };
     QHash<QString, Entry> m_byPath; // path -> (mtime, ms); zero stat() calls on hot lookups
     QSet<QString> m_dirtyPaths;
+    QSet<QString> m_failedPaths;
+    QString m_pendingMigrationFlag;
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
     int m_inFlight = 0;

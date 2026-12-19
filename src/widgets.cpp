@@ -310,11 +310,14 @@ double SliderBar::valueAt(const QPointF &pos) const
 {
     const QRectF t = trackRect();
     const qreal handle = 4;
+    const qreal span = (m_orientation == Qt::Horizontal ? t.width() : t.height()) - 2 * handle;
+    if (span <= 0.0)
+        return m_value;
     double ratio;
     if (m_orientation == Qt::Horizontal)
-        ratio = (pos.x() - t.left() - handle) / (t.width() - 2 * handle);
+        ratio = (pos.x() - t.left() - handle) / span;
     else
-        ratio = 1.0 - (pos.y() - t.top() - handle) / (t.height() - 2 * handle);
+        ratio = 1.0 - (pos.y() - t.top() - handle) / span;
     ratio = qBound(0.0, ratio, 1.0);
     double v = m_min + ratio * (m_max - m_min);
     if (m_step > 0)
@@ -521,6 +524,7 @@ void SliderBar::wheelEvent(QWheelEvent *e)
 void SliderBar::keyPressEvent(QKeyEvent *e)
 {
     const double step = m_step > 0 ? m_step : (m_max - m_min) / 50.0;
+    const double before = m_value;
     switch (e->key()) {
     case Qt::Key_Left:
     case Qt::Key_Down:
@@ -540,7 +544,8 @@ void SliderBar::keyPressEvent(QKeyEvent *e)
         QWidget::keyPressEvent(e);
         return;
     }
-    emit sliderReleased();
+    if (!qFuzzyCompare(before + 1.0, m_value + 1.0))
+        emit sliderReleased();
 }
 
 // ---------------------------------------------------------------------------

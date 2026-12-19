@@ -44,7 +44,12 @@ ArtistImages &ArtistImages::instance()
 
 ArtistImages::ArtistImages()
 {
-    QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/artists");
+    m_cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/artists");
+    QDir().mkpath(m_cacheDir);
+    const QStringList existing = QDir(m_cacheDir).entryList(QDir::Files | QDir::NoDotAndDotDot);
+    m_diskFiles.reserve(existing.size());
+    for (const QString &f : existing)
+        m_diskFiles.insert(f);
     // Stay well under Deezer's limit (50 requests per 5 s).
     m_pace.setSingleShot(true);
     m_pace.setInterval(150);
@@ -53,43 +58,63 @@ ArtistImages::ArtistImages()
 
 QString ArtistImages::cacheBase(const QString &name) const
 {
-    return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/artists/" +
-           QCryptographicHash::hash(normalised(name).toUtf8(), QCryptographicHash::Md5).toHex();
+    return m_cacheDir + QLatin1Char('/') +
+           QString::fromLatin1(QCryptographicHash::hash(normalised(name).toUtf8(), QCryptographicHash::Md5).toHex());
 }
 
 QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
 {
-    if (normalised(name).isEmpty())
+    const QString norm = normalised(name);
+    if (norm.isEmpty())
         return {};
-    if (const auto it = m_known.constFind(name); it != m_known.constEnd())
+    if (const auto it = m_known.constFind(norm); it != m_known.constEnd())
         return *it;
+
+    const QString hash = QString::fromLatin1(QCryptographicHash::hash(norm.toUtf8(), QCryptographicHash::Md5).toHex());
+    const QString userName = hash + QStringLiteral(".user.jpg");
     // 0. One the user picked.
-    if (QFile::exists(cacheBase(name) + ".user.jpg"))
-        return m_known[name] = cacheBase(name) + ".user.jpg";
+    if (m_diskFiles.contains(userName)) {
+        const QString p = m_cacheDir + QLatin1Char('/') + userName;
+        if (QFile::exists(p))
+            return m_known[norm] = p;
+        m_diskFiles.remove(userName);
+    }
 
     // 1. A picture in the artist's own folder (Artist/Album/track → Artist/artist.jpg).
     static const QStringList names = {"artist.jpg", "artist.png", "artist.webp", "Artist.jpg", "Artist.png"};
     QSet<QString> dirs;
     for (const QString &p : trackPaths) {
-        const QDir album = QFileInfo(p).dir();
-        dirs.insert(album.absolutePath());
-        dirs.insert(QFileInfo(album.absolutePath()).absolutePath());
+        const qsizetype s1 = p.lastIndexOf('/');
+        if (s1 <= 0)
+            continue;
+        const QString albumDir = p.left(s1);
+        dirs.insert(albumDir);
+        const qsizetype s2 = albumDir.lastIndexOf('/');
+        if (s2 > 0)
+            dirs.insert(albumDir.left(s2));
         if (dirs.size() >= 8)
             break;
     }
     for (const QString &d : dirs)
         for (const QString &n : names)
-            if (QFile::exists(d + "/" + n))
-                return m_known[name] = d + "/" + n;
+            if (QFile::exists(d + QLatin1Char('/') + n))
+                return m_known[norm] = d + QLatin1Char('/') + n;
 
     // 2. One fetched earlier. A ".none" marker means no source had one; ask
     //    again after a month in case it has since.
-    const QString base = cacheBase(name);
-    if (QFile::exists(base + ".jpg"))
-        return m_known[name] = base + ".jpg";
-    const QFileInfo none(base + ".none");
-    if (none.exists() && none.lastModified().daysTo(QDateTime::currentDateTime()) < 30)
-        return m_known[name] = QString();
+    const QString jpgName = hash + QStringLiteral(".jpg");
+    if (m_diskFiles.contains(jpgName)) {
+        const QString p = m_cacheDir + QLatin1Char('/') + jpgName;
+        if (QFile::exists(p))
+            return m_known[norm] = p;
+        m_diskFiles.remove(jpgName);
+    }
+    const QString noneName = hash + QStringLiteral(".none");
+    if (m_diskFiles.contains(noneName)) {
+        const QFileInfo none(m_cacheDir + QLatin1Char('/') + noneName);
+        if (none.exists() && none.lastModified().daysTo(QDateTime::currentDateTime()) < 30)
+            return m_known[norm] = QString();
+    }
 
     // 3. Look it up.
     if (!m_queued.contains(name)) {
@@ -108,7 +133,9 @@ QNetworkAccessManager *ArtistImages::network()
 
 bool ArtistImages::hasChoice(const QString &name) const
 {
-    return QFile::exists(cacheBase(name) + ".user.jpg");
+    const QString hash =
+        QString::fromLatin1(QCryptographicHash::hash(normalised(name).toUtf8(), QCryptographicHash::Md5).toHex());
+    return m_diskFiles.contains(hash + QStringLiteral(".user.jpg")) && QFile::exists(cacheBase(name) + ".user.jpg");
 }
 
 void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::function<void(const QString &)> done)
@@ -116,12 +143,18 @@ void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::fu
     const QUrl parsed(urlOrFile);
     const QString scheme = parsed.scheme().toLower();
     if (!(parsed.isValid() && (scheme == "http" || scheme == "https") && !parsed.host().isEmpty())) {
-        QFile f(urlOrFile);
+        const QString localPath = parsed.isLocalFile() ? parsed.toLocalFile() : urlOrFile;
+        QFile f(localPath);
         if (!f.open(QIODevice::ReadOnly)) {
-            done(tr("Couldn't read “%1”.").arg(QFileInfo(urlOrFile).fileName()));
+            done(tr("Couldn't read “%1”.").arg(QFileInfo(localPath).fileName()));
             return;
         }
-        store(name, f.readAll(), done);
+        constexpr qint64 kMaxArt = 16 << 20;
+        if (f.size() > kMaxArt) {
+            done(tr("That picture is too large."));
+            return;
+        }
+        store(name, f.read(kMaxArt), done);
         return;
     }
     QNetworkReply *reply = network()->get(request(parsed));
@@ -165,7 +198,8 @@ void ArtistImages::store(const QString &name, const QByteArray &data, std::funct
         return;
     }
     Thumbnailer::instance().forget(file);
-    m_known[name] = file;
+    m_diskFiles.insert(QFileInfo(file).fileName());
+    m_known[normalised(name)] = file;
     emit ready(name, file);
     done(QString());
 }
@@ -173,10 +207,14 @@ void ArtistImages::store(const QString &name, const QByteArray &data, std::funct
 void ArtistImages::resetChoice(const QString &name)
 {
     const QString base = cacheBase(name);
-    Thumbnailer::instance().forget(base + ".user.jpg");
-    QFile::remove(base + ".user.jpg");
-    QFile::remove(base + ".none"); // and give the automatic lookup another go
-    m_known.remove(name);
+    const QString userFile = base + QStringLiteral(".user.jpg");
+    const QString noneFile = base + QStringLiteral(".none");
+    Thumbnailer::instance().forget(userFile);
+    QFile::remove(userFile);
+    QFile::remove(noneFile); // and give the automatic lookup another go
+    m_diskFiles.remove(QFileInfo(userFile).fileName());
+    m_diskFiles.remove(QFileInfo(noneFile).fileName());
+    m_known.remove(normalised(name));
     emit ready(name, image(name, {}));
 }
 
@@ -269,14 +307,15 @@ void ArtistImages::fetch(const QString &name, const QString &url)
     connect(img, &QNetworkReply::finished, this, [this, img, name] {
         img->deleteLater();
         const bool tooBig = img->property("tooBig").toBool();
-        if (img->error() != QNetworkReply::NoError && !tooBig) {
+        const auto err = img->error();
+        if (err != QNetworkReply::NoError && err != QNetworkReply::ContentNotFoundError && !tooBig) {
             // Transient network error: don't poison the cache with a 30-day .none marker.
             m_queued.remove(name);
             m_busy = false;
             m_pace.start();
             return;
         }
-        done(name, !tooBig ? img->readAll() : QByteArray());
+        done(name, (!tooBig && err == QNetworkReply::NoError) ? img->readAll() : QByteArray());
     });
 }
 
@@ -286,14 +325,19 @@ void ArtistImages::done(const QString &name, const QByteArray &data)
     QString file;
     const QImage decoded = !data.isEmpty() ? QImage::fromData(data) : QImage();
     if (!decoded.isNull()) {
-        if (DataFile::write(base + ".jpg", data))
+        if (DataFile::write(base + ".jpg", data)) {
             file = base + ".jpg";
+            m_diskFiles.insert(QFileInfo(file).fileName());
+        }
     } else {
-        QFile marker(base + ".none");
-        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        const QString noneFile = base + QStringLiteral(".none");
+        QFile marker(noneFile);
+        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             marker.close();
+            m_diskFiles.insert(QFileInfo(noneFile).fileName());
+        }
     }
-    m_known[name] = file;
+    m_known[normalised(name)] = file;
     m_queued.remove(name);
     m_busy = false;
     if (!file.isEmpty())

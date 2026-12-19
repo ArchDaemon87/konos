@@ -187,6 +187,7 @@ void computeBandsInto(const float *samples, int count, int sampleRate, float *ou
 #ifdef KONOS_HAS_PULSE
 struct AudioSpectrum::Capture {
     AudioSpectrum *owner = nullptr;
+    quint64 gen = 0;
     pa_threaded_mainloop *ml = nullptr;
     pa_context *ctx = nullptr;
     pa_stream *stream = nullptr;
@@ -300,8 +301,15 @@ struct AudioSpectrum::Capture {
     static void onSinkInputInfo(pa_context *, const pa_sink_input_info *info, int eol, void *userdata)
     {
         auto *cap = static_cast<Capture *>(userdata);
-        if (eol < 0)
+        if (eol < 0) {
+            if (cap->queryOp) {
+                pa_operation_unref(cap->queryOp);
+                cap->queryOp = nullptr;
+            }
+            if (!cap->stream && cap->ctx && pa_context_get_state(cap->ctx) == PA_CONTEXT_READY)
+                cap->openStream(PA_INVALID_INDEX);
             return;
+        }
         if (eol > 0) {
             if (cap->queryOp) {
                 pa_operation_unref(cap->queryOp);
@@ -366,8 +374,9 @@ struct AudioSpectrum::Capture {
                 pa_operation_unref(op);
             cap->querySinkInputs();
         } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
-            QMetaObject::invokeMethod(cap->owner, [owner = cap->owner] {
-                if (!owner->m_active)
+            const quint64 gen = cap->gen;
+            QMetaObject::invokeMethod(cap->owner, [owner = cap->owner, gen] {
+                if (!owner->m_active || owner->m_captureGen != gen)
                     return;
                 owner->stopCapture();
                 owner->m_reconnectTimer.start(600);
@@ -431,6 +440,7 @@ void AudioSpectrum::startCapture()
         return;
     auto *cap = new Capture;
     cap->owner = this;
+    cap->gen = ++m_captureGen;
     cap->pidStr = QByteArray::number(QCoreApplication::applicationPid());
     cap->ml = pa_threaded_mainloop_new();
     if (!cap->ml) {
@@ -461,6 +471,7 @@ void AudioSpectrum::startCapture()
 
 void AudioSpectrum::stopCapture()
 {
+    ++m_captureGen;
 #ifdef KONOS_HAS_PULSE
     if (!m_capture)
         return;

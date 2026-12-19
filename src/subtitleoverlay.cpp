@@ -437,16 +437,17 @@ void SubtitleOverlay::searchAll()
         row.chosen = -1;
         row.state = Row::Searching;
         updateRow(i);
-        OpenSubtitles::instance().search(queryFor(row.video), [this, i, generation](const auto &results, const QString &error) {
-            if (generation != m_generation || i >= m_items.size())
+        QPointer<SubtitleOverlay> self(this);
+        OpenSubtitles::instance().search(queryFor(row.video), [self, i, generation](const auto &results, const QString &error) {
+            if (!self || generation != self->m_generation || i >= self->m_items.size())
                 return;
-            Row &r = m_items[i];
+            Row &r = self->m_items[i];
             r.results = results;
             r.chosen = results.isEmpty() ? -1 : 0;
             r.state = results.isEmpty() ? (error.isEmpty() ? Row::Missing : Row::Failed) : Row::Found;
             r.note = error;
-            updateRow(i);
-            updateFooter();
+            self->updateRow(i);
+            self->updateFooter();
         });
     }
     updateFooter();
@@ -700,28 +701,30 @@ void SubtitleOverlay::downloadNext()
     updateRow(i);
     updateFooter();
     const qint64 fileId = row.results[row.chosen].fileId;
-    OpenSubtitles::instance().download(fileId, [this, i, generation](const QByteArray &data, const QString &fileName,
+    QPointer<SubtitleOverlay> self(this);
+    OpenSubtitles::instance().download(fileId, [self, i, generation](const QByteArray &data, const QString &fileName,
                                                                      int remaining, const QString &error) {
-        if (generation != m_generation || i >= m_items.size())
+        if (!self || generation != self->m_generation || i >= self->m_items.size())
             return;
-        Row &r = m_items[i];
+        Row &r = self->m_items[i];
         if (!error.isEmpty()) {
             r.state = Row::Found; // can be retried
-            updateRow(i);
-            m_downloading = -1;
-            m_status->setText(error);
-            m_status->setProperty("sticky", true);
-            updateFooter();
+            self->updateRow(i);
+            self->m_downloading = -1;
+            self->m_status->setText(error);
+            self->m_status->setProperty("sticky", true);
+            self->updateFooter();
             return;
         }
-        save(r, data, fileName);
-        updateRow(i);
+        self->save(r, data, fileName);
+        self->updateRow(i);
         if (remaining >= 0) {
-            m_status->setText(count(remaining, tr("Saved. %1 download left today."), tr("Saved. %1 downloads left today.")));
-            m_status->setProperty("sticky", true);
+            self->m_status->setText(
+                count(remaining, tr("Saved. %1 download left today."), tr("Saved. %1 downloads left today.")));
+            self->m_status->setProperty("sticky", true);
         }
-        ++m_downloading;
-        downloadNext();
+        ++self->m_downloading;
+        self->downloadNext();
     });
 }
 

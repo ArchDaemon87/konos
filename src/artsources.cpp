@@ -55,6 +55,7 @@ QUrl withQuery(QString base, const QList<QPair<QString, QString>> &items)
 QNetworkRequest fanartRequest(const QUrl &url)
 {
     QNetworkRequest req = request(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     req.setRawHeader("api-key", fanartKey().toUtf8());
     return req;
 }
@@ -73,7 +74,8 @@ void bindReplyLifetime(QNetworkReply *reply, QObject *context)
 {
     QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
     if (context) {
-        QObject::connect(context, &QObject::destroyed, reply, [reply] { reply->abort(); });
+        // QueuedConnection avoids invoking finished() slots synchronously on a half-destroyed receiver.
+        QObject::connect(context, &QObject::destroyed, reply, &QNetworkReply::abort, Qt::QueuedConnection);
     }
 }
 
@@ -536,9 +538,15 @@ void findArtistPicture(QObject *context, const QString &source, const QString &n
 
 QNetworkReply *get(const QString &url, int timeoutMs)
 {
-    QNetworkRequest req = request(QUrl(url), timeoutMs);
+    const QUrl u(url);
+    const QString scheme = u.scheme().toLower();
+    if (!u.isValid() || (scheme != QLatin1String("http") && scheme != QLatin1String("https")) || u.host().isEmpty())
+        return nullptr;
+    QNetworkRequest req = request(u, timeoutMs);
     req.setRawHeader("Accept", "image/*");
-    return ArtistImages::instance().network()->get(req);
+    QNetworkReply *reply = ArtistImages::instance().network()->get(req);
+    capReply(reply, 16 << 20);
+    return reply;
 }
 
 void download(QObject *context, const QString &url, std::function<void(const QByteArray &, const QString &)> done)
@@ -561,7 +569,10 @@ void download(QObject *context, const QString &url, std::function<void(const QBy
             return;
         }
         QNetworkReply *reply = get(tries[step]);
-        capReply(reply, 16 << 20);
+        if (!reply) {
+            done({}, QObject::tr("Invalid picture address."));
+            return;
+        }
         bindReplyLifetime(reply, self);
         QObject::connect(reply, &QNetworkReply::finished, self, [reply, tries, done, strong, step] {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();

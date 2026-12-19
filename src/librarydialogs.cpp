@@ -212,6 +212,8 @@ void NetworkStreamOverlay::setUrls(const QStringList &urls)
 
 void NetworkStreamOverlay::go(bool play)
 {
+    if (m_probing)
+        return;
     QStringList urls;
     for (const QString &line : m_urls->toPlainText().split('\n')) {
         const QString u = line.trimmed();
@@ -234,16 +236,18 @@ void NetworkStreamOverlay::go(bool play)
         if (!playlist.isEmpty())
             library().addToPlaylist(library().createPlaylist(playlist), urls);
         m_open(urls, play);
-        close();
+        dismiss();
     };
     if (urls.size() > 1 || !playlist.isEmpty()) {
         finish();
         return;
     }
     // One link: see whether it's a list of channels or a podcast first.
+    m_probing = true;
     m_status->setText(tr("Opening…"));
     m_play->setEnabled(false);
     m_queue->setEnabled(false);
+    m_playlist->setEnabled(false);
     QPointer<NetworkStreamOverlay> self(this);
     NetFeeds::instance().probe(urls.first(), [self, finish, url = urls.first()](const QString &kind, const QString &title) {
         if (!self)

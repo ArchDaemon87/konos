@@ -78,7 +78,7 @@ void Library::flush()
 {
     if (m_saveTimer.isActive())
         m_saveTimer.stop();
-    if (m_dirty != DirtyNone)
+    if (m_dirty != DirtyNone || !m_pendingMigrationFlag.isEmpty())
         save(false);
 }
 
@@ -194,6 +194,7 @@ void Library::load()
     m_dirtyPositions.clear();
     m_dirtyMeta.clear();
     m_dirtyFolders.clear();
+    m_pendingMigrationFlag.clear();
     m_positionsReset = false;
     m_metaReset = false;
     m_foldersReset = false;
@@ -211,7 +212,8 @@ void Library::load()
             m_positionsReset = true;
             m_metaReset = true;
             m_foldersReset = true;
-            save(true, QStringLiteral("migrated_library"));
+            m_pendingMigrationFlag = QStringLiteral("migrated_library");
+            save(true);
             return;
         }
         db.setFlag(QStringLiteral("migrated_library"), QStringLiteral("1"));
@@ -294,7 +296,8 @@ void Library::markDirty(unsigned flags, int delayMs)
 
 bool Library::save(bool retryOnFail, const QString &markFlag)
 {
-    if (m_dirty == DirtyNone && markFlag.isEmpty())
+    const QString flagToMark = !markFlag.isEmpty() ? markFlag : m_pendingMigrationFlag;
+    if (m_dirty == DirtyNone && flagToMark.isEmpty())
         return true;
     Database &db = database();
     if (!db.ensureOpen()) {
@@ -511,14 +514,15 @@ bool Library::save(bool retryOnFail, const QString &markFlag)
         }
     }
 
-    if (ok && !markFlag.isEmpty())
-        ok = db.setFlag(markFlag, QStringLiteral("1"));
+    if (ok && !flagToMark.isEmpty())
+        ok = db.setFlag(flagToMark, QStringLiteral("1"));
 
     if (ok && tx.commit()) {
         m_dirty = DirtyNone;
         m_dirtyPositions.clear();
         m_dirtyMeta.clear();
         m_dirtyFolders.clear();
+        m_pendingMigrationFlag.clear();
         m_positionsReset = false;
         m_metaReset = false;
         m_foldersReset = false;
@@ -799,17 +803,17 @@ void Library::forgetLocations(const QStringList &locations)
             const QString rawAlbum = parts.value(2);
             const QString group = rawGroup.startsWith(QLatin1String("g:")) ? rawGroup.mid(2) : rawGroup;
             const QString album = rawAlbum.startsWith(QLatin1String("a:")) ? rawAlbum.mid(2) : rawAlbum;
-            if (!album.isEmpty() && musicIndex().tracksIn(MusicIndex::Album, album).isEmpty())
+            if (!album.isEmpty() && !musicIndex().hasTrackIn(MusicIndex::Album, album))
                 stale = true;
             else if (!group.isEmpty() && view == QLatin1String("albums") &&
-                     musicIndex().tracksIn(MusicIndex::Album, group).isEmpty())
+                     !musicIndex().hasTrackIn(MusicIndex::Album, group))
                 stale = true;
             else if (!group.isEmpty() && view == QLatin1String("artists") &&
-                     musicIndex().tracksIn(MusicIndex::AlbumArtist, group).isEmpty() &&
-                     musicIndex().tracksIn(MusicIndex::Artist, group).isEmpty())
+                     !musicIndex().hasTrackIn(MusicIndex::AlbumArtist, group) &&
+                     !musicIndex().hasTrackIn(MusicIndex::Artist, group))
                 stale = true;
             else if (!group.isEmpty() && view == QLatin1String("genres") &&
-                     musicIndex().tracksIn(MusicIndex::Genre, group).isEmpty())
+                     !musicIndex().hasTrackIn(MusicIndex::Genre, group))
                 stale = true;
         }
         if (stale) {
@@ -824,13 +828,13 @@ void Library::forgetLocations(const QStringList &locations)
             it = m_favorites.erase(it);
             favDirty = any = true;
         } else if (it->kind == "album") {
-            const auto remaining = musicIndex().tracksIn(MusicIndex::Album, it->target);
-            if (remaining.isEmpty()) {
+            const QString coverTrack = musicIndex().firstTrackPathIn(MusicIndex::Album, it->target);
+            if (coverTrack.isEmpty()) {
                 it = m_favorites.erase(it);
                 favDirty = any = true;
             } else {
                 if (matches(it->art)) {
-                    it->art = remaining.first().path;
+                    it->art = coverTrack;
                     favDirty = any = true;
                 }
                 ++it;
@@ -1456,13 +1460,15 @@ void Thumbnailer::pump()
             }
             QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
                 --m_running;
-                m_pending.remove(path);
-                if (epoch == m_epoch.load(std::memory_order_acquire) && pathEpoch == m_pathEpoch.value(path)) {
-                    if (image.isNull())
-                        m_failed.insert(path);
-                    else {
-                        insert(path, QPixmap::fromImage(image));
-                        emit ready(path);
+                if (epoch == m_epoch.load(std::memory_order_acquire)) {
+                    m_pending.remove(path);
+                    if (pathEpoch == m_pathEpoch.value(path)) {
+                        if (image.isNull())
+                            m_failed.insert(path);
+                        else {
+                            insert(path, QPixmap::fromImage(image));
+                            emit ready(path);
+                        }
                     }
                 }
                 pump();

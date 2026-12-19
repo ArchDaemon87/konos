@@ -63,6 +63,7 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
     struct Album {
         QString name;
         QStringList songs;
+        QSet<QString> seen;
     };
     QList<Album> albums;
     QHash<QString, int> byKey;
@@ -71,12 +72,15 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
             return;
         if (!byKey.contains(key)) {
             byKey.insert(key, int(albums.size()));
-            albums.append({year ? QString("%1 (%2)").arg(name).arg(year) : name, {}});
+            albums.append(Album{year ? QString("%1 (%2)").arg(name).arg(year) : name, {}, {}});
         }
-        QStringList &all = albums[byKey.value(key)].songs;
-        for (const QString &s : songs)
-            if (!all.contains(s))
-                all << s;
+        Album &album = albums[byKey.value(key)];
+        for (const QString &s : songs) {
+            if (!album.seen.contains(s)) {
+                album.seen.insert(s);
+                album.songs << s;
+            }
+        }
     };
     for (const QModelIndex &i : tiles) {
         const QString path = i.data(PathRole).toString();

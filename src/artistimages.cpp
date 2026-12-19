@@ -268,8 +268,15 @@ void ArtistImages::fetch(const QString &name, const QString &url)
     });
     connect(img, &QNetworkReply::finished, this, [this, img, name] {
         img->deleteLater();
-        const bool ok = !img->property("tooBig").toBool() && img->error() == QNetworkReply::NoError;
-        done(name, ok ? img->readAll() : QByteArray());
+        const bool tooBig = img->property("tooBig").toBool();
+        if (img->error() != QNetworkReply::NoError && !tooBig) {
+            // Transient network error: don't poison the cache with a 30-day .none marker.
+            m_queued.remove(name);
+            m_busy = false;
+            m_pace.start();
+            return;
+        }
+        done(name, !tooBig ? img->readAll() : QByteArray());
     });
 }
 
@@ -277,10 +284,8 @@ void ArtistImages::done(const QString &name, const QByteArray &data)
 {
     const QString base = cacheBase(name);
     QString file;
-    QByteArray bytes = data;
-    QBuffer probeBuf(&bytes);
-    const bool validImage = !data.isEmpty() && !QImageReader(&probeBuf).format().isEmpty();
-    if (validImage) {
+    const QImage decoded = !data.isEmpty() ? QImage::fromData(data) : QImage();
+    if (!decoded.isNull()) {
         if (DataFile::write(base + ".jpg", data))
             file = base + ".jpg";
     } else {

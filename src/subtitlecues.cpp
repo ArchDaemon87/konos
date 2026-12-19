@@ -9,6 +9,7 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QThreadPool>
+#include <QUrl>
 #include <algorithm>
 
 extern "C" {
@@ -218,7 +219,7 @@ QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video,
 
                 QStringList parts;
                 bool sawBitmap = false;
-                for (unsigned r = 0; r < sub.num_rects; ++r) {
+                for (unsigned r = 0; sub.rects && r < sub.num_rects; ++r) {
                     const AVSubtitleRect *rect = sub.rects[r];
                     if (!rect)
                         continue;
@@ -264,7 +265,9 @@ QString SubtitleCues::cacheFile(const QString &video, int index) const
 void SubtitleCues::extract(const QString &key)
 {
     const int index = key.section(':', 1, 1).toInt();
-    const QString video = key.section(':', 2);
+    const QString rawVideo = key.section(':', 2);
+    const QUrl u(rawVideo);
+    const QString video = u.isLocalFile() ? u.toLocalFile() : rawVideo;
     const QString cached = cacheFile(video, index);
     if (QFile f(cached); f.open(QIODevice::ReadOnly)) {
         const QList<Cue> cues = parse(f.readAll());

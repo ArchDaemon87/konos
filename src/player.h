@@ -324,7 +324,7 @@ private:
         ~FrameBuffer();
         FrameBuffer(const FrameBuffer &) = delete;
         FrameBuffer &operator=(const FrameBuffer &) = delete;
-        void allocate(size_t n);
+        bool allocate(size_t n);
     };
     static constexpr int kFrameSlots = 4;
 
@@ -348,5 +348,7 @@ private:
     std::atomic<quint64> m_eventGen{0}; // bumped on open/stop/destroy to drop stale queued events
 
     QTimer m_effectsTimer;
+    QTimer m_restartTimer;
+    QTimer m_overlayCheckTimer;
     QSet<int> m_dirtyGroups;
 };

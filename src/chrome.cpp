@@ -339,7 +339,8 @@ void NavBar::rebuildPins()
         if (p.kind == "network")
             return p.target == "radio" ? "radio" : "podcast";
         if (p.kind == "music") {
-            const QStringList parts = p.target.split('\n');
+            const QStringList parts =
+                p.target.contains(QChar('\x1f')) ? p.target.split(QChar('\x1f')) : p.target.split(QChar('\n'));
             if (!parts.value(2).isEmpty() || parts.value(0) == "albums")
                 return "album";
             return parts.value(0) == "artists" ? "artist" : parts.value(0) == "genres" ? "genre" : "song";

@@ -646,7 +646,8 @@ void ConvertOverlay::next()
     const bool hasVaapi = !p.vaapiCodec.isEmpty() && QFileInfo::exists(QStringLiteral("/dev/dri/renderD128"));
     const QStringList primary = ffmpegArgs(p, file, m_dest, maxHeight, hasVaapi);
     const QStringList fallback = hasVaapi ? ffmpegArgs(p, file, m_dest, maxHeight, false) : QStringList();
-    const qint64 durMs = Durations::probeDurationMs(file);
+    const qint64 knownDur = Durations::instance().duration(file);
+    const qint64 durMs = knownDur > 0 ? knownDur : (Library::isUrl(file) ? 0 : Durations::probeDurationMs(file));
     if (!m_job->start(primary, fallback, durMs)) {
         ++m_failed;
         item->setText(Library::displayName(file) + "  — " + tr("couldn't be opened"));

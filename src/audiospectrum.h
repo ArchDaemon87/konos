@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QObject>
+#include <QTimer>
 #include <QVector>
 
 #include <array>
@@ -66,7 +68,9 @@ private:
     mutable QMutex m_ringMutex;
     std::array<float, kFftSize> m_ring{};
     int m_ringPos = 0;
-    std::atomic<qint64> m_lastAudioMs{0};
+    QElapsedTimer m_clock;
+    std::atomic<qint64> m_lastAudioMs{-1000};
+    QTimer m_reconnectTimer;
 
     struct Capture;
     Capture *m_capture = nullptr;

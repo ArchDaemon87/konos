@@ -1311,6 +1311,7 @@ void MainWindow::playDisc(const Disc::Drive &drive)
         if (m_view == View::Library)
             m_library->showVideos("videos");
         m_nav->setCurrent(Section::Videos);
+        m_nav->setMusicView(QString());
         m_nav->setVideoView("videos");
         m_rail->setCurrent(Section::Videos, m_sidePanel);
     }
@@ -1407,11 +1408,18 @@ void MainWindow::takeSnapshot()
     }
     const QString dir = prefs().string("snapshot/dir");
     QDir().mkpath(dir);
-    const QString base = m_player->hasMedia() ? QFileInfo(m_player->title()).completeBaseName() : "snapshot";
+    QString base = m_player->hasMedia() ? QFileInfo(m_player->title()).completeBaseName() : QStringLiteral("snapshot");
+    base.replace('/', '_').replace('\\', '_').replace('\0', '_');
+    base = base.trimmed();
+    if (base.isEmpty())
+        base = QStringLiteral("snapshot");
     const QString when = prefs().integer("snapshot/naming") == 1
                              ? QDateTime::currentDateTime().toString("yyyy-MM-dd hh.mm.ss")
                              : formatTime(m_player->time(), true).replace(':', '.');
-    const QString path = QString("%1/%2 %3.%4").arg(dir, base, when, prefs().string("snapshot/format"));
+    const QString ext = prefs().string("snapshot/format");
+    QString path = QString("%1/%2 %3.%4").arg(dir, base, when, ext);
+    for (int n = 2; QFile::exists(path); ++n)
+        path = QString("%1/%2 %3 (%4).%5").arg(dir, base, when).arg(n).arg(ext);
     if (img.save(path))
         m_toast->show(tr("Snapshot saved: %1").arg(QFileInfo(path).fileName()));
     else
@@ -1767,6 +1775,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         QTimer::singleShot(0, this, [this] { m_toast->setKeyHint({}); });
     }
     // Edge resizing for the frameless window.
+    static bool overridden = false;
+    static Qt::CursorShape currentShape = Qt::ArrowCursor;
     if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove) && !isMaximized() &&
         !isFullScreen() && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *me = static_cast<QMouseEvent *>(event);
@@ -1785,8 +1795,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
             return true;
         }
         if (event->type() == QEvent::MouseMove && !(me->buttons() & Qt::LeftButton)) {
-            static bool overridden = false;
-            static Qt::CursorShape currentShape = Qt::ArrowCursor;
             Qt::CursorShape shape = Qt::ArrowCursor;
             if ((edges & Qt::LeftEdge && edges & Qt::TopEdge) || (edges & Qt::RightEdge && edges & Qt::BottomEdge))
                 shape = Qt::SizeFDiagCursor;
@@ -1811,8 +1819,11 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         }
     }
     if (event->type() == QEvent::Leave && obj == this) {
-        if (QApplication::overrideCursor())
+        if (overridden) {
             QApplication::restoreOverrideCursor();
+            overridden = false;
+            currentShape = Qt::ArrowCursor;
+        }
         if (m_fullscreen || m_pip) {
             m_nearTop = false;
             m_nearBottom = false;

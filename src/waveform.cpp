@@ -2,6 +2,7 @@
 #include "library.h"
 #include "waveform.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -30,31 +31,46 @@ float sampleMagnitude(const AVFrame *frame, int index, int channels)
 {
     const AVSampleFormat fmt = AVSampleFormat(frame->format);
     const bool planar = av_sample_fmt_is_planar(fmt) != 0;
-    const int stride = planar ? 1 : qMax(1, channels);
-    const int pos = index * stride;
-    const uint8_t *buf = frame->extended_data ? frame->extended_data[0] : frame->data[0];
-    if (!buf)
+    const int chCount = qBound(1, channels, 8);
+    uint8_t *const *planes = frame->extended_data ? frame->extended_data : frame->data;
+    if (!planes || !planes[0])
         return 0.0f;
 
-    switch (fmt) {
-    case AV_SAMPLE_FMT_FLT:
-    case AV_SAMPLE_FMT_FLTP:
-        return std::min(1.0f, std::abs(reinterpret_cast<const float *>(buf)[pos]));
-    case AV_SAMPLE_FMT_DBL:
-    case AV_SAMPLE_FMT_DBLP:
-        return std::min(1.0f, float(std::abs(reinterpret_cast<const double *>(buf)[pos])));
-    case AV_SAMPLE_FMT_S16:
-    case AV_SAMPLE_FMT_S16P:
-        return std::abs(float(reinterpret_cast<const int16_t *>(buf)[pos])) / 32768.0f;
-    case AV_SAMPLE_FMT_S32:
-    case AV_SAMPLE_FMT_S32P:
-        return std::abs(float(reinterpret_cast<const int32_t *>(buf)[pos])) / 2147483648.0f;
-    case AV_SAMPLE_FMT_U8:
-    case AV_SAMPLE_FMT_U8P:
-        return std::abs(int(buf[pos]) - 128) / 128.0f;
-    default:
-        return 0.0f;
+    float peak = 0.0f;
+    for (int ch = 0; ch < chCount; ++ch) {
+        const uint8_t *buf = planar ? planes[ch] : planes[0];
+        if (!buf)
+            continue;
+        const int pos = planar ? index : (index * channels + ch);
+        float v = 0.0f;
+        switch (fmt) {
+        case AV_SAMPLE_FMT_FLT:
+        case AV_SAMPLE_FMT_FLTP:
+            v = std::min(1.0f, std::abs(reinterpret_cast<const float *>(buf)[pos]));
+            break;
+        case AV_SAMPLE_FMT_DBL:
+        case AV_SAMPLE_FMT_DBLP:
+            v = std::min(1.0f, float(std::abs(reinterpret_cast<const double *>(buf)[pos])));
+            break;
+        case AV_SAMPLE_FMT_S16:
+        case AV_SAMPLE_FMT_S16P:
+            v = std::abs(float(reinterpret_cast<const int16_t *>(buf)[pos])) / 32768.0f;
+            break;
+        case AV_SAMPLE_FMT_S32:
+        case AV_SAMPLE_FMT_S32P:
+            v = std::abs(float(reinterpret_cast<const int32_t *>(buf)[pos])) / 2147483648.0f;
+            break;
+        case AV_SAMPLE_FMT_U8:
+        case AV_SAMPLE_FMT_U8P:
+            v = std::abs(int(buf[pos]) - 128) / 128.0f;
+            break;
+        default:
+            return 0.0f;
+        }
+        if (v > peak)
+            peak = v;
     }
+    return peak;
 }
 } // namespace
 
@@ -74,6 +90,12 @@ Waveform::Waveform()
 {
     m_memory.setMaxCost(64);
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/waveforms");
+    if (QCoreApplication::instance()) {
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+            m_cancel.store(true, std::memory_order_relaxed);
+            m_queue.clear();
+        });
+    }
 }
 
 QString Waveform::cacheFile(const QString &path, const char *suffix) const
@@ -132,16 +154,28 @@ QVector<float> Waveform::detail(const QString &path)
     return m_detail;
 }
 
-QVector<float> Waveform::decodeBuckets(const QString &path)
+QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bool> *cancel)
 {
     QVector<float> buckets;
-    AVFormatContext *fmt = nullptr;
+    auto cancelled = [cancel] { return cancel && cancel->load(std::memory_order_relaxed); };
+    if (cancelled())
+        return buckets;
+
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt)
+        return buckets;
+    if (cancel) {
+        fmt->interrupt_callback.callback = [](void *opaque) -> int {
+            return static_cast<const std::atomic<bool> *>(opaque)->load(std::memory_order_relaxed) ? 1 : 0;
+        };
+        fmt->interrupt_callback.opaque = const_cast<std::atomic<bool> *>(cancel);
+    }
     const QByteArray encoded = QFile::encodeName(path);
     if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
         return buckets;
     auto closeFmt = qScopeGuard([&] { avformat_close_input(&fmt); });
 
-    if (avformat_find_stream_info(fmt, nullptr) < 0)
+    if (avformat_find_stream_info(fmt, nullptr) < 0 || cancelled())
         return buckets;
 
     const AVCodec *codec = nullptr;
@@ -175,7 +209,8 @@ QVector<float> Waveform::decodeBuckets(const QString &path)
     unsigned inBucket = 0;
     float current = 0.0f;
     auto consumeFrame = [&] {
-        const int rate = frame->sample_rate > 0 ? frame->sample_rate : ctx->sample_rate;
+        const int rawRate = frame->sample_rate > 0 ? frame->sample_rate : ctx->sample_rate;
+        const int rate = rawRate >= 100 ? rawRate : 48000;
         const int channels = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : ctx->ch_layout.nb_channels;
         const unsigned per = unsigned(qMax(1, rate / 100)); // 10 ms bucket
         for (int i = 0; i < frame->nb_samples; ++i) {
@@ -188,7 +223,7 @@ QVector<float> Waveform::decodeBuckets(const QString &path)
         }
     };
 
-    while (av_read_frame(fmt, pkt) >= 0) {
+    while (!cancelled() && av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == streamIdx) {
             if (avcodec_send_packet(ctx, pkt) == 0) {
                 while (avcodec_receive_frame(ctx, frame) == 0) {
@@ -199,6 +234,8 @@ QVector<float> Waveform::decodeBuckets(const QString &path)
         }
         av_packet_unref(pkt);
     }
+    if (cancelled())
+        return {};
     if (avcodec_send_packet(ctx, nullptr) == 0) {
         while (avcodec_receive_frame(ctx, frame) == 0) {
             consumeFrame();
@@ -212,13 +249,15 @@ QVector<float> Waveform::decodeBuckets(const QString &path)
 
 void Waveform::start()
 {
-    if (m_running || m_queue.isEmpty())
+    if (m_running || m_queue.isEmpty() || m_cancel.load(std::memory_order_relaxed))
         return;
     m_running = true;
     m_current = m_queue.dequeue();
     const QString path = m_current;
     QThreadPool::globalInstance()->start([this, path] {
-        QVector<float> buckets = decodeBuckets(path);
+        QVector<float> buckets = decodeBuckets(path, &m_cancel);
+        if (m_cancel.load(std::memory_order_relaxed))
+            return;
         QMetaObject::invokeMethod(this, [this, path, buckets] { finish(path, buckets); }, Qt::QueuedConnection);
     });
 }

@@ -3,7 +3,6 @@
 #include "filedialogs.h"
 #include "library.h"
 #include "player.h"
-#include "prefs.h"
 #include "theme.h"
 #include "version.h"
 #include "vlcvars.h"
@@ -24,12 +23,10 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QNetworkInterface>
-#include <QPainter>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStandardPaths>
-#include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <memory>
@@ -92,15 +89,9 @@ void SoutJob::onEvent(const libvlc_event_t *event, void *opaque)
     auto *self = static_cast<SoutJob *>(opaque);
     const quint64 gen = self->m_gen.load(std::memory_order_acquire);
     const int type = event->type;
-    const float pos = type == libvlc_MediaPlayerPositionChanged ? event->u.media_player_position_changed.new_position : -1.0f;
-    QMetaObject::invokeMethod(self, [self, gen, type, pos] {
+    QMetaObject::invokeMethod(self, [self, gen, type] {
         if (gen != self->m_gen.load(std::memory_order_acquire) || !self->m_mp)
             return;
-        if (type == libvlc_MediaPlayerPositionChanged) {
-            if (pos >= 0.0f)
-                emit self->progress(pos);
-            return;
-        }
         if (type == libvlc_MediaPlayerEndReached || type == libvlc_MediaPlayerEncounteredError) {
             const bool ok = type == libvlc_MediaPlayerEndReached;
             self->release();
@@ -133,7 +124,6 @@ bool SoutJob::start(libvlc_instance_t *vlc, const QString &location, const QStri
         return false;
     m_gen.fetch_add(1, std::memory_order_acq_rel);
     libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-    libvlc_event_attach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
     libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEvent, this);
     libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
     m_location = location;
@@ -155,7 +145,6 @@ void SoutJob::release()
     m_location.clear();
     if (m_mp) {
         libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-        libvlc_event_detach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
         libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEvent, this);
         libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
         libvlc_media_player_stop(m_mp);
@@ -197,15 +186,6 @@ static QList<CaptureDeviceOverlay::Device> parseSoundInputs(const QByteArray &js
         out.append({name, label.isEmpty() ? name : label});
     }
     return out;
-}
-
-QList<CaptureDeviceOverlay::Device> CaptureDeviceOverlay::soundInputs()
-{
-    QProcess p;
-    p.start("pactl", {"-f", "json", "list", "sources"});
-    if (p.waitForFinished(2000) && p.exitCode() == 0)
-        return parseSoundInputs(p.readAllStandardOutput());
-    return {};
 }
 
 CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
@@ -939,7 +919,7 @@ AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {5
     head->addWidget(new LogoWidget(nullptr, 88));
     auto *name = new QLabel(QString("<div style='font-size:22px'>Konos Media Player</div>"
                                     "<div>%1</div>")
-                                .arg(tr("Version %1").arg(QStringLiteral(KONOS_VERSION_LABEL KONOS_EDITION))));
+                                .arg(tr("Version %1").arg(QStringLiteral(KONOS_VERSION_LABEL " · " KONOS_EDITION))));
     head->addWidget(name, 1);
     body()->addLayout(head);
 

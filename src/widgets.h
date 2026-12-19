@@ -45,8 +45,6 @@ public:
     bool isActive() const { return m_active; }
     // Selected draws a filled background (settings navigation).
     void setSelectedLook(bool selected);
-    void setHoverBackground(bool on) { m_hoverBg = on; }
-    void setIconColor(const QColor &color);
     void setLabelPixelSize(int px) { m_labelPx = px; update(); }
     // A trailing chevron for a row that folds: 1 open (pointing down), -1 closed (pointing right).
     void setChevron(int direction) { m_chevron = direction; update(); }
@@ -68,10 +66,8 @@ private:
     bool m_active = false;
     bool m_selected = false;
     bool m_hover = false;
-    bool m_hoverBg = true;
     int m_chevron = 0;
     bool m_check = false;
-    QColor m_iconColor;
 };
 
 // Two icons in one pill, one of them on: an either/or you can see at a glance
@@ -118,8 +114,6 @@ public:
     explicit SliderBar(Qt::Orientation orientation = Qt::Horizontal, QWidget *parent = nullptr);
 
     void setRange(double min, double max);
-    double minimum() const { return m_min; }
-    double maximum() const { return m_max; }
     void setValue(double value);
     double value() const { return m_value; }
     void setStep(double step) { m_step = step; }
@@ -127,7 +121,6 @@ public:
     void setThickness(int px);
     void setHandleOvershoot(int px) { m_overshoot = px; updateGeometry(); update(); }
     void setRadius(int px) { m_radius = px; update(); }
-    void setNeutral(bool neutral) { m_neutral = neutral; update(); }
     // Optional mark on the track (e.g. 0 dB / 100 %).
     void setMarker(double value) { m_marker = value; update(); }
     // Report the value under the pointer while hovering or dragging (seek bar previews).
@@ -141,7 +134,6 @@ public:
 
 signals:
     void valueChanged(double value); // user interaction only
-    void sliderPressed();
     void sliderReleased();
     void hovered(double value, const QPoint &pos); // pos in widget coordinates
     void hoverEnded();
@@ -167,7 +159,6 @@ private:
     int m_thickness = 22;
     int m_overshoot = 4;
     int m_radius = 7;
-    bool m_neutral = false;
     bool m_dragging = false;
     bool m_hoverTracking = false;
     QVector<float> m_wave;
@@ -327,12 +318,8 @@ public:
     explicit CollapsiblePanel(QWidget *parent = nullptr);
     QVBoxLayout *body() const { return m_body; }
     void setExpanded(bool expanded);
-    bool isExpanded() const { return m_expanded; }
     void setTexts(const QString &expanded, const QString &collapsed);
     void setHeaderCentered(bool centered);
-
-signals:
-    void toggled(bool expanded);
 
 protected:
     void paintEvent(QPaintEvent *) override;

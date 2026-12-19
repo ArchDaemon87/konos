@@ -1,8 +1,6 @@
 #include "prefs.h"
 
 #include <QDir>
-#include <QHash>
-#include <QSettings>
 #include <QStandardPaths>
 
 static const QHash<QString, QVariant> &defaults()

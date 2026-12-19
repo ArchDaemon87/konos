@@ -11,6 +11,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <vector>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
@@ -304,11 +305,9 @@ void Player::destroyInstance()
     m_restartTimer.stop();
     m_overlayCheckTimer.stop();
     m_eventGen.fetch_add(1, std::memory_order_release);
-    bool hadRenderer = false;
     if (m_renderer) { // it belongs to this instance
         libvlc_renderer_item_release(m_renderer);
         m_renderer = nullptr;
-        hadRenderer = !m_rendererName.isEmpty();
         m_rendererName.clear();
     }
     if (m_mp) {
@@ -329,8 +328,6 @@ void Player::destroyInstance()
         libvlc_release(m_vlc);
         m_vlc = nullptr;
     }
-    if (hadRenderer)
-        emit rendererChanged({});
 }
 
 void Player::reinitialize()
@@ -922,7 +919,6 @@ void Player::setRenderer(libvlc_renderer_item_t *item)
     m_rendererName = item ? QString::fromUtf8(libvlc_renderer_item_name(item)) : QString();
     libvlc_media_player_set_renderer(m_mp, m_renderer);
     restart();
-    emit rendererChanged(m_rendererName);
 }
 
 void Player::restart()
@@ -1488,7 +1484,7 @@ void Player::setSubtitleSpeed(float factor)
     m_subSpeed = factor;
     const auto inputs = VlcVars::findObjects(m_mp, "input");
     for (void *in : inputs)
-        VlcVars::setIfExists(in, "sub-fps", VlcVars::Type::Float, factor);
+        VlcVars::setIfExists(in, "sub-fps", factor);
     VlcVars::release(inputs);
 }
 
@@ -1614,7 +1610,7 @@ void Player::applyEqualizer()
     }
 }
 
-void Player::applyAudioEffects(void *o, bool setChain)
+void Player::applyAudioEffects(void *o)
 {
     using namespace VlcVars;
     const EffectsData &e = fx().data();
@@ -1638,12 +1634,10 @@ void Player::applyAudioEffects(void *o, bool setChain)
     setFloat(o, "stereowiden-crossfeed", e.widenCrossfeed);
     setFloat(o, "stereowiden-dry-mix", e.widenDry);
 
-    if (setChain) {
-        // Changing audio-filter restarts the filter chain, so only touch it when it differs.
-        const QString chain = audioChain();
-        if (getString(o, "audio-filter") != chain)
-            setString(o, "audio-filter", chain);
-    }
+    // Changing audio-filter restarts the filter chain, so only touch it when it differs.
+    const QString chain = audioChain();
+    if (getString(o, "audio-filter") != chain)
+        setString(o, "audio-filter", chain);
 }
 
 void Player::applySubtitleStyle(void *o)
@@ -1686,10 +1680,10 @@ void Player::applyEffects(Effects::Group group)
         applyEqualizer();
         break;
     case Effects::AudioFilters: {
-        applyAudioEffects(m_mp, true);
+        applyAudioEffects(m_mp);
         const auto aouts = VlcVars::findObjects(m_mp, "audio output");
         for (void *a : aouts)
-            applyAudioEffects(a, true);
+            applyAudioEffects(a);
         VlcVars::release(aouts);
         break;
     }
@@ -1730,12 +1724,12 @@ void Player::applyAll()
     if (!m_mp)
         return;
     applyEqualizer();
-    applyAudioEffects(m_mp, true);
+    applyAudioEffects(m_mp);
     applySubtitleStyle(m_mp);
     applySubtitleFilter(m_mp);
     const auto aouts = VlcVars::findObjects(m_mp, "audio output");
     for (void *a : aouts)
-        applyAudioEffects(a, true);
+        applyAudioEffects(a);
     VlcVars::release(aouts);
     applyDeinterlace();
 }
@@ -1748,19 +1742,6 @@ QList<QPair<QString, QString>> Player::filterModules(bool audio)
         if (m.capability == cap)
             out.append({m.name.isEmpty() ? m.object : m.name, m.longName});
     return out;
-}
-
-void Player::debugDump() const
-{
-    VlcVars::dumpTree(m_mp);
-    const auto aouts = VlcVars::findObjects(m_mp, "audio output");
-    for (void *a : aouts)
-        qDebug() << "aout audio-filter =" << VlcVars::getString(a, "audio-filter");
-    VlcVars::release(aouts);
-    const auto vouts = VlcVars::findObjects(m_mp, "video output");
-    for (void *v : vouts)
-        qDebug() << "vout video-filter =" << VlcVars::getString(v, "video-filter");
-    VlcVars::release(vouts);
 }
 
 // ---------------------------------------------------------------------------
@@ -1889,8 +1870,6 @@ unsigned Player::vmemSetup(void **opaque, char *chroma, unsigned *width, unsigne
         self->m_height = h;
         self->m_displayWidth = dw;
         self->m_displayHeight = dh;
-        self->m_pitchY = layout.pitchY;
-        self->m_pitchC = layout.pitchC;
         for (int i = 0; i < kFrameSlots; ++i) {
             self->m_slots[i] = std::move(nextSlots[i]);
             self->m_slotLocked[i] = false;
@@ -2044,12 +2023,6 @@ void Player::withFrame(const std::function<void(const Frame &)> &fn) const
     fn(frame);
 }
 
-bool Player::hasFrame() const
-{
-    QMutexLocker lock(&m_frameMutex);
-    return m_frontFrame && m_frontFrame->width > 0 && m_frontFrame->serial > 0;
-}
-
 QSize Player::videoSize() const
 {
     QMutexLocker lock(&m_frameMutex);
@@ -2110,25 +2083,4 @@ QImage Player::snapshot() const
                                       : img.scaled(f.displaySize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     });
     return out;
-}
-
-void Player::debugTracks() const
-{
-    if (!m_mp)
-        return;
-    libvlc_media_t *m = libvlc_media_player_get_media(m_mp);
-    if (!m)
-        return;
-    libvlc_media_track_t **tracks = nullptr;
-    const unsigned n = libvlc_media_tracks_get(m, &tracks);
-    for (unsigned i = 0; i < n; ++i)
-        qInfo() << "media track" << tracks[i]->i_type << tracks[i]->i_id << tracks[i]->psz_language
-                << tracks[i]->psz_description;
-    libvlc_media_tracks_release(tracks, n);
-    libvlc_media_slave_t **slaves = nullptr;
-    const unsigned ns = libvlc_media_slaves_get(m, &slaves);
-    for (unsigned i = 0; i < ns; ++i)
-        qInfo() << "slave" << slaves[i]->psz_uri << slaves[i]->i_type;
-    libvlc_media_slaves_release(slaves, ns);
-    libvlc_media_release(m);
 }

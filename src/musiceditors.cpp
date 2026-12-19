@@ -8,13 +8,10 @@
 #include "prefs.h"
 #include "taglibopen.h"
 #include "theme.h"
-#include "version.h"
 #include "widgets.h"
 
 #include <QApplication>
 #include <QCheckBox>
-#include <QDateTime>
-#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -22,8 +19,6 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
-#include <QJsonDocument>
-#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -35,7 +30,6 @@
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QNetworkReply>
-#include <QPainter>
 #include <QPushButton>
 #include <QTimer>
 #include <QTreeWidget>
@@ -43,7 +37,6 @@
 #include <QRegularExpressionValidator>
 #include <QDropEvent>
 #include <QMimeData>
-#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>

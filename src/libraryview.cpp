@@ -8,7 +8,6 @@
 #include "musicindex.h"
 #include "durations.h"
 #include "artistimages.h"
-#include "musiceditors.h"
 #include "librarydialogs.h"
 #include "filedialogs.h"
 #include "netfeeds.h"
@@ -27,10 +26,8 @@
 #include <QDropEvent>
 #include <QMimeData>
 #include <QFile>
-#include <QStandardPaths>
 #include <QFileInfo>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -38,8 +35,6 @@
 #include <QLineEdit>
 #include <QListView>
 #include <QMenu>
-#include <QPainter>
-#include <QPainterPath>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
@@ -48,8 +43,6 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <random>
-
-#include "libraryroles.h"
 
 namespace {
 class EntryProxy : public QSortFilterProxyModel {

@@ -366,11 +366,6 @@ void HomePage::reload()
     setFilter(m_filter);
 }
 
-QWidget *HomePage::favoriteCard(int index) const
-{
-    return index >= 0 && index < m_favorites->cards.size() ? m_favorites->cards.at(index) : nullptr;
-}
-
 void HomePage::setFilter(const QString &text)
 {
     m_filter = text.trimmed();

@@ -1,6 +1,5 @@
 #include "disc.h"
 
-#include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>

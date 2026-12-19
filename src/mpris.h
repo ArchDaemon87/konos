@@ -25,10 +25,7 @@ public:
     MprisServer(Player *player, BoolFn nextEnabled, BoolFn previousEnabled, QObject *parent = nullptr);
     ~MprisServer() override;
 
-    bool isRegistered() const { return m_registered; }
-
     // Read by the adaptors.
-    Player *player() const { return m_player; }
     QString playbackStatus() const;
     QVariantMap metadata() const;
     qlonglong position() const; // microseconds

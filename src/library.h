@@ -155,7 +155,7 @@ private:
     bool loadLegacyJson(const QString &path);
     void pruneMissing(); // positions of deleted files
     void markDirty(unsigned flags, int delayMs = 800);
-    bool save(bool retryOnFail = true, const QString &markFlag = {});
+    bool save(bool retryOnFail = true);
 
     QStringList m_recent;
     QHash<QString, QPair<qint64, qint64>> m_positions; // location -> (time, length)

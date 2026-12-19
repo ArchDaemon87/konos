@@ -1,7 +1,6 @@
 #include "audiospectrum.h"
 
 #include <QCoreApplication>
-#include <QDateTime>
 
 #include <algorithm>
 #include <cmath>

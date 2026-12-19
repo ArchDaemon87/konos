@@ -1,5 +1,4 @@
 #include "widgets.h"
-#include <QStyle>
 #include "theme.h"
 
 #include <QAbstractItemView>
@@ -13,7 +12,6 @@
 #include <QLinearGradient>
 #include <QPainterPathStroker>
 #include <QPushButton>
-#include <QStyleOptionComboBox>
 #include <QToolTip>
 #include <QVBoxLayout>
 
@@ -81,12 +79,6 @@ void IconButton::setSelectedLook(bool selected)
     update();
 }
 
-void IconButton::setIconColor(const QColor &color)
-{
-    m_iconColor = color;
-    update();
-}
-
 QSize IconButton::sizeHint() const
 {
     if (m_label.isEmpty())
@@ -120,13 +112,13 @@ void IconButton::paintEvent(QPaintEvent *)
         p.setPen(Qt::NoPen);
         p.setBrush(c.selected);
         p.drawRoundedRect(r, rad, rad);
-    } else if ((m_hover || isDown()) && m_hoverBg && isEnabled()) {
+    } else if ((m_hover || isDown()) && isEnabled()) {
         p.setPen(Qt::NoPen);
         p.setBrush(c.hover);
         p.drawRoundedRect(r, rad, rad);
     }
 
-    QColor iconColor = m_iconColor.isValid() ? m_iconColor : (m_hover ? c.text : c.textDim);
+    QColor iconColor = m_hover ? c.text : c.textDim;
     if (m_active || (isCheckable() && isChecked()) || m_selected)
         iconColor = theme().accent();
     if (!isEnabled())
@@ -343,8 +335,8 @@ void SliderBar::paintEvent(QPaintEvent *)
     const QRectF t = trackRect();
     const bool horizontal = m_orientation == Qt::Horizontal;
     const double ratio = (m_value - m_min) / (m_max - m_min);
-    const QColor accent = m_neutral || !isEnabled() ? QColor(0x80, 0x80, 0x80) : theme().accent();
-    const QColor fill = m_neutral || !isEnabled() ? c.surface : theme().accentFill();
+    const QColor accent = !isEnabled() ? QColor(0x80, 0x80, 0x80) : theme().accent();
+    const QColor fill = !isEnabled() ? c.surface : theme().accentFill();
 
     if (horizontal && !m_wave.isEmpty()) {
         // Waveform: thin bars, played part in the accent colour, with a slim
@@ -471,7 +463,6 @@ void SliderBar::mousePressEvent(QMouseEvent *e)
         return;
     m_dragging = true;
     m_hoverX = -1;
-    emit sliderPressed();
     userSet(valueAt(e->position()));
     if (m_hoverTracking)
         emit hovered(valueAt(e->position()), e->position().toPoint());
@@ -514,7 +505,6 @@ void SliderBar::wheelEvent(QWheelEvent *e)
     const double step = m_step > 0 ? m_step : (m_max - m_min) / 50.0;
     const int dir = e->angleDelta().y() > 0 ? 1 : (e->angleDelta().y() < 0 ? -1 : 0);
     if (dir) {
-        emit sliderPressed();
         userSet(m_value + dir * step);
         emit sliderReleased();
     }
@@ -1095,10 +1085,7 @@ CollapsiblePanel::CollapsiblePanel(QWidget *parent) : QWidget(parent)
     m_body->setContentsMargins(20, 4, 20, 22);
     m_body->setSpacing(16);
     lay->addWidget(m_content);
-    connect(m_header, &QAbstractButton::clicked, this, [this] {
-        setExpanded(!m_expanded);
-        emit toggled(m_expanded);
-    });
+    connect(m_header, &QAbstractButton::clicked, this, [this] { setExpanded(!m_expanded); });
     connectTheme(this);
     refreshHeader();
 }
@@ -1414,5 +1401,5 @@ void LogoWidget::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     // Inset a couple of pixels: the mark's strokes touch its own edges.
-    Theme::paintLogo(&p, QRectF(rect()).adjusted(2, 2, -2, -2), theme().accent());
+    Theme::paintLogo(&p, QRectF(rect()).adjusted(2, 2, -2, -2));
 }

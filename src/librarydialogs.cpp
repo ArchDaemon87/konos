@@ -10,8 +10,6 @@
 #include "widgets.h"
 
 #include <QDir>
-#include <QDirIterator>
-#include <QDragEnterEvent>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -25,10 +23,8 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QStandardPaths>
-#include <QStyle>
 #include <QTreeWidget>
 #include <QUrl>
-#include <QVBoxLayout>
 
 using Dialog::button;
 using Dialog::caption;

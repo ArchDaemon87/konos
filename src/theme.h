@@ -99,7 +99,7 @@ public:
     QPixmap pixmap(const QString &name, const QColor &color, int size, qreal dpr = 2.0) const;
 
     // Paints the Konos mark (play button inside a K-shaped ring).
-    static void paintLogo(class QPainter *p, const QRectF &rect, const QColor &accent);
+    static void paintLogo(class QPainter *p, const QRectF &rect);
 
 signals:
     void changed();

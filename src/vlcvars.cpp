@@ -1,8 +1,6 @@
 #include "vlcvars.h"
 
 #include <QByteArray>
-#include <QDebug>
-#include <QVariant>
 
 #ifndef MODULE_STRING
 #define MODULE_STRING "konos"
@@ -92,21 +90,11 @@ bool setString(void *o, const char *name, const QString &value)
     return var_SetString(obj(o), name, utf8.constData()) == VLC_SUCCESS;
 }
 
-bool setIfExists(void *o, const char *name, Type type, const QVariant &value)
+bool setIfExists(void *o, const char *name, float value)
 {
-    if (!o || var_Type(obj(o), name) == 0)
+    if (!o || (var_Type(obj(o), name) & VLC_VAR_CLASS) != VLC_VAR_FLOAT)
         return false;
-    switch (type) {
-    case Type::Bool:
-        return setBool(o, name, value.toBool());
-    case Type::Int:
-        return setInt(o, name, value.toLongLong());
-    case Type::Float:
-        return setFloat(o, name, value.toFloat());
-    case Type::String:
-        return setString(o, name, value.toString());
-    }
-    return false;
+    return var_SetFloat(obj(o), name, value) == VLC_SUCCESS;
 }
 
 QString getString(void *o, const char *name)
@@ -126,26 +114,13 @@ qint64 getInt(void *o, const char *name, qint64 fallback)
     return var_GetInteger(obj(o), name);
 }
 
-void dumpTree(void *root, int depth)
-{
-    if (!root)
-        return;
-    vlc_list_t *list = vlc_list_children(obj(root));
-    if (!list)
-        return;
-    for (int i = 0; i < list->i_count; ++i) {
-        auto *child = static_cast<vlc_object_t *>(list->p_values[i].p_address);
-        qDebug().noquote() << QString(depth * 2, ' ') + QString::fromUtf8(child->obj.object_type);
-        dumpTree(child, depth + 1);
-    }
-    vlc_list_release(list);
-}
-
 QList<Module> modules()
 {
     QList<Module> out;
     size_t n = 0;
     module_t **list = module_list_get(&n);
+    if (!list)
+        return out;
     for (size_t i = 0; i < n; ++i) {
         const module_t *m = list[i];
         const char *cap = module_get_capability(m);

@@ -31,7 +31,7 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        Theme::paintLogo(&p, QRectF(rect()), theme().accent());
+        Theme::paintLogo(&p, QRectF(rect()));
     }
 };
 

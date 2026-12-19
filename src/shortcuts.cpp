@@ -9,11 +9,9 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
-#include <QStyle>
 #include <QVBoxLayout>
 
 // ---------------------------------------------------------------------------
@@ -212,7 +210,6 @@ public:
         m_key = k;
         update();
     }
-    bool isCapturing() const { return m_capturing; }
 
 signals:
     void captured(const QKeySequence &seq); // empty: removed

@@ -3,7 +3,6 @@
 #include "prefs.h"
 #include "version.h"
 
-#include <QDateTime>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>

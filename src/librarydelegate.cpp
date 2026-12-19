@@ -3,53 +3,15 @@
 // mouse, how tall is this row, where do the columns sit).
 
 #include "libraryview.h"
-#include "collation.h"
 #include "librarydetails.h"
 #include "libraryroles.h"
-#include "homepage.h"
-#include "albumpanel.h"
-#include "musicindex.h"
-#include "durations.h"
-#include "artistimages.h"
-#include "musiceditors.h"
-#include "librarydialogs.h"
-#include "filedialogs.h"
 #include "netfeeds.h"
-#include "showpresets.h"
 #include "prefs.h"
 #include "theme.h"
 #include "widgets.h"
 
-#include <QAbstractItemView>
-#include <QAction>
-#include <QActionGroup>
-#include <QApplication>
-#include <QCollator>
-#include <QDesktopServices>
-#include <QDir>
-#include <QDropEvent>
-#include <QMimeData>
-#include <QFile>
-#include <QFileInfo>
-#include <QPointer>
-#include <QRegularExpression>
-#include <QHBoxLayout>
-#include <QInputDialog>
-#include <QKeyEvent>
-#include <QLabel>
-#include <QLineEdit>
-#include <QListView>
-#include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
-#include <QScrollBar>
-#include <QSortFilterProxyModel>
-#include <QStandardItemModel>
-#include <QThread>
-#include <QTimer>
-#include <QUrl>
-#include <QVBoxLayout>
-#include <random>
 
 
 // ---------------------------------------------------------------------------

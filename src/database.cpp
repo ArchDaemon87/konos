@@ -1,5 +1,6 @@
 #include "database.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>

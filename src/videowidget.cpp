@@ -22,7 +22,6 @@
 #include <QOpenGLShaderProgram>
 #include <QPainter>
 #include <QPainterPath>
-#include <QDebug>
 
 VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent), m_player(player)
 {
@@ -974,9 +973,7 @@ void VideoWidget::paintIdle(QPainter &p)
     p.setRenderHint(QPainter::Antialiasing);
     const int s = qMin(110, height() / 5);
     const QRectF logo((width() - s) / 2.0, height() / 2.0 - s - 10, s, s);
-    QColor accent = theme().accent();
-    accent.setAlphaF(0.85);
-    Theme::paintLogo(&p, logo, accent);
+    Theme::paintLogo(&p, logo);
     QFont f = font();
     f.setPixelSize(15);
     p.setFont(f);

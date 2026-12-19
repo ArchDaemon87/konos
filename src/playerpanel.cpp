@@ -6,15 +6,11 @@
 #include "widgets.h"
 
 #include <QAction>
-#include <QDir>
-#include <QFileInfo>
 #include <QSignalBlocker>
-#include <QFile>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>

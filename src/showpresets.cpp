@@ -4,11 +4,8 @@
 #include "player.h"
 #include "prefs.h"
 
-#include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QInputDialog>
-#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocale>
 #include <QMessageBox>

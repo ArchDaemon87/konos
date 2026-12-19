@@ -74,4 +74,5 @@ private:
 
     struct Capture;
     Capture *m_capture = nullptr;
+    quint64 m_captureGen = 0;
 };

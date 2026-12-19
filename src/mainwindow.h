@@ -87,6 +87,7 @@ private:
     void showShortcuts();
     void addOpenEntries(QMenu *menu);
     void openNetwork();
+    void openNetworkWithUrls(const QStringList &urls);
     void openDisc();
     void playDisc(const Disc::Drive &drive);
     void addDiscEntries(QMenu *menu);
@@ -145,6 +146,7 @@ private:
     bool m_fullscreen = false;
     bool m_hideUi = false;
     bool m_wasMaximized = false;
+    QByteArray m_normalGeometry;
     bool m_pip = false; // picture in picture
     QByteArray m_pipRestore;
     bool m_pipWasMaximized = false;

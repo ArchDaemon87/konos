@@ -114,22 +114,30 @@ QHBoxLayout *linkRow(QLineEdit *&field, QPushButton *&use)
 void loadThumb(QObject *owner, QListWidgetItem *item, QStringList urls, std::function<bool()> stale,
                std::function<void(bool ok)> finished)
 {
-    QNetworkReply *reply = ArtSources::get(urls.takeFirst(), 30000);
-    QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
-    QObject::connect(owner, &QObject::destroyed, reply, &QNetworkReply::abort);
-    QObject::connect(reply, &QNetworkReply::finished, owner, [owner, reply, item, urls, stale, finished] {
-        if (stale())
-            return;
-        QPixmap pm;
-        if (reply->error() == QNetworkReply::NoError && pm.loadFromData(reply->readAll())) {
-            item->setIcon(QIcon(pm));
-            finished(true);
-        } else if (!urls.isEmpty()) {
-            loadThumb(owner, item, urls, stale, finished);
-        } else {
-            finished(false);
-        }
-    });
+    while (!urls.isEmpty()) {
+        QNetworkReply *reply = ArtSources::get(urls.takeFirst(), 30000);
+        if (!reply)
+            continue;
+        QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+        QObject::connect(owner, &QObject::destroyed, reply, &QNetworkReply::abort, Qt::QueuedConnection);
+        QPointer<QObject> guard(owner);
+        QObject::connect(reply, &QNetworkReply::finished, owner, [guard, reply, item, urls, stale, finished] {
+            if (!guard || stale())
+                return;
+            QPixmap pm;
+            if (!reply->property("tooBig").toBool() && reply->error() == QNetworkReply::NoError &&
+                pm.loadFromData(reply->readAll())) {
+                item->setIcon(QIcon(pm));
+                finished(true);
+            } else if (!urls.isEmpty()) {
+                loadThumb(guard, item, urls, stale, finished);
+            } else {
+                finished(false);
+            }
+        });
+        return;
+    }
+    finished(false);
 }
 
 // Searches each source and adds what it finds to the grid as it arrives,

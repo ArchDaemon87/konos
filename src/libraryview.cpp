@@ -138,8 +138,10 @@ protected:
             return byText(ArtistRole);
         case SortAlbum:
             return byText(AlbumRole);
-        case SortName:
-            return byName();
+        case SortName: {
+            const int c = textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString());
+            return c ? c < 0 : natural();
+        }
         case 2:
             return a.data(DateRole).toDateTime() < b.data(DateRole).toDateTime();
         case 3:
@@ -665,9 +667,7 @@ void LibraryView::showVideos(const QString &view)
         navigate({Section::Videos, {}, {}, {}, {}, {}, "drives"});
         return;
     }
-    const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
-    const QString path = !movies.isEmpty() && QFileInfo(movies).isDir() ? movies : QString();
-    navigate({Section::Videos, path, {}, {}, {}, {}, "videos"});
+    navigate({Section::Videos, {}, {}, {}, {}, {}, "videos"});
 }
 
 void LibraryView::showSection(Section section)

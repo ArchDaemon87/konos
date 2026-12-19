@@ -29,6 +29,8 @@ QSet<QString> &failed()
 
 float sampleMagnitude(const AVFrame *frame, int index, int channels)
 {
+    if (channels <= 0)
+        return 0.0f;
     const AVSampleFormat fmt = AVSampleFormat(frame->format);
     const bool planar = av_sample_fmt_is_planar(fmt) != 0;
     const int chCount = qBound(1, channels, 8);

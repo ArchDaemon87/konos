@@ -304,7 +304,7 @@ QWidget *stereoWiden(QWidget *parent)
     auto *b = new Binder(panel, Effects::AudioFilters);
     auto *body = panelBody(panel);
     const auto g = Effects::AudioFilters;
-    auto pct = [](double v) { return QString("%1 %").arg(v, 0, 'f', 1); };
+    auto pct = [](double v) { return QString("%1 %").arg(v * 100.0, 0, 'f', 1); };
     body->addWidget(b->slider(QObject::tr("Delay Time"), 1, 100, &EffectsData::widenDelay, g,
                               [](double v) { return QString("%1 ms").arg(v, 0, 'f', 1); }));
     body->addWidget(b->slider(QObject::tr("Feedback Gain"), 0, 0.9, &EffectsData::widenFeedback, g, pct, 9));

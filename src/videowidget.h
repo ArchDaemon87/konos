@@ -156,6 +156,7 @@ private:
     int m_locAdj1 = -1, m_locAdj2 = -1, m_locTexelY = -1, m_locPixMode = -1, m_locTexSizeY = -1;
     GLuint m_textures[3] = {0, 0, 0};
     GLuint m_pbos[3] = {0, 0, 0};
+    bool m_pboSupported = false;
     QSize m_planeSizes[3];
     GLint m_planeFormats[3] = {0, 0, 0};
     quint64 m_uploaded = 0; // serial of the frame currently in the textures

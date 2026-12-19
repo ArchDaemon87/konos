@@ -239,10 +239,14 @@ void ControlStrip::mouseMoveEvent(QMouseEvent *e)
     drag->setMimeData(mimeFor(chip.id, QString("%1:%2").arg(chip.left ? "left" : "right").arg(chip.index)));
     drag->setPixmap(dragPixmap(chip.id, chip.rect.size()));
     drag->setHotSpot(QPoint(chip.rect.width() / 2, chip.rect.height() / 2));
-    drag->exec(Qt::MoveAction);
-    // Dropped back on the bar: the drop already moved it. Anywhere else (the
-    // box, or outside the window) takes it off the bar.
-    if (drag->target() != this)
+    QPointer<ControlStrip> self(this);
+    QPointer<QDrag> dragGuard(drag);
+    const Qt::DropAction action = drag->exec(Qt::MoveAction);
+    if (!self || !dragGuard)
+        return;
+    // Dropped back on the bar: the drop already moved it. Only remove when
+    // dropped on another target (the box) — pressing Escape cancels cleanly.
+    if (action == Qt::MoveAction && dragGuard->target() != this)
         removeAt(chip.left, chip.index);
 }
 

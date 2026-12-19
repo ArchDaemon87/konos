@@ -48,6 +48,7 @@ private:
     QPushButton *m_play, *m_queue;
     OpenFn m_open;
     BrowseFn m_browse;
+    bool m_probing = false;
 };
 
 // "Info": what's known about a file, stream or folder.

@@ -168,11 +168,27 @@ struct Preset {
 
 QList<Preset> presets()
 {
+    auto resetAudioVideo = [](EffectsData &d) {
+        EffectsData fresh;
+        // Preserve the user's subtitle styling and crop-link preferences.
+        fresh.subFont = d.subFont;
+        fresh.subColor = d.subColor;
+        fresh.subOutline = d.subOutline;
+        fresh.subSize = d.subSize;
+        fresh.subSizePixels = d.subSizePixels;
+        fresh.subOutlineThickness = d.subOutlineThickness;
+        fresh.subBackgroundOpacity = d.subBackgroundOpacity;
+        fresh.subMargin = d.subMargin;
+        fresh.subEmbeddedStyle = d.subEmbeddedStyle;
+        fresh.cropLinkVertical = d.cropLinkVertical;
+        fresh.cropLinkHorizontal = d.cropLinkHorizontal;
+        d = std::move(fresh);
+    };
     return {
-        {QObject::tr("Default Preset"), [](EffectsData &d) { d = EffectsData(); }},
+        {QObject::tr("Default Preset"), [resetAudioVideo](EffectsData &d) { resetAudioVideo(d); }},
         {QObject::tr("Cinema"),
-         [](EffectsData &d) {
-             d = EffectsData();
+         [resetAudioVideo](EffectsData &d) {
+             resetAudioVideo(d);
              d.contrast = 1.08f;
              d.saturation = 1.12f;
              d.gamma = 0.95f;
@@ -183,8 +199,8 @@ QList<Preset> presets()
              d.reverbDry = 8;
          }},
         {QObject::tr("Night Mode"),
-         [](EffectsData &d) {
-             d = EffectsData();
+         [resetAudioVideo](EffectsData &d) {
+             resetAudioVideo(d);
              d.compEnabled = true;
              d.compThreshold = -20;
              d.compRatio = 6;
@@ -192,15 +208,15 @@ QList<Preset> presets()
              d.brightness = 0.92f;
          }},
         {QObject::tr("Vivid"),
-         [](EffectsData &d) {
-             d = EffectsData();
+         [resetAudioVideo](EffectsData &d) {
+             resetAudioVideo(d);
              d.saturation = 1.4f;
              d.contrast = 1.1f;
              d.sharpen = 0.25f;
          }},
         {QObject::tr("Headphones"),
-         [](EffectsData &d) {
-             d = EffectsData();
+         [resetAudioVideo](EffectsData &d) {
+             resetAudioVideo(d);
              d.spatialEnabled = true;
              d.spatialMode = 0;
          }},
@@ -312,6 +328,10 @@ void QuickSettings::showEvent(QShowEvent *e)
     refreshTracks();
     refreshDevices();
     refreshValues();
+    if (m_eqPreset) {
+        const QSignalBlocker b(m_eqPreset);
+        m_eqPreset->setCurrentIndex(fx().data().eqPreset + 1);
+    }
 }
 
 void QuickSettings::setTab(int tab)
@@ -372,10 +392,12 @@ bool QuickSettings::contains(QObject *obj) const
 
 bool QuickSettings::eventFilter(QObject *obj, QEvent *event)
 {
-    if (isVisible() && event->type() == QEvent::MouseButtonPress && obj->isWidgetType() && !contains(obj)) {
+    if (isVisible() && event->type() == QEvent::MouseButtonPress && obj->isWidgetType() && !contains(obj) &&
+        !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
         hide();
     }
-    if (isVisible() && event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+    if (isVisible() && event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape &&
+        !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
         hide();
         return true;
     }
@@ -745,6 +767,9 @@ QWidget *QuickSettings::buildAudio()
             if (i > 0) {
                 fx().d().eqEnabled = true;
                 fx().applyEqPreset(i - 1);
+            } else {
+                fx().d().eqPreset = -1;
+                fx().commit(Effects::Equalizer);
             }
         });
         b->addWidget(settingRow(tr("Equalizer Preset"), m_eqPreset));
@@ -762,6 +787,12 @@ QWidget *QuickSettings::buildAudio()
     connect(mode, &QComboBox::currentIndexChanged, this, [](int i) {
         fx().d().spatialMode = i;
         fx().commit(Effects::AudioFilters);
+    });
+    connect(&fx(), &Effects::changed, mode, [mode](Effects::Group g) {
+        if (g == Effects::AudioFilters) {
+            const QSignalBlocker b(mode);
+            mode->setCurrentIndex(fx().data().spatialMode);
+        }
     });
     b->addWidget(settingRow(tr("Spatial Audio Mode"), mode));
     b->addWidget(FxPanels::reverb(effects));
@@ -952,8 +983,11 @@ QWidget *QuickSettings::buildSubtitles()
     // The slider moves freely and applies when let go (each change reopens the item).
     connect(pxSlider, &SliderBar::valueChanged, this, [pxBox](double v) { pxBox->setText(QString("%1 px").arg(int(v))); });
     connect(pxSlider, &SliderBar::sliderReleased, this, [=] {
-        fx().d().subSizePixels = int(pxSlider->value());
-        styleChanged();
+        const int px = int(pxSlider->value());
+        if (px != fx().data().subSizePixels) {
+            fx().d().subSizePixels = px;
+            styleChanged();
+        }
     });
     connect(pxBox, &QLineEdit::editingFinished, this, [=] {
         bool ok = false;
@@ -994,8 +1028,11 @@ QWidget *QuickSettings::buildSubtitles()
     showBg();
     connect(bgSlider, &SliderBar::valueChanged, this, [bgBox](double v) { bgBox->setText(QString("%1%").arg(int(v))); });
     connect(bgSlider, &SliderBar::sliderReleased, this, [=] {
-        fx().d().subBackgroundOpacity = int(std::lround(bgSlider->value() * 255 / 100));
-        styleChanged();
+        const int op = int(std::lround(bgSlider->value() * 255 / 100));
+        if (op != fx().data().subBackgroundOpacity) {
+            fx().d().subBackgroundOpacity = op;
+            styleChanged();
+        }
     });
     connect(bgBox, &QLineEdit::editingFinished, this, [=] {
         bool ok = false;

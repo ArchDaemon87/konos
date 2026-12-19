@@ -372,6 +372,15 @@ void VideoWidget::initializeGL()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     glGenBuffers(3, m_pbos);
+    // Probe PBO support once at context initialization instead of calling glGetError() per frame.
+    while (glGetError() != GL_NO_ERROR) {}
+    m_pboSupported = false;
+    if (m_pbos[0]) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbos[0]);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, 64, nullptr, GL_STREAM_DRAW);
+        m_pboSupported = (glGetError() == GL_NO_ERROR);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
     m_uploaded = 0;
     disconnect(m_glDestroyConn);
     m_glDestroyConn = connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
@@ -392,6 +401,7 @@ void VideoWidget::releaseGL()
     if (hasCtx && (m_pbos[0] || m_pbos[1] || m_pbos[2]))
         glDeleteBuffers(3, m_pbos);
     m_pbos[0] = m_pbos[1] = m_pbos[2] = 0;
+    m_pboSupported = false;
     if (hasCtx && m_vbo.isCreated())
         m_vbo.destroy();
     delete m_program;
@@ -430,16 +440,11 @@ bool VideoWidget::paintVideo()
                 const size_t bytes = size_t(f.pitches[i]) * size_t(size.height());
 
                 glBindTexture(GL_TEXTURE_2D, m_textures[i]);
-                bool usePbo = false;
-                if (m_pbos[i]) {
+                const bool usePbo = m_pboSupported && m_pbos[i];
+                if (usePbo) {
                     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbos[i]);
                     glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(bytes), nullptr, GL_STREAM_DRAW);
-                    if (glGetError() == GL_NO_ERROR) {
-                        glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), f.planes[i]);
-                        usePbo = true;
-                    } else {
-                        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-                    }
+                    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), f.planes[i]);
                 }
                 const void *srcPtr = usePbo ? nullptr : static_cast<const void *>(f.planes[i]);
                 if (size != m_planeSizes[i] || internalFmt != m_planeFormats[i]) {

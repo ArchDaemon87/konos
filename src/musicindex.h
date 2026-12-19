@@ -69,6 +69,8 @@ public:
     QList<Group> groups(Field field) const { return groups(field, Within()); }
     QList<Track> tracksIn(Field field, const QString &key, const Within &within) const;
     QList<Track> tracksIn(Field field, const QString &key) const { return tracksIn(field, key, Within()); }
+    bool hasTrackIn(Field field, const QString &key) const;
+    QString firstTrackPathIn(Field field, const QString &key) const;
     QString groupName(Field field, const QString &key) const;
     // Up to n song paths per group, in one pass (for finding artist folders).
     QHash<QString, QStringList> samplePaths(Field field, int n) const;
@@ -110,6 +112,7 @@ private:
     QHash<QString, Track> m_tracks;
     QSet<QString> m_excluded;
     QSet<QString> m_pendingDeletes; // paths deleted while a scan is in flight
+    QString m_pendingMigrationFlag;
     bool m_loaded = false, m_scanning = false, m_rescanAgain = false;
     quint64 m_scanGen = 0;
     std::atomic<bool> m_cancel{false};

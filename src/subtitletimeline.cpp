@@ -62,6 +62,11 @@ void SubtitleTimeline::showEvent(QShowEvent *e)
 void SubtitleTimeline::hideEvent(QHideEvent *e)
 {
     m_tick.stop();
+    if (m_dragging) {
+        m_dragging = false;
+        setCursor(Qt::OpenHandCursor);
+    }
+    m_wheelAccum = 0;
     QWidget::hideEvent(e);
 }
 
@@ -71,6 +76,8 @@ void SubtitleTimeline::refresh()
         return;
     m_key.clear();
     m_status.clear();
+    m_time = m_player->time();
+    m_since.restart();
     const QString location = m_player->location();
     Waveform::instance().peaks(location); // starts decoding the sound if needed
     m_wave = Waveform::supports(location) ? Waveform::instance().detail(location) : QVector<float>{};
@@ -270,7 +277,10 @@ void SubtitleTimeline::mouseMoveEvent(QMouseEvent *e)
 {
     if (!m_dragging)
         return;
-    const double msPerPx = double(m_span) / lane().width();
+    const qreal w = lane().width();
+    if (w <= 0.0)
+        return;
+    const double msPerPx = double(m_span) / w;
     // Moving the lines right makes them appear later: a larger delay. 10 ms steps.
     qint64 delay = m_dragDelay + qint64((e->position().x() - m_dragX) * msPerPx);
     delay = qBound(qint64(-600000), (delay / 10) * 10, qint64(600000));
@@ -287,9 +297,13 @@ void SubtitleTimeline::mouseReleaseEvent(QMouseEvent *)
 
 void SubtitleTimeline::wheelEvent(QWheelEvent *e)
 {
-    const int steps = e->angleDelta().y() / 120;
-    if (!steps)
+    m_wheelAccum += e->angleDelta().y();
+    const int steps = m_wheelAccum / 120;
+    if (!steps) {
+        e->accept();
         return;
+    }
+    m_wheelAccum -= steps * 120;
     double span = double(m_span);
     for (int i = 0; i < qAbs(steps); ++i)
         span = steps > 0 ? span / 1.25 : span * 1.25; // up: closer

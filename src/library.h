@@ -174,6 +174,7 @@ private:
     QSet<QString> m_dirtyPositions;
     QSet<QString> m_dirtyMeta;
     QSet<QString> m_dirtyFolders;
+    QString m_pendingMigrationFlag;
     bool m_positionsReset = false;
     bool m_metaReset = false;
     bool m_foldersReset = false;

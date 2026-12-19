@@ -77,4 +77,5 @@ private:
     QNetworkAccessManager *m_net;
     QQueue<std::function<void()>> m_queue;
     QTimer m_pace;
+    quint64 m_authGen = 0;
 };

@@ -587,6 +587,8 @@ void MainWindow::setFullscreen(bool on)
     m_awayTimer.stop();
     if (on) {
         m_wasMaximized = isMaximized();
+        if (!m_pip)
+            m_normalGeometry = saveGeometry();
         if (m_view != View::Player)
             m_view = View::Player;
         if (m_pip)
@@ -1048,13 +1050,20 @@ void MainWindow::openFolder()
 
 void MainWindow::openNetwork()
 {
+    openNetworkWithUrls({});
+}
+
+void MainWindow::openNetworkWithUrls(const QStringList &urls)
+{
     auto *dialog = new NetworkStreamOverlay(
         this,
-        [this](const QStringList &urls, bool play) { play ? playItems(urls, 0) : enqueue(urls); },
+        [this](const QStringList &items, bool play) { play ? playItems(items, 0) : enqueue(items); },
         [this](const QString &kind, const QString &url) {
             showLibrary(Section::Network);
             m_library->showNetwork((kind == "channels" ? "m3u:" : "rss:") + url);
         });
+    if (!urls.isEmpty())
+        dialog->setUrls(urls);
     dialog->open();
 }
 
@@ -1198,9 +1207,7 @@ void MainWindow::openClipboard()
         m_toast->show(tr("There's no address or file on the clipboard."), {}, {}, 2500);
         return;
     }
-    openNetwork();
-    if (auto *dialog = findChild<NetworkStreamOverlay *>())
-        dialog->setUrls(files + other);
+    openNetworkWithUrls(files + other);
 }
 
 bool MainWindow::writePlaylist(const QString &path)
@@ -1777,6 +1784,11 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     // Edge resizing for the frameless window.
     static bool overridden = false;
     static Qt::CursorShape currentShape = Qt::ArrowCursor;
+    if (overridden && (isMaximized() || isFullScreen())) {
+        QApplication::restoreOverrideCursor();
+        overridden = false;
+        currentShape = Qt::ArrowCursor;
+    }
     if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove) && !isMaximized() &&
         !isFullScreen() && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *me = static_cast<QMouseEvent *>(event);
@@ -1879,9 +1891,12 @@ void MainWindow::closeEvent(QCloseEvent *e)
     savePosition();
     saveSession();
     QSettings s;
+    const QByteArray geom = (m_fullscreen && !m_normalGeometry.isEmpty()) ? m_normalGeometry
+                            : (m_pip && !m_pipRestore.isEmpty())          ? m_pipRestore
+                                                                          : saveGeometry();
     if (m_fullscreen)
         setFullscreen(false);
-    s.setValue("window/geometry", saveGeometry());
+    s.setValue("window/geometry", geom);
     if (m_inhibitCookie) {
         QDBusMessage msg = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),

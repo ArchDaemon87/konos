@@ -93,7 +93,14 @@ PortalFilePicker::PortalFilePicker(QObject *parent, const QDBusConnection &bus)
     // never emit Response, so fail the pending pick instead of hanging forever.
     connect(&m_portalWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &, const QString &oldOwner, const QString &newOwner) {
-                if (m_active && (oldOwner == m_portalOwner || newOwner != m_portalOwner))
+                if (!m_active)
+                    return;
+                // D-Bus activation: portal wasn't running yet when pick() started.
+                if (m_portalOwner.isEmpty() && !newOwner.isEmpty()) {
+                    m_portalOwner = newOwner;
+                    return;
+                }
+                if (oldOwner == m_portalOwner || newOwner != m_portalOwner)
                     finish({}, tr("The desktop file portal stopped answering."));
             });
 }

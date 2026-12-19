@@ -45,9 +45,11 @@ private:
     void fetch(const QString &name, const QString &url);
     void done(const QString &name, const QByteArray &data);
 
+    QString m_cacheDir;
+    QSet<QString> m_diskFiles; // filenames in m_cacheDir, avoids O(artists) stat() storms
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
-    QHash<QString, QString> m_known; // name -> file ("" = none)
+    QHash<QString, QString> m_known; // normalised(name) -> file ("" = none)
     bool m_busy = false;
     QTimer m_pace;
 };

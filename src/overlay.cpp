@@ -22,7 +22,9 @@ void Overlay::open()
     layoutPanel();
     show();
     raise();
-    setFocus();
+    // Preserve explicit child focus (e.g. text input in NewPlaylistOverlay).
+    if (!focusWidget() || !isAncestorOf(focusWidget()))
+        setFocus();
 }
 
 void Overlay::dismiss()

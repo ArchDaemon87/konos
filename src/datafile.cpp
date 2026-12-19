@@ -38,23 +38,43 @@ bool write(const QString &path, const QByteArray &data)
     return true;
 }
 
-QJsonObject readJson(const QString &path)
+QJsonObject readJson(const QString &path, bool *ok)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly))
+    if (ok)
+        *ok = true;
+    if (!QFileInfo::exists(path))
         return {};
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (ok)
+            *ok = false;
+        qWarning("Couldn't open %s: %s", qPrintable(path), qPrintable(f.errorString()));
+        return {};
+    }
     const QByteArray data = f.readAll();
+    const QFileDevice::FileError readErr = f.error();
+    const QString errStr = f.errorString();
     f.close();
+    if (readErr != QFileDevice::NoError) {
+        if (ok)
+            *ok = false;
+        qWarning("Couldn't read %s: %s", qPrintable(path), qPrintable(errStr));
+        return {};
+    }
     QJsonParseError error;
     const QJsonDocument doc = QJsonDocument::fromJson(data, &error);
     if (error.error == QJsonParseError::NoError && doc.isObject())
         return doc.object();
     // Keep it for recovery instead of letting the next save replace it.
     const QString aside = path + ".broken-" + QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss");
-    QFile::rename(path, aside);
-    asideList() << aside;
-    qWarning("%s couldn't be read (%s); kept as %s and starting fresh", qPrintable(path),
-             data.isEmpty() ? "empty" : qPrintable(error.errorString()), qPrintable(aside));
+    if (QFile::rename(path, aside)) {
+        asideList() << aside;
+        qWarning("%s couldn't be read (%s); kept as %s and starting fresh", qPrintable(path),
+                 data.isEmpty() ? "empty" : qPrintable(error.errorString()), qPrintable(aside));
+    } else {
+        qWarning("%s couldn't be read (%s); couldn't move aside to %s", qPrintable(path),
+                 data.isEmpty() ? "empty" : qPrintable(error.errorString()), qPrintable(aside));
+    }
     return {};
 }
 

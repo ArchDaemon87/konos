@@ -90,11 +90,11 @@ SoutJob::~SoutJob()
 void SoutJob::onEvent(const libvlc_event_t *event, void *opaque)
 {
     auto *self = static_cast<SoutJob *>(opaque);
-    const quint64 gen = self->m_gen;
+    const quint64 gen = self->m_gen.load(std::memory_order_acquire);
     const int type = event->type;
     const float pos = type == libvlc_MediaPlayerPositionChanged ? event->u.media_player_position_changed.new_position : -1.0f;
     QMetaObject::invokeMethod(self, [self, gen, type, pos] {
-        if (gen != self->m_gen || !self->m_mp)
+        if (gen != self->m_gen.load(std::memory_order_acquire) || !self->m_mp)
             return;
         if (type == libvlc_MediaPlayerPositionChanged) {
             if (pos >= 0.0f)
@@ -131,7 +131,7 @@ bool SoutJob::start(libvlc_instance_t *vlc, const QString &location, const QStri
     libvlc_media_release(media);
     if (!m_mp)
         return false;
-    ++m_gen;
+    m_gen.fetch_add(1, std::memory_order_acq_rel);
     libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
     libvlc_event_attach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
     libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEvent, this);
@@ -151,7 +151,8 @@ void SoutJob::stop()
 
 void SoutJob::release()
 {
-    ++m_gen;
+    m_gen.fetch_add(1, std::memory_order_acq_rel);
+    m_location.clear();
     if (m_mp) {
         libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
         libvlc_event_detach(em, libvlc_MediaPlayerPositionChanged, onEvent, this);
@@ -343,8 +344,14 @@ void ConvertJob::launch(const QStringList &args, bool canFallback)
         }
     });
     connect(proc, &QProcess::readyReadStandardError, this, [this, proc] {
-        if (proc == m_proc && m_errBuf.size() < 4096)
-            m_errBuf.append(proc->readAllStandardError());
+        // Always drain stderr so FFmpeg can never deadlock on a full OS pipe;
+        // retain only the trailing 4 KB where fatal errors are printed.
+        const QByteArray chunk = proc->readAllStandardError();
+        if (proc != m_proc || chunk.isEmpty())
+            return;
+        m_errBuf.append(chunk);
+        if (m_errBuf.size() > 4096)
+            m_errBuf = m_errBuf.right(4096);
     });
     connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
         if (proc != m_proc || m_stopping)
@@ -461,10 +468,10 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
 {
     auto *head = new QHBoxLayout;
     head->addWidget(caption(tr("Files to convert")), 1);
-    auto *add = button(tr("Add Files…"));
-    auto *remove = button(tr("Remove"));
-    head->addWidget(add);
-    head->addWidget(remove);
+    m_add = button(tr("Add Files…"));
+    m_remove = button(tr("Remove"));
+    head->addWidget(m_add);
+    head->addWidget(m_remove);
     body()->addLayout(head);
     m_list = new QListWidget;
     m_list->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -486,9 +493,9 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
     m_folder = new QLineEdit;
     m_folder->setPlaceholderText(tr("Next to each original"));
     m_folder->setFixedSize(220, 36);
-    auto *browse = button(tr("Browse"));
+    m_browse = button(tr("Browse"));
     dl->addWidget(m_folder);
-    dl->addWidget(browse);
+    dl->addWidget(m_browse);
     body()->addWidget(settingRow(tr("Save in"), dest));
 
     m_bar = progressBar();
@@ -505,23 +512,25 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
     foot->addWidget(m_start);
     body()->addLayout(foot);
 
-    connect(add, &QPushButton::clicked, this, [this] {
+    connect(m_add, &QPushButton::clicked, this, [this] {
         addFiles(FileDialogs::openFiles(this, tr("Files to convert"),
                                         QStandardPaths::writableLocation(QStandardPaths::MoviesLocation), mediaFilter()));
     });
-    connect(remove, &QPushButton::clicked, this, [this] { qDeleteAll(m_list->selectedItems()); });
-    connect(browse, &QPushButton::clicked, this, [this] {
+    connect(m_remove, &QPushButton::clicked, this, [this] { qDeleteAll(m_list->selectedItems()); });
+    connect(m_browse, &QPushButton::clicked, this, [this] {
         const QString dir = FileDialogs::existingDirectory(this, tr("Save converted files in"), m_folder->text());
         if (!dir.isEmpty())
             m_folder->setText(dir);
     });
     connect(m_profile, &QComboBox::currentIndexChanged, this,
-            [this](int i) { m_size->setEnabled(profiles().value(i).video); });
+            [this](int i) { m_size->setEnabled(!m_job->isRunning() && profiles().value(i).video); });
     connect(m_start, &QPushButton::clicked, this, &ConvertOverlay::start);
     connect(m_cancel, &QPushButton::clicked, this, [this] {
         if (m_job->isRunning()) {
             m_job->stop();
-            QFile::remove(m_dest); // half a file is no use
+            if (!m_dest.isEmpty())
+                QFile::remove(m_dest); // half a file is no use
+            m_dest.clear();
             finish(tr("Cancelled. %1 of %2 converted.").arg(m_done).arg(m_list->count()));
         } else {
             close();
@@ -531,17 +540,41 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
         m_bar->setValue(int((m_at + pos) / qMax(1, m_list->count()) * 1000));
     });
     connect(m_job, &ConvertJob::finished, this, [this](bool ok, const QString &error) {
+        QListWidgetItem *item = m_list->item(m_at);
         if (ok) {
             ++m_done;
-            m_list->item(m_at)->setText(QFileInfo(m_dest).fileName() + "  ✓");
+            if (item)
+                item->setText(QFileInfo(m_dest).fileName() + "  ✓");
         } else {
             ++m_failed;
-            QFile::remove(m_dest);
-            m_list->item(m_at)->setText(m_list->item(m_at)->data(Qt::UserRole).toString() + "  — " + error);
+            if (!m_dest.isEmpty())
+                QFile::remove(m_dest);
+            if (item)
+                item->setText(item->data(Qt::UserRole).toString() + "  — " + error);
         }
+        m_dest.clear();
         next();
     });
     addFiles(files);
+}
+
+ConvertOverlay::~ConvertOverlay()
+{
+    if (m_job && m_job->isRunning()) {
+        m_job->stop();
+        if (!m_dest.isEmpty())
+            QFile::remove(m_dest);
+    }
+}
+
+void ConvertOverlay::setEditingEnabled(bool on)
+{
+    m_add->setEnabled(on);
+    m_remove->setEnabled(on);
+    m_browse->setEnabled(on);
+    m_profile->setEnabled(on);
+    m_folder->setEnabled(on);
+    m_size->setEnabled(on && profiles().value(m_profile->currentIndex()).video);
 }
 
 void ConvertOverlay::addFiles(const QStringList &files)
@@ -583,6 +616,7 @@ void ConvertOverlay::start()
     m_at = -1;
     m_done = m_failed = 0;
     m_start->setEnabled(false);
+    setEditingEnabled(false);
     m_cancel->setText(tr("Cancel"));
     m_bar->setValue(0);
     m_bar->show();
@@ -597,8 +631,13 @@ void ConvertOverlay::next()
                         : (m_done == 1 ? tr("Done: 1 file converted.") : tr("Done: %1 files converted.").arg(m_done)));
         return;
     }
+    QListWidgetItem *item = m_list->item(m_at);
+    if (!item) {
+        next();
+        return;
+    }
     const Profile p = profiles().value(m_profile->currentIndex());
-    const QString file = m_list->item(m_at)->data(Qt::UserRole).toString();
+    const QString file = item->data(Qt::UserRole).toString();
     m_dest = destinationFor(file, p);
     QDir().mkpath(QFileInfo(m_dest).path());
     m_status->setText(tr("Converting %1 of %2: %3").arg(m_at + 1).arg(m_list->count()).arg(Library::displayName(file)));
@@ -610,7 +649,8 @@ void ConvertOverlay::next()
     const qint64 durMs = Durations::probeDurationMs(file);
     if (!m_job->start(primary, fallback, durMs)) {
         ++m_failed;
-        m_list->item(m_at)->setText(Library::displayName(file) + "  — " + tr("couldn't be opened"));
+        item->setText(Library::displayName(file) + "  — " + tr("couldn't be opened"));
+        m_dest.clear();
         QMetaObject::invokeMethod(this, &ConvertOverlay::next, Qt::QueuedConnection);
     }
 }
@@ -619,6 +659,7 @@ void ConvertOverlay::finish(const QString &message)
 {
     m_status->setText(message);
     m_start->setEnabled(true);
+    setEditingEnabled(true);
     m_cancel->setText(tr("Close"));
     m_bar->setValue(1000);
 }

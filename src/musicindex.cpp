@@ -153,8 +153,11 @@ MusicIndex::MusicIndex()
         emit changed();
     });
     m_save.setSingleShot(true);
-    m_save.setInterval(2000);
-    connect(&m_save, &QTimer::timeout, this, &MusicIndex::save);
+    m_save.setInterval(5000);
+    connect(&m_save, &QTimer::timeout, this, [this] {
+        if (!save())
+            m_save.start(5000);
+    });
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
             m_cancel.store(true, std::memory_order_relaxed);
@@ -183,12 +186,37 @@ QString MusicIndex::fieldName(Field field)
     return {};
 }
 
-void MusicIndex::ensureScanned()
+void MusicIndex::ensureLoaded()
 {
     if (m_loaded)
         return;
     m_loaded = true;
     load();
+}
+
+void MusicIndex::reloadFromStorage()
+{
+    ++m_scanGen;
+    m_save.stop();
+    m_rescanAgain = false;
+    m_pendingDeletes.clear();
+    if (m_walker) {
+        m_cancel.store(true, std::memory_order_relaxed);
+        if (m_walker->isRunning())
+            m_walker->wait(2000);
+        m_walker = nullptr;
+    }
+    m_cancel.store(false, std::memory_order_relaxed);
+    m_scanning = false;
+    m_loaded = true;
+    load();
+}
+
+void MusicIndex::ensureScanned()
+{
+    if (m_loaded)
+        return;
+    ensureLoaded();
     rescan();
 }
 
@@ -205,7 +233,10 @@ void MusicIndex::load()
     if (db.flag(QStringLiteral("migrated_music")) != QLatin1String("1")) {
         const QString legacyPath = indexFile();
         if (QFileInfo::exists(legacyPath)) {
-            const QJsonObject root = DataFile::readJson(legacyPath);
+            bool readOk = true;
+            const QJsonObject root = DataFile::readJson(legacyPath, &readOk);
+            if (!readOk)
+                return;
             // Version 1 didn't store years: keep showing it, but read every file again.
             const bool stale = root.value("version").toInt() < 2;
             for (const QJsonValue &v : root.value("excluded").toArray()) {
@@ -231,9 +262,11 @@ void MusicIndex::load()
                 if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
                     m_tracks.insert(t.path, t);
             }
-            save();
+            if (!save(QStringLiteral("migrated_music")))
+                m_save.start(5000);
+        } else {
+            db.setFlag(QStringLiteral("migrated_music"), QStringLiteral("1"));
         }
-        db.setFlag(QStringLiteral("migrated_music"), QStringLiteral("1"));
         resolveAlbumArtists();
         return;
     }
@@ -270,17 +303,16 @@ void MusicIndex::load()
     resolveAlbumArtists();
 }
 
-void MusicIndex::save() const
+bool MusicIndex::save(const QString &markFlag) const
 {
     Database &db = database();
     if (!db.ensureOpen())
-        return;
+        return false;
     Database::Transaction tx(db);
     if (!tx.active())
-        return;
-    db.exec("DELETE FROM music_tracks;");
-    db.exec("DELETE FROM music_excluded;");
-    {
+        return false;
+    bool ok = db.exec("DELETE FROM music_tracks;") && db.exec("DELETE FROM music_excluded;");
+    if (ok) {
         Database::Statement ins(
             db, "INSERT OR REPLACE INTO music_tracks "
                 "(path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime) "
@@ -298,39 +330,51 @@ void MusicIndex::save() const
             ins.bindInt(9, t.year);
             ins.bindInt64(10, t.duration);
             ins.bindInt64(11, t.mtime);
-            ins.stepDone();
+            if (!ins.stepDone()) {
+                ok = false;
+                break;
+            }
         }
     }
-    {
+    if (ok) {
         Database::Statement ins(db, "INSERT OR IGNORE INTO music_excluded(path) VALUES(?1);");
         for (const QString &p : m_excluded) {
             ins.reset();
             ins.bindText(1, p);
-            ins.stepDone();
+            if (!ins.stepDone()) {
+                ok = false;
+                break;
+            }
         }
     }
-    tx.commit();
+    if (ok && !markFlag.isEmpty())
+        ok = db.setFlag(markFlag, QStringLiteral("1"));
+    return ok && tx.commit();
 }
 
-void MusicIndex::persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const
+bool MusicIndex::persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const
 {
     if (removedPaths.isEmpty() && upsertedTracks.isEmpty())
-        return;
+        return true;
     Database &db = database();
     if (!db.ensureOpen())
-        return;
+        return false;
     Database::Transaction tx(db);
     if (!tx.active())
-        return;
+        return false;
+    bool ok = true;
     if (!removedPaths.isEmpty()) {
         Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
         for (const QString &p : removedPaths) {
             del.reset();
             del.bindText(1, p);
-            del.stepDone();
+            if (!del.stepDone()) {
+                ok = false;
+                break;
+            }
         }
     }
-    if (!upsertedTracks.isEmpty()) {
+    if (ok && !upsertedTracks.isEmpty()) {
         Database::Statement ins(
             db, "INSERT OR REPLACE INTO music_tracks "
                 "(path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime) "
@@ -348,10 +392,13 @@ void MusicIndex::persistDelta(const QStringList &removedPaths, const QList<Track
             ins.bindInt(9, t.year);
             ins.bindInt64(10, t.duration);
             ins.bindInt64(11, t.mtime);
-            ins.stepDone();
+            if (!ins.stepDone()) {
+                ok = false;
+                break;
+            }
         }
     }
-    tx.commit();
+    return ok && tx.commit();
 }
 
 MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, const QString &artCacheDir)
@@ -438,12 +485,14 @@ MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, c
 
 void MusicIndex::rescan()
 {
-    m_loaded = true;
+    ensureLoaded();
     if (m_scanning) {
         m_rescanAgain = true;
         return;
     }
     m_scanning = true;
+    m_pendingDeletes.clear();
+    const quint64 gen = ++m_scanGen;
     m_notify.start();
     // Walk and parse tags with TagLib off the UI thread.
     // Track visited canonical directories so symlink loops can never hang or OOM.
@@ -455,7 +504,7 @@ void MusicIndex::rescan()
     for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it)
         known.insert(it.key(), it->mtime);
 
-    QThread *walker = QThread::create([this, roots, excluded, known, artDir] {
+    QThread *walker = QThread::create([this, roots, excluded, known, artDir, gen] {
         QSet<QString> existing;
         QList<QPair<QString, qint64>> toParse;
         QSet<QString> visitedDirs;
@@ -523,20 +572,27 @@ void MusicIndex::rescan()
         }
         if (m_cancel.load(std::memory_order_relaxed))
             return;
-        QMetaObject::invokeMethod(this, [this, existing, updated] { scanned(existing, updated); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(
+            this, [this, existing, updated, gen] { scanned(existing, updated, gen); }, Qt::QueuedConnection);
     });
     m_walker = walker;
     connect(walker, &QThread::finished, walker, &QObject::deleteLater);
     walker->start(QThread::LowPriority);
 }
 
-void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> &updated)
+void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> &updated, quint64 gen)
 {
+    if (gen != m_scanGen)
+        return;
     m_scanning = false;
+    const QSet<QString> deletedDuringScan = std::move(m_pendingDeletes);
+    m_pendingDeletes.clear();
+
     QStringList removed;
     QList<Track> upserted;
     for (auto it = m_tracks.begin(); it != m_tracks.end();) {
-        if (!existingFiles.contains(it.key()) || m_excluded.contains(QDir::cleanPath(it.key()))) {
+        const QString clean = QDir::cleanPath(it.key());
+        if (!existingFiles.contains(it.key()) || m_excluded.contains(clean) || deletedDuringScan.contains(clean)) {
             removed << it.key();
             it = m_tracks.erase(it);
         } else {
@@ -545,7 +601,8 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
     }
     upserted.reserve(updated.size());
     for (const Track &t : updated) {
-        if (m_excluded.contains(QDir::cleanPath(t.path)))
+        const QString clean = QDir::cleanPath(t.path);
+        if (m_excluded.contains(clean) || deletedDuringScan.contains(clean))
             continue;
         const Track old = m_tracks.value(t.path);
         m_tracks.insert(t.path, t);
@@ -555,7 +612,8 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
     }
     if (!removed.isEmpty() || !upserted.isEmpty()) {
         resolveAlbumArtists();
-        persistDelta(removed, upserted);
+        if (!persistDelta(removed, upserted))
+            m_save.start(5000);
     }
     m_notify.start(50);
     if (m_rescanAgain) {
@@ -566,6 +624,7 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
 
 void MusicIndex::excludeTracks(const QStringList &paths)
 {
+    ensureLoaded();
     QStringList addedExcluded;
     QStringList removedTracks;
     for (const QString &p : paths) {
@@ -583,41 +642,54 @@ void MusicIndex::excludeTracks(const QStringList &paths)
     }
     if (!addedExcluded.isEmpty() || !removedTracks.isEmpty()) {
         resolveAlbumArtists();
+        bool persisted = false;
         Database &db = database();
         if (db.ensureOpen()) {
             Database::Transaction tx(db);
             if (tx.active()) {
+                bool ok = true;
                 if (!addedExcluded.isEmpty()) {
                     Database::Statement ins(db, "INSERT OR IGNORE INTO music_excluded(path) VALUES(?1);");
                     for (const QString &p : addedExcluded) {
                         ins.reset();
                         ins.bindText(1, p);
-                        ins.stepDone();
+                        if (!ins.stepDone()) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-                if (!removedTracks.isEmpty()) {
+                if (ok && !removedTracks.isEmpty()) {
                     Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
                     for (const QString &p : removedTracks) {
                         del.reset();
                         del.bindText(1, p);
-                        del.stepDone();
+                        if (!del.stepDone()) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-                tx.commit();
+                persisted = ok && tx.commit();
             }
         }
+        if (!persisted)
+            m_save.start(5000);
         emit changed();
     }
 }
 
 void MusicIndex::removeTracks(const QStringList &paths)
 {
+    ensureLoaded();
     QStringList removedTracks;
     QStringList removedExcluded;
     for (const QString &p : paths) {
         if (p.isEmpty())
             continue;
         const QString clean = QDir::cleanPath(p);
+        if (m_scanning)
+            m_pendingDeletes.insert(clean);
         if (m_tracks.remove(p) > 0)
             removedTracks << p;
         if (clean != p && m_tracks.remove(clean) > 0)
@@ -627,29 +699,39 @@ void MusicIndex::removeTracks(const QStringList &paths)
     }
     if (!removedTracks.isEmpty() || !removedExcluded.isEmpty()) {
         resolveAlbumArtists();
+        bool persisted = false;
         Database &db = database();
         if (db.ensureOpen()) {
             Database::Transaction tx(db);
             if (tx.active()) {
+                bool ok = true;
                 if (!removedTracks.isEmpty()) {
                     Database::Statement del(db, "DELETE FROM music_tracks WHERE path = ?1;");
                     for (const QString &p : removedTracks) {
                         del.reset();
                         del.bindText(1, p);
-                        del.stepDone();
+                        if (!del.stepDone()) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-                if (!removedExcluded.isEmpty()) {
+                if (ok && !removedExcluded.isEmpty()) {
                     Database::Statement del(db, "DELETE FROM music_excluded WHERE path = ?1;");
                     for (const QString &p : removedExcluded) {
                         del.reset();
                         del.bindText(1, p);
-                        del.stepDone();
+                        if (!del.stepDone()) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-                tx.commit();
+                persisted = ok && tx.commit();
             }
         }
+        if (!persisted)
+            m_save.start(5000);
         emit changed();
     }
 }
@@ -661,12 +743,13 @@ bool MusicIndex::isExcluded(const QString &path) const
 
 void MusicIndex::clearExcluded()
 {
+    ensureLoaded();
     if (m_excluded.isEmpty())
         return;
     m_excluded.clear();
     Database &db = database();
-    if (db.ensureOpen())
-        db.exec("DELETE FROM music_excluded;");
+    if (!db.ensureOpen() || !db.exec("DELETE FROM music_excluded;"))
+        m_save.start(5000);
     emit changed();
     rescan();
 }

@@ -151,10 +151,10 @@ private:
 
     Library();
     void load();
-    void loadLegacyJson(const QString &path);
+    bool loadLegacyJson(const QString &path);
     void pruneMissing(); // positions of deleted files
     void markDirty(unsigned flags, int delayMs = 800);
-    void save();
+    bool save(bool retryOnFail = true, const QString &markFlag = {});
 
     QStringList m_recent;
     QHash<QString, QPair<qint64, qint64>> m_positions; // location -> (time, length)

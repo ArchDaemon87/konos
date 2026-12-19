@@ -115,8 +115,9 @@ void loadThumb(QObject *owner, QListWidgetItem *item, QStringList urls, std::fun
                std::function<void(bool ok)> finished)
 {
     QNetworkReply *reply = ArtSources::get(urls.takeFirst(), 30000);
+    QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    QObject::connect(owner, &QObject::destroyed, reply, &QNetworkReply::abort);
     QObject::connect(reply, &QNetworkReply::finished, owner, [owner, reply, item, urls, stale, finished] {
-        reply->deleteLater();
         if (stale())
             return;
         QPixmap pm;

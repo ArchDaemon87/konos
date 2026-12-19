@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -872,13 +873,18 @@ QWidget *SettingsOverlay::pageSubtitles()
         if (user->text().trimmed().isEmpty() || password->text().isEmpty())
             return;
         signIn->setEnabled(false);
+        QPointer<QPushButton> signInPtr(signIn);
+        QPointer<QLineEdit> passPtr(password);
+        QPointer<QLabel> statePtr(accountState);
         OpenSubtitles::instance().signIn(user->text().trimmed(), password->text(),
-                                         [signIn, password, accountState](const QString &error) {
-                                             signIn->setEnabled(true);
-                                             password->clear();
-                                             if (!error.isEmpty()) {
-                                                 accountState->setText(error);
-                                                 accountState->setVisible(true);
+                                         [signInPtr, passPtr, statePtr](const QString &error) {
+                                             if (signInPtr)
+                                                 signInPtr->setEnabled(true);
+                                             if (passPtr)
+                                                 passPtr->clear();
+                                             if (statePtr && !error.isEmpty()) {
+                                                 statePtr->setText(error);
+                                                 statePtr->setVisible(true);
                                              }
                                          });
     });

@@ -548,30 +548,29 @@ void download(QObject *context, const QString &url, std::function<void(const QBy
     const bool archive = url.contains("coverartarchive.org/") && url.endsWith("/front");
     const QStringList tries = archive ? QStringList{url + "-1200", url + "-500", url} : QStringList{url};
     auto attempt = QSharedPointer<std::function<void(int)>>::create();
+    QWeakPointer<std::function<void(int)>> weakAttempt(attempt);
     QPointer<QObject> self(context);
-    *attempt = [self, tries, done, attempt](int step) {
-        if (!self)
+    *attempt = [self, tries, done, weakAttempt](int step) {
+        auto strong = weakAttempt.toStrongRef();
+        if (!self || !strong)
             return;
         const QUrl u(tries[step]);
         const QString scheme = u.scheme().toLower();
         if (!u.isValid() || (scheme != "http" && scheme != "https") || u.host().isEmpty()) {
             done({}, QObject::tr("Invalid picture address."));
-            *attempt = nullptr;
             return;
         }
         QNetworkReply *reply = get(tries[step]);
         capReply(reply, 16 << 20);
         bindReplyLifetime(reply, self);
-        QObject::connect(reply, &QNetworkReply::finished, self, [reply, tries, done, attempt, step] {
+        QObject::connect(reply, &QNetworkReply::finished, self, [reply, tries, done, strong, step] {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             if (!reply->property("tooBig").toBool() && reply->error() == QNetworkReply::NoError) {
                 done(reply->readAll(), {});
-                *attempt = nullptr; // break the cycle
             } else if (status == 404 && step + 1 < tries.size()) {
-                (*attempt)(step + 1);
+                (*strong)(step + 1);
             } else {
                 done({}, QObject::tr("Couldn't download the picture (%1).").arg(reply->errorString()));
-                *attempt = nullptr;
             }
         });
     };

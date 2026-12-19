@@ -92,23 +92,26 @@ public:
     static DeleteResult deleteFilesFromDrive(const QStringList &paths, const QStringList &protectedRoots);
 
     // Reloads the in-memory index from SQLite (migrating music.json once if present).
-    void reloadFromStorage() { load(); }
+    void reloadFromStorage();
 
 signals:
     void changed();
 
 private:
     MusicIndex();
+    void ensureLoaded();
     void load();
-    void save() const;
-    void persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const;
-    void scanned(const QSet<QString> &existingFiles, const QList<Track> &updated);
+    bool save(const QString &markFlag = {}) const;
+    bool persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const;
+    void scanned(const QSet<QString> &existingFiles, const QList<Track> &updated, quint64 gen);
     static QString groupKey(const Track &t, Field field);
     void resolveAlbumArtists(); // fills in impliedAlbumArtist
 
     QHash<QString, Track> m_tracks;
     QSet<QString> m_excluded;
+    QSet<QString> m_pendingDeletes; // paths deleted while a scan is in flight
     bool m_loaded = false, m_scanning = false, m_rescanAgain = false;
+    quint64 m_scanGen = 0;
     std::atomic<bool> m_cancel{false};
     QPointer<QThread> m_walker;
     QTimer m_notify, m_save;

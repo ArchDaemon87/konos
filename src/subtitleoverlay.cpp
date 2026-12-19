@@ -496,7 +496,10 @@ void SubtitleOverlay::pickAlternative(int i)
         QAction *a = menu.addAction(label + QStringLiteral("  ·  ") + info.join(QStringLiteral(" · ")));
         a->setCheckable(true);
         a->setChecked(k == r.chosen);
-        connect(a, &QAction::triggered, this, [this, i, k] {
+        const int gen = m_generation;
+        connect(a, &QAction::triggered, this, [this, i, k, gen] {
+            if (m_generation != gen || i < 0 || i >= m_items.size() || k < 0 || k >= m_items[i].results.size())
+                return;
             m_items[i].chosen = k;
             updateRow(i);
         });

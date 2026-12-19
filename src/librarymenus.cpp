@@ -892,20 +892,23 @@ void LibraryView::showContextMenu(const QPoint &pos)
     if (kind == EntryKind::Folder && (path.startsWith("m3u:") || path.startsWith("rss:"))) {
         const QString url = path.mid(4);
         const bool podcast = path.startsWith("rss:");
+        const QString displayName = index.data(Qt::DisplayRole).toString();
+        const QString thumb = index.data(ThumbRole).toString();
+        const QPersistentModelIndex pIndex(index);
         menu.addAction(theme().icon("play", accent), podcast ? tr("Play Episodes") : tr("Play Channels"), this,
-                       [this, index] {
-                           const QStringList items = filesFor(index);
+                       [this, pIndex, path] {
+                           const QStringList items = pIndex.isValid() ? filesFor(pIndex) : QStringList();
                            if (items.isEmpty())
-                               navigate({Section::Network, index.data(PathRole).toString()}); // load it first
+                               navigate({Section::Network, path}); // load it first
                            else
                                emit playRequested(items, 0);
                        });
         addPinAction(menu, index);
         menu.addSeparator();
         if (podcast && !library().podcasts().contains(url))
-            menu.addAction(theme().icon("plus", accent), tr("Subscribe"), this, [url, index] {
-                library().addPodcast(url, index.data(Qt::DisplayRole).toString());
-                library().setStreamInfo(url, index.data(Qt::DisplayRole).toString(), index.data(ThumbRole).toString());
+            menu.addAction(theme().icon("plus", accent), tr("Subscribe"), this, [url, displayName, thumb] {
+                library().addPodcast(url, displayName);
+                library().setStreamInfo(url, displayName, thumb);
             });
         else if (podcast)
             menu.addAction(theme().icon("trash", accent), tr("Unsubscribe"), this, [url] {
@@ -947,8 +950,13 @@ void LibraryView::showContextMenu(const QPoint &pos)
         return;
     }
 
-    if (inQueue)
-        menu.addAction(theme().icon("play", accent), tr("Play"), this, [this, index] { activate(index); });
+    if (inQueue) {
+        const QPersistentModelIndex pIndex(index);
+        menu.addAction(theme().icon("play", accent), tr("Play"), this, [this, pIndex] {
+            if (pIndex.isValid())
+                activate(pIndex);
+        });
+    }
 
     if (!inQueue) {
         menu.addAction(theme().icon("play-next", accent), tr("Play Next"), this,
@@ -957,11 +965,14 @@ void LibraryView::showContextMenu(const QPoint &pos)
     }
     addPlaylistMenu(menu, {path});
     addPinAction(menu, index);
-    if (Library::isUrl(path) && !library().streams().contains(path) && m_loc.section == Section::Network)
-        menu.addAction(theme().icon("plus", accent), tr("Save to Network"), this, [path, index] {
-            library().setStreamInfo(path, index.data(Qt::DisplayRole).toString(), index.data(ThumbRole).toString());
-            library().addStream(path, index.data(Qt::DisplayRole).toString());
+    if (Library::isUrl(path) && !library().streams().contains(path) && m_loc.section == Section::Network) {
+        const QString displayName = index.data(Qt::DisplayRole).toString();
+        const QString thumb = index.data(ThumbRole).toString();
+        menu.addAction(theme().icon("plus", accent), tr("Save to Network"), this, [path, displayName, thumb] {
+            library().setStreamInfo(path, displayName, thumb);
+            library().addStream(path, displayName);
         });
+    }
 
     if (kind == EntryKind::Video) {
         const bool watched = library().progress(path) >= 0.95;

@@ -16,7 +16,9 @@ bool write(const QString &path, const QByteArray &data);
 // Reads a JSON file saved with write(). A file that exists but can't be read
 // as JSON is moved aside as "<name>.broken-<date>" (and a warning logged)
 // rather than being overwritten by the next save, so it can be recovered.
-QJsonObject readJson(const QString &path);
+// If ok is non-null, sets *ok = false on transient open/read I/O errors so
+// callers can avoid treating an unreadable file as empty.
+QJsonObject readJson(const QString &path, bool *ok = nullptr);
 
 // The files readJson() set aside this run, to tell the user about.
 QStringList setAside();

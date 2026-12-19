@@ -8,6 +8,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QtMath>
 
 namespace {
@@ -240,7 +241,10 @@ void AlbumTracksPanel::showMenu(int i, const QPoint &globalPos)
         del->setProperty("destructive", true);
     }
     m_hover = i;
+    QPointer<AlbumTracksPanel> self(this);
     menu.exec(globalPos);
+    if (!self)
+        return;
     m_hover = songAt(mapFromGlobal(QCursor::pos()));
     update();
 }

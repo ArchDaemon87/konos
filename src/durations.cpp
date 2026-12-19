@@ -33,7 +33,7 @@ Durations::Durations()
 {
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(2000);
-    connect(&m_saveTimer, &QTimer::timeout, this, &Durations::save);
+    connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(true); });
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &Durations::flush);
     }
@@ -42,7 +42,10 @@ Durations::Durations()
 
 void Durations::reloadFromStorage()
 {
+    ++m_epoch;
     m_saveTimer.stop();
+    m_queue.clear();
+    m_queued.clear();
     load();
 }
 
@@ -51,7 +54,7 @@ void Durations::flush()
     if (m_saveTimer.isActive())
         m_saveTimer.stop();
     if (!m_dirtyPaths.isEmpty())
-        save();
+        save(false);
 }
 
 void Durations::load()
@@ -66,7 +69,10 @@ void Durations::load()
     if (db.flag(QStringLiteral("migrated_durations")) != QLatin1String("1")) {
         const QString legacy = legacyStoreFile();
         if (QFile::exists(legacy)) {
-            const QJsonObject o = DataFile::readJson(legacy);
+            bool readOk = true;
+            const QJsonObject o = DataFile::readJson(legacy, &readOk);
+            if (!readOk)
+                return;
             for (auto it = o.begin(); it != o.end(); ++it) {
                 const QString k = it.key();
                 const qsizetype sep = k.lastIndexOf('\n');
@@ -80,17 +86,18 @@ void Durations::load()
             }
             Database::Transaction tx(db);
             if (tx.active()) {
+                bool ok = true;
                 Database::Statement ins(
                     db, "INSERT OR REPLACE INTO durations(path, mtime, duration) VALUES(?1, ?2, ?3);");
-                for (auto it = m_byPath.constBegin(); it != m_byPath.constEnd(); ++it) {
+                for (auto it = m_byPath.constBegin(); ok && it != m_byPath.constEnd(); ++it) {
                     ins.reset();
                     ins.bindText(1, it.key());
                     ins.bindInt64(2, it.value().mtime);
                     ins.bindInt64(3, it.value().ms);
-                    ins.stepDone();
+                    ok = ins.stepDone();
                 }
-                db.setFlag(QStringLiteral("migrated_durations"), QStringLiteral("1"));
-                tx.commit();
+                if (ok && db.setFlag(QStringLiteral("migrated_durations"), QStringLiteral("1")))
+                    tx.commit();
             }
             return;
         }
@@ -150,12 +157,17 @@ void Durations::pump()
 {
     while (m_inFlight < 4 && !m_queue.isEmpty()) {
         const QString path = m_queue.dequeue();
+        const quint64 epoch = m_epoch;
         ++m_inFlight;
-        QThreadPool::globalInstance()->start([this, path] {
+        QThreadPool::globalInstance()->start([this, path, epoch] {
             const qint64 ms = probeDurationMs(path);
             const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
-            QMetaObject::invokeMethod(this, [this, path, ms, mtime] {
+            QMetaObject::invokeMethod(this, [this, path, ms, mtime, epoch] {
                 --m_inFlight;
+                if (epoch != m_epoch) {
+                    pump();
+                    return;
+                }
                 m_queued.remove(path);
                 if (ms >= 0) {
                     m_byPath.insert(path, {mtime, ms});
@@ -169,16 +181,23 @@ void Durations::pump()
     }
 }
 
-void Durations::save()
+bool Durations::save(bool retryOnFail)
 {
     if (m_dirtyPaths.isEmpty())
-        return;
+        return true;
     Database &db = database();
-    if (!db.ensureOpen())
-        return;
+    if (!db.ensureOpen()) {
+        if (retryOnFail)
+            m_saveTimer.start(5000);
+        return false;
+    }
     Database::Transaction tx(db);
-    if (!tx.active())
-        return;
+    if (!tx.active()) {
+        if (retryOnFail)
+            m_saveTimer.start(5000);
+        return false;
+    }
+    bool ok = true;
     Database::Statement ins(db, "INSERT OR REPLACE INTO durations(path, mtime, duration) VALUES(?1, ?2, ?3);");
     for (const QString &path : m_dirtyPaths) {
         const auto it = m_byPath.constFind(path);
@@ -188,8 +207,16 @@ void Durations::save()
         ins.bindText(1, path);
         ins.bindInt64(2, it->mtime);
         ins.bindInt64(3, it->ms);
-        ins.stepDone();
+        if (!ins.stepDone()) {
+            ok = false;
+            break;
+        }
     }
-    if (tx.commit())
+    if (ok && tx.commit()) {
         m_dirtyPaths.clear();
+        return true;
+    }
+    if (retryOnFail)
+        m_saveTimer.start(5000);
+    return false;
 }

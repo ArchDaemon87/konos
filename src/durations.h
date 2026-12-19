@@ -29,7 +29,7 @@ private:
     Durations();
     void load();
     void pump();
-    void save();
+    bool save(bool retryOnFail = true);
 
     struct Entry {
         qint64 mtime = 0;
@@ -40,5 +40,6 @@ private:
     QQueue<QString> m_queue;
     QSet<QString> m_queued;
     int m_inFlight = 0;
+    quint64 m_epoch = 0;
     QTimer m_saveTimer;
 };

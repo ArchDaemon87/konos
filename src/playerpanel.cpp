@@ -301,11 +301,21 @@ QWidget *PlayerPanel::buildBookmarks()
         if (!item)
             return;
         m_marks->setCurrentItem(item);
+        const qint64 ms = item->data(TimeRole).toLongLong();
+        const int row = m_marks->row(item);
+        const QString loc = m_markLocation;
         QMenu menu(this);
         const QColor a = theme().accent();
-        menu.addAction(theme().icon("play", a), tr("Jump Here"), this,
-                       [this, item] { m_player->seek(item->data(TimeRole).toLongLong()); });
-        menu.addAction(theme().icon("edit", a), tr("Rename"), this, [this, item] { renameBookmark(item); });
+        menu.addAction(theme().icon("play", a), tr("Jump Here"), this, [this, ms, loc] {
+            if (m_player->location() == loc)
+                m_player->seek(ms);
+        });
+        menu.addAction(theme().icon("edit", a), tr("Rename"), this, [this, row, ms, loc] {
+            if (m_markLocation != loc)
+                return;
+            if (QListWidgetItem *cur = m_marks->item(row); cur && cur->data(TimeRole).toLongLong() == ms)
+                renameBookmark(cur);
+        });
         menu.addAction(theme().icon("trash", a), tr("Remove"), this, &PlayerPanel::removeBookmark);
         menu.exec(m_marks->viewport()->mapToGlobal(pos));
     });

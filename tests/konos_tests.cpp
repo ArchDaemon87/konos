@@ -1274,7 +1274,7 @@ void KonosTests::sqliteMigrationAndPersistence()
         "excluded": ["/music/hidden.mp3"]
     })";
     const QByteArray libraryPayload = R"({
-        "recent": ["/videos/ep1.mkv", "/videos/ep2.mkv"],
+        "recent": ["/videos/ep1.mkv", "/videos/ep2.mkv", "/videos/ep1.mkv"],
         "positions": {"/videos/ep1.mkv": [30000, 120000]},
         "playlists": [{"name": "Favorites Mix", "items": ["/music/a.flac", "/music/b.flac"]}],
         "streams": ["https://radio.example/stream.mp3"],
@@ -1359,6 +1359,21 @@ void KonosTests::sqliteMigrationAndPersistence()
     QCOMPARE(library().playlist(QStringLiteral("Roadtrip")), (QStringList{"/music/b.flac"}));
     QVERIFY(library().frequentFolders(5).contains(QDir::cleanPath(dir.path())));
     QCOMPARE(Durations::instance().duration(QStringLiteral("/videos/ep2.mkv")), qint64(150000));
+
+    // Uncommitted transactions must roll back cleanly without poisoning subsequent transactions.
+    {
+        Database::Transaction tx(database());
+        QVERIFY(tx.active());
+        QVERIFY(database().setFlag(QStringLiteral("rollback_test"), QStringLiteral("temp")));
+    }
+    QVERIFY(database().flag(QStringLiteral("rollback_test")).isEmpty());
+    {
+        Database::Transaction tx(database());
+        QVERIFY(tx.active());
+        QVERIFY(database().setFlag(QStringLiteral("rollback_test"), QStringLiteral("committed")));
+        QVERIFY(tx.commit());
+    }
+    QCOMPARE(database().flag(QStringLiteral("rollback_test")), QStringLiteral("committed"));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

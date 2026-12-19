@@ -3,6 +3,7 @@
 #include "musiceditors.h" // PanelOverlay
 
 #include <QProcess>
+#include <atomic>
 #include <functional>
 
 struct libvlc_event_t;
@@ -36,7 +37,7 @@ private:
     void release();
     libvlc_media_player_t *m_mp = nullptr;
     QString m_location;
-    quint64 m_gen = 0;
+    std::atomic<quint64> m_gen{0};
 };
 
 // Main menu → "Open Capture Device": a camera or a sound input.
@@ -96,6 +97,7 @@ class ConvertOverlay : public PanelOverlay {
     Q_OBJECT
 public:
     ConvertOverlay(const QStringList &files, QWidget *window);
+    ~ConvertOverlay() override;
 
     struct Profile {
         QString name, ext;
@@ -111,6 +113,7 @@ public:
 
 private:
     void addFiles(const QStringList &files);
+    void setEditingEnabled(bool on);
     void start();
     void next();
     void finish(const QString &message);
@@ -121,7 +124,7 @@ private:
     QLineEdit *m_folder;
     QProgressBar *m_bar;
     QLabel *m_status;
-    QPushButton *m_start, *m_cancel;
+    QPushButton *m_add, *m_remove, *m_browse, *m_start, *m_cancel;
     ConvertJob *m_job;
     int m_at = -1, m_done = 0, m_failed = 0;
     QString m_dest;

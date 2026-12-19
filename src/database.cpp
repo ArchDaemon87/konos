@@ -114,9 +114,9 @@ bool Database::initSchema()
             duration INTEGER NOT NULL DEFAULT 0,
             mtime INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_music_artist ON music_tracks(artist);
-        CREATE INDEX IF NOT EXISTS idx_music_album ON music_tracks(album, album_artist);
-        CREATE INDEX IF NOT EXISTS idx_music_genre ON music_tracks(genre);
+        DROP INDEX IF EXISTS idx_music_artist;
+        DROP INDEX IF EXISTS idx_music_album;
+        DROP INDEX IF EXISTS idx_music_genre;
 
         CREATE TABLE IF NOT EXISTS music_excluded (
             path TEXT PRIMARY KEY
@@ -229,7 +229,7 @@ Database::Transaction::Transaction(Database &db) : m_db(db)
 
 Database::Transaction::~Transaction()
 {
-    if (m_active)
+    if (m_active && m_db.raw() && sqlite3_get_autocommit(m_db.raw()) == 0)
         m_db.exec("ROLLBACK;");
 }
 
@@ -237,8 +237,15 @@ bool Database::Transaction::commit()
 {
     if (!m_active)
         return false;
-    m_active = false;
-    return m_db.exec("COMMIT;");
+    if (m_db.exec("COMMIT;")) {
+        m_active = false;
+        return true;
+    }
+    // If SQLite already rolled back (autocommit restored), don't issue a second ROLLBACK.
+    // Otherwise keep m_active = true so ~Transaction() rolls back instead of poisoning the connection.
+    if (m_db.raw() && sqlite3_get_autocommit(m_db.raw()) != 0)
+        m_active = false;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +304,11 @@ bool Database::Statement::stepDone()
     if (!m_stmt)
         return false;
     const int rc = sqlite3_step(m_stmt);
-    return rc == SQLITE_DONE || rc == SQLITE_ROW;
+    if (rc == SQLITE_DONE)
+        return true;
+    if (sqlite3 *db = sqlite3_db_handle(m_stmt))
+        qWarning("sqlite step failed (%d): %s", rc, sqlite3_errmsg(db));
+    return false;
 }
 
 QString Database::Statement::text(int col) const

@@ -15,7 +15,6 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <vector>
 
 struct libvlc_instance_t;
 struct libvlc_media_player_t;
@@ -25,7 +24,7 @@ struct libvlc_renderer_item_t;
 
 // Wraps a libVLC instance + media player. Video is rendered into memory
 // (vmem callbacks) and painted by VideoWidget, which keeps the UI fully custom
-// and works the same on X11 and Wayland.
+// on Wayland.
 class Player : public QObject {
     Q_OBJECT
 public:
@@ -179,7 +178,6 @@ public:
     };
     // Calls fn with the most recent frame while it is locked (no-op if none).
     void withFrame(const std::function<void(const Frame &)> &fn) const;
-    bool hasFrame() const;
     QSize videoSize() const; // display size
     QImage snapshot() const; // RGB copy of the current frame at display size
 
@@ -207,13 +205,8 @@ public:
 
     static QList<QPair<QString, QString>> filterModules(bool audio);
 
-    // Prints libVLC's object tree and active filter chains (developer aid).
-    void debugDump() const;
-    void debugTracks() const;
-
 signals:
     void frameReady();
-    void rendererChanged(const QString &name);
     void stateChanged(Player::State state);
     void visualizerChanged();
     void timeChanged(qint64 ms);
@@ -247,7 +240,7 @@ private:
     void applyDeinterlace();
     void applyEffects(Effects::Group group);
     void applyEqualizer();
-    void applyAudioEffects(void *target, bool setChain);
+    void applyAudioEffects(void *target);
     void applySubtitleStyle(void *target);
     void applySubtitleFilter(void *target);
     void applyAll();
@@ -340,7 +333,6 @@ private:
     PixelFormat m_pixelFormat = PixelFormat::I420;
     unsigned m_width = 0, m_height = 0;               // decoded (buffer) size
     unsigned m_displayWidth = 0, m_displayHeight = 0; // with sample aspect ratio applied
-    unsigned m_pitchY = 0, m_pitchC = 0;
     quint64 m_serial = 0; // strictly monotonic across Player's lifetime
     bool m_inMenu = false;
     std::atomic<bool> m_framePending{false};

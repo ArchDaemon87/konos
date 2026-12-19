@@ -9,11 +9,6 @@ bool EffectsData::videoAdjustDefault() const
     return hue == 0.0f && brightness == 1.0f && contrast == 1.0f && saturation == 1.0f && gamma == 1.0f;
 }
 
-bool EffectsData::adjustActive() const
-{
-    return !videoAdjustDefault();
-}
-
 Effects::Effects()
 {
     m_saveTimer.setSingleShot(true);

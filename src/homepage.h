@@ -19,7 +19,6 @@ public:
 
     void reload();
     void setFilter(const QString &text);
-    QWidget *favoriteCard(int index) const; // for the test hooks
     int itemCount() const;
 
 signals:

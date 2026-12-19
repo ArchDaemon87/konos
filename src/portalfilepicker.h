@@ -3,7 +3,6 @@
 #include "filepicker.h"
 
 #include <QDBusConnection>
-#include <QDBusObjectPath>
 #include <QDBusServiceWatcher>
 #include <QVariantMap>
 

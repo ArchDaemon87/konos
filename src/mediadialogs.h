@@ -29,7 +29,6 @@ public:
     QString location() const { return m_location; }
 
 signals:
-    void progress(double position); // 0–1
     void finished(bool ok, const QString &error);
 
 private:
@@ -51,8 +50,7 @@ public:
     struct Device {
         QString id, name;
     };
-    static QList<Device> cameras();     // /dev/videoN that capture video
-    static QList<Device> soundInputs(); // PulseAudio / PipeWire sources
+    static QList<Device> cameras(); // /dev/videoN that capture video
 
 private:
     void updateKind();

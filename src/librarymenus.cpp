@@ -2,55 +2,33 @@
 // Edit submenu that writes into song files, pins and favorites.
 
 #include "libraryview.h"
-#include "collation.h"
 #include "disc.h"
 #include "libraryroles.h"
-#include "homepage.h"
 #include "albumpanel.h"
 #include "musicindex.h"
-#include "durations.h"
 #include "artistimages.h"
 #include "musiceditors.h"
 #include "librarydialogs.h"
-#include "filedialogs.h"
-#include "netfeeds.h"
-#include "showpresets.h"
 #include "prefs.h"
 #include "theme.h"
-#include "widgets.h"
 
-#include <QAbstractItemView>
 #include <QAction>
-#include <QActionGroup>
-#include <QApplication>
-#include <QCollator>
 #include <QDesktopServices>
 #include <QDir>
-#include <QDropEvent>
-#include <QMimeData>
-#include <QFile>
 #include <QFileInfo>
-#include <QPointer>
 #include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QInputDialog>
-#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPainter>
-#include <QPainterPath>
 #include <QPushButton>
 #include <QQueue>
-#include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
-#include <QThread>
-#include <QTimer>
 #include <QUrl>
-#include <QVBoxLayout>
 #include <random>
 
 
@@ -221,7 +199,6 @@ void LibraryView::openAlbumPanel(const QString &albumPath)
     m_albumSpacer = spacer;
     m_albumHost = host;
     m_albumPanel = panel;
-    m_albumAnchor = anchor;
     m_albumWidth = gridColumns() * m_delegate->tileSize.width(); // what updateGrid() compares
     const QModelIndex at = m_proxy->mapFromSource(spacer->index());
     m_view->setIndexWidget(at, host);
@@ -243,7 +220,6 @@ void LibraryView::closeAlbumPanel(bool forget)
     if (m_albumHost)
         m_albumHost->deleteLater();
     m_model->removeRow(spacer->row());
-    m_albumAnchor = -1;
     m_albumWidth = 0;
     m_delegate->freeLayout = false;
     m_view->setUniformItemSizes(!m_delegate->musicQueue.on);

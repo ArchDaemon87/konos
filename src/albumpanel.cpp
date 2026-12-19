@@ -9,7 +9,6 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPointer>
-#include <QtMath>
 
 namespace {
 constexpr int kSide = 32;       // left and right margin

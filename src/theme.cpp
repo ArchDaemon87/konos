@@ -3,7 +3,6 @@
 #include "prefs.h"
 
 #include <QCache>
-#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -12,7 +11,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPalette>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -119,7 +117,6 @@ static const QHash<QString, QString> &iconSources()
         {"more", R"(<circle cx="5.5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.3" fill="currentColor" stroke="none"/>)"},
         {"sidebar", R"(<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><rect x="5.5" y="6.5" width="4" height="11" rx="1" fill="currentColor" stroke="none"/>)"},
         {"folder", R"(<path d="M3.5 7A2 2 0 0 1 5.5 5h3.7l2 2h7.3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>)"},
-        {"folder-up", R"(<path d="M3.5 7A2 2 0 0 1 5.5 5h3.7l2 2h7.3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 16.5v-5.5M9.5 13.3 12 10.8l2.5 2.5"/>)"},
         {"folder-plus", R"(<path d="M3.5 7A2 2 0 0 1 5.5 5h3.7l2 2h7.3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 10.5v6M9 13.5h6"/>)"},
         {"folder-fill", R"(<path d="M3.5 7A2 2 0 0 1 5.5 5h3.7l2 2h7.3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" fill="currentColor"/>)"},
         {"minimize", R"(<path d="M6 12h12"/>)"},
@@ -713,11 +710,10 @@ QIcon Theme::icon(const QString &name, const QColor &color) const
     return icon;
 }
 
-void Theme::paintLogo(QPainter *p, const QRectF &r, const QColor &accent)
+void Theme::paintLogo(QPainter *p, const QRectF &r)
 {
     // Renders the Omarchy-styled Konos SVG icon, cached per pixel size so it
     // stays razor sharp in both the title bar and the empty player view.
-    Q_UNUSED(accent);
     static QSvgRenderer renderer(QStringLiteral(":/konos.svg"));
     static QHash<int, QPixmap> scaled;
     const qreal side = qMin(r.width(), r.height());
@@ -774,7 +770,6 @@ QString Theme::styleSheet() const
 {
     const Palette &c = pal();
     const QString acc = accent().name();
-    const QString accFill = accentFill().name();
     const int delta = m_textSize - 12;
     const QString fs13 = QString::number(qMax(10, 13 + delta)) + "px";
     const QString fs14 = QString::number(qMax(11, 14 + delta)) + "px";
@@ -842,7 +837,6 @@ QComboBox QAbstractItemView { background: %surface; border: 1px solid %border; b
 QDialog { background: %chrome; }
 QMessageBox QLabel { color: %text; }
 QFrame[role="hline"] { background: %border; max-height: 1px; min-height: 1px; border: none; }
-QFrame[role="card"] { background: %surfaceAlt; border-radius: %rad; }
 QWidget#QuickSettings { background: %chrome; border-radius: %rad; border: 1px solid %border; }
 QWidget#SettingsPanel { background: %window; border-radius: %rad; }
 QWidget#SettingsNav { background: %panel; border-radius: %rad; }
@@ -871,10 +865,8 @@ QWidget#Toast QLabel { color: #e6e6e6; }
         .replace("%muted", c.textMuted.name())
         .replace("%video", c.videoBg.name())
         .replace("%scroll", tone(isDark() ? QColor(0x3a, 0x3a, 0x3a) : QColor(0xc4, 0xc4, 0xc4)).name())
-        .replace("%menu", tone(isDark() ? QColor(0x23, 0x23, 0x23) : QColor(0xfa, 0xfa, 0xfa)).name())
         .replace("%onAcc", onAccent().name())
         .replace("%accHover", accent().lighter(112).name())
-        .replace("%accFill", accFill)
         .replace("%acc", acc)
         .replace("%onDanger", onDanger().name())
         .replace("%dangerHover", (isDark() ? dangerColor().lighter(112) : dangerColor().darker(110)).name())

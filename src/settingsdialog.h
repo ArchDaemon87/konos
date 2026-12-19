@@ -16,7 +16,7 @@ class SettingsOverlay : public Overlay {
     Q_OBJECT
 public:
     enum Page { General, Interface, Privacy, Controls, Playback, Video, Audio, Subtitles, Library,
-                Network, Performance, Recording, Extensions, PageCount };
+                Network, Performance, Recording, Extensions };
 
     SettingsOverlay(Player *player, QWidget *parent);
     void open(Page page = General);

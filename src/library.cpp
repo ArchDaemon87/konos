@@ -13,7 +13,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 #include <QImageReader>
 #include <QSaveFile>
@@ -22,7 +21,6 @@
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUrl>
-#include <memory>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -294,10 +292,9 @@ void Library::markDirty(unsigned flags, int delayMs)
     m_saveTimer.start(delayMs);
 }
 
-bool Library::save(bool retryOnFail, const QString &markFlag)
+bool Library::save(bool retryOnFail)
 {
-    const QString flagToMark = !markFlag.isEmpty() ? markFlag : m_pendingMigrationFlag;
-    if (m_dirty == DirtyNone && flagToMark.isEmpty())
+    if (m_dirty == DirtyNone && m_pendingMigrationFlag.isEmpty())
         return true;
     Database &db = database();
     if (!db.ensureOpen()) {
@@ -514,8 +511,8 @@ bool Library::save(bool retryOnFail, const QString &markFlag)
         }
     }
 
-    if (ok && !flagToMark.isEmpty())
-        ok = db.setFlag(flagToMark, QStringLiteral("1"));
+    if (ok && !m_pendingMigrationFlag.isEmpty())
+        ok = db.setFlag(m_pendingMigrationFlag, QStringLiteral("1"));
 
     if (ok && tx.commit()) {
         m_dirty = DirtyNone;

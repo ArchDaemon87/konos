@@ -1,8 +1,6 @@
 #pragma once
 
-#include <QByteArray>
 #include <QString>
-#include <cstdint>
 
 struct sqlite3;
 struct sqlite3_stmt;
@@ -19,8 +17,6 @@ public:
     // Explicitly opens a specific database path (used by unit tests).
     bool openPath(const QString &path);
     void close();
-    bool isOpen() const { return m_db != nullptr; }
-    QString path() const { return m_path; }
     sqlite3 *raw() const { return m_db; }
 
     bool exec(const char *sql);
@@ -50,7 +46,6 @@ public:
         Statement(const Statement &) = delete;
         Statement &operator=(const Statement &) = delete;
 
-        bool valid() const { return m_stmt != nullptr; }
         void reset();
         void bindText(int col, const QString &v);
         void bindInt(int col, int v);

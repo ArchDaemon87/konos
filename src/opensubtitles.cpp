@@ -278,10 +278,8 @@ void OpenSubtitles::signIn(const QString &user, const QString &password, std::fu
         return;
     }
     const quint64 authGen = ++m_authGen;
-    // Sign in against the default host; the reply names the one to use.
-    // (A full URL is a test server; keep it.)
-    if (!prefs().string("opensubtitles/baseUrl").contains("://"))
-        prefs().set("opensubtitles/baseUrl", QString());
+    // Sign in against the default host; the reply names the host to use.
+    prefs().set("opensubtitles/baseUrl", QString());
     prefs().set("opensubtitles/token", QString());
     enqueue([this, user, password, done, authGen] {
         if (authGen != m_authGen) {

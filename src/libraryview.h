@@ -200,7 +200,6 @@ private:
     bool m_sortDesc = false;
     bool m_eatRelease = false; // a press on a tile button was handled; keep its release from the list
     QPoint m_menuAt;           // global position for the next context menu (a tile's ⋯ button)
-    QHash<QString, QString> m_sortFor; // non-music lists: "key,desc" per section
 
     QStringList m_queue;
     QSet<QString> m_queueSet;
@@ -238,7 +237,7 @@ private:
     QStandardItem *m_albumSpacer = nullptr; // the full-width row they sit on
     QPointer<QWidget> m_albumHost;
     QPointer<AlbumTracksPanel> m_albumPanel;
-    int m_albumAnchor = -1, m_albumWidth = 0; // where and how wide it was laid out
+    int m_albumWidth = 0; // how wide it was laid out
     QLabel *m_count;
     class SegmentedToggle *m_artistArt = nullptr; // Artists: artist images or album covers
     QLabel *m_title = nullptr;

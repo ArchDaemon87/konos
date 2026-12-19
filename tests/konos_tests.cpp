@@ -82,12 +82,12 @@ QStringList placeholders(const QString &text)
     return found;
 }
 
-// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// Every text the sources hand to tr(), and whether a call passes it
 // a count. Walks code a token at a time, skipping comments and raw string literals.
 QMap<QString, bool> translatables(const QString &folder, QStringList *problems)
 {
     QMap<QString, bool> found;
-    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.cpp", "*.h"}, QDir::Files)) {
         QFile file(info.filePath());
         if (!file.open(QIODevice::ReadOnly))
             continue;

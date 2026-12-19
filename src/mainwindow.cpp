@@ -16,9 +16,6 @@
 #include "miniplayer.h"
 #include "netfeeds.h"
 #include "durations.h"
-#include <QAbstractItemView>
-#include <QListView>
-#include <QListWidget>
 #include "chrome.h"
 #include "effects.h"
 #include "filedialogs.h"
@@ -28,17 +25,14 @@
 #include "prefs.h"
 #include "quicksettings.h"
 #include "settingsdialog.h"
-#include "opensubtitles.h"
 #include "subtitleoverlay.h"
 #include "theme.h"
-#include "version.h"
 #include "videowidget.h"
 #include "widgets.h"
 
 #include <QAction>
 #include <QActionGroup>
 #include <QClipboard>
-#include <QElapsedTimer>
 #include <QSaveFile>
 #include <QTextStream>
 #include <QUrl>
@@ -53,15 +47,12 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QFileInfo>
-#include <QPushButton>
-#include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QMenu>
-#include <QPainter>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QSettings>
@@ -71,7 +62,6 @@
 #include <QVBoxLayout>
 #include <QWindow>
 #include <random>
-#include <vlc/vlc.h>
 
 static constexpr int kResizeBorder = 6;
 

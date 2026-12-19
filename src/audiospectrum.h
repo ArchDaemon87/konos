@@ -8,7 +8,6 @@
 
 #include <array>
 #include <atomic>
-#include <cstdint>
 
 // Live 60 FPS audio spectrum analyzer using a radix-2 FFT on PCM captured from
 // Konos's PulseAudio/PipeWire stream. Pure FFT band computation is exposed as a

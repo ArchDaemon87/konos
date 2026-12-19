@@ -66,7 +66,6 @@ struct EffectsData {
     int subMargin = 0;             // pixels up from the bottom of the picture
     bool subEmbeddedStyle = true;  // use the fonts/colours/positions the subtitles bring
 
-    bool adjustActive() const;
     bool videoAdjustDefault() const;
 };
 

@@ -19,11 +19,9 @@
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QPainter>
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
@@ -1151,7 +1149,7 @@ QWidget *SettingsOverlay::pageExtensions()
     auto *v = pageLayout(page);
     page->setObjectName("ExtensionsContent");
     v->addWidget(sectionHeading(tr("About")));
-    v->addWidget(note(tr("Konos Media Player %1").arg(QStringLiteral(KONOS_VERSION_LABEL KONOS_EDITION))));
+    v->addWidget(note(tr("Konos Media Player %1").arg(QStringLiteral(KONOS_VERSION_LABEL " · " KONOS_EDITION))));
     v->addWidget(note(tr("libVLC %1 · %2").arg(QString::fromUtf8(libvlc_get_version()),
                                                 QString::fromUtf8(libvlc_get_compiler()))));
     v->addWidget(note(tr("The filter modules below come from VLC's plugin folder and power the audio and "

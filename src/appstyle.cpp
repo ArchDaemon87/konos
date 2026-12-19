@@ -193,15 +193,11 @@ int AppStyle::styleHint(StyleHint hint, const QStyleOption *option, const QWidge
 
 QIcon AppStyle::standardIcon(StandardPixmap icon, const QStyleOption *option, const QWidget *widget) const
 {
-    // The file dialog's toolbar and places, drawn with the app's line icons.
+    // Standard Qt widget icons drawn with the app's line icons.
     const char *name = nullptr;
     switch (icon) {
     case SP_ArrowBack: name = "arrow-left"; break;
     case SP_ArrowForward: name = "arrow-right"; break;
-    case SP_FileDialogToParent: name = "folder-up"; break;
-    case SP_FileDialogNewFolder: name = "folder-plus"; break;
-    case SP_FileDialogListView: name = "grid"; break;
-    case SP_FileDialogDetailedView: name = "listview"; break;
     case SP_DirIcon:
     case SP_DirClosedIcon:
     case SP_DirOpenIcon: name = "folder-fill"; break;

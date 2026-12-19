@@ -49,6 +49,7 @@ checkdepends=(
 optdepends=(
   'libdvdcss: playback of encrypted DVDs'
   'vlc-plugin-x264: H.264 re-encoding for HTTP network streaming'
+  'vlc-plugin-zvbi: V4L2 camera capture support'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')

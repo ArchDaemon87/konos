@@ -3,7 +3,7 @@ name: Test
 on:
   pull_request:
   push:
-    branches: [main, master, omarchy]
+    branches: [main, master]
 
 permissions:
   contents: read

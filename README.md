@@ -78,7 +78,7 @@ cmake --install build --prefix ~/.local
 
 ## Packaging
 
-Konos is packaged in `omacom/omarchy-pkgs` under `pkgbuilds/konos/`. Releases are tagged as `v<version>` on [GitHub Releases](https://github.com/TheDoodAbides87/konos/releases).
+Konos is packaged in `omacom/omarchy-pkgs` under `pkgbuilds/konos/`. Releases are tagged as `v<version>` on [GitHub Releases](https://github.com/ArchDaemon87/konos/releases).
 
 ## Credits & license
 

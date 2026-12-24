@@ -13,6 +13,6 @@
 #define KONOS_EDITION "Omarchy"
 
 // Project and release URLs on GitHub (packaged for Omarchy via omacom/omarchy-pkgs).
-#define KONOS_PROJECT_PATH "TheDoodAbides87/konos"
+#define KONOS_PROJECT_PATH "ArchDaemon87/konos"
 #define KONOS_PROJECT_URL "https://github.com/" KONOS_PROJECT_PATH
 #define KONOS_RELEASES_URL KONOS_PROJECT_URL "/releases"

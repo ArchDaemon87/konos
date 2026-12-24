@@ -6,7 +6,7 @@ pkgver=0.8.2
 pkgrel=1
 pkgdesc='A modern desktop media player for videos, music, discs, and streams, built for Omarchy'
 arch=('x86_64' 'aarch64')
-url='https://github.com/TheDoodAbides87/konos'
+url='https://github.com/ArchDaemon87/konos'
 license=('MIT')
 depends=(
   'qt6-base'

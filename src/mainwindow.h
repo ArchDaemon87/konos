@@ -161,6 +161,7 @@ private:
 
     QStringList m_queue;
     int m_index = -1;
+    quint64 m_playGen = 0;
     qint64 m_forcedStart = -1; // the next playIndex starts here instead of guessing
     QList<int> m_shuffleHistory;
     QString m_current;

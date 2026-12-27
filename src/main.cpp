@@ -77,7 +77,9 @@ int main(int argc, char *argv[])
     QApplication::setApplicationName("konos");
     QApplication::setOrganizationName("konos");
     QApplication::setApplicationDisplayName("Konos Media Player");
-    QApplication::setApplicationVersion(KONOS_VERSION "-" KONOS_CHANNEL);
+    QApplication::setApplicationVersion(QStringLiteral(KONOS_CHANNEL).isEmpty()
+                                            ? QStringLiteral(KONOS_VERSION)
+                                            : QStringLiteral(KONOS_VERSION "-" KONOS_CHANNEL));
     QApplication::setDesktopFileName(KONOS_APP_ID);
     QApplication app(argc, argv);
 

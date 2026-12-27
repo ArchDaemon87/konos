@@ -60,12 +60,18 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     });
 
     m_spectrum = new AudioSpectrum(this);
-    // Unified refresh-synced animation timer for both vinyl and visualizer so
-    // enabling both never doubles paintGL() repaints.
+    // Drive continuous animations 1:1 from QOpenGLWidget::frameSwapped so every
+    // frame is phase-locked to Wayland/compositor vsync with zero timer beating.
+    // m_animTimer serves only as a fallback watchdog if frameSwapped doesn't fire.
     m_animTimer = new QTimer(this);
+    m_animTimer->setSingleShot(true);
     m_animTimer->setTimerType(Qt::PreciseTimer);
-    m_animTimer->setInterval(16);
-    connect(m_animTimer, &QTimer::timeout, this, &VideoWidget::stepAnimation);
+    m_animTimer->setInterval(24);
+    connect(m_animTimer, &QTimer::timeout, this, [this] {
+        if (m_animRunning && isRendered())
+            update();
+    });
+    connect(this, &QOpenGLWidget::frameSwapped, this, &VideoWidget::onFrameSwapped);
     connect(player, &Player::videoSizeChanged, this, [this](const QSize &sz) {
         if (!sz.isEmpty() && !m_player->visualizerActive()) {
             // Release music-only pixmaps while watching video.
@@ -122,9 +128,9 @@ int VideoWidget::frameIntervalMs() const
 
 void VideoWidget::syncRefreshRate()
 {
-    const int ms = frameIntervalMs();
-    if (m_animTimer && m_animTimer->interval() != ms)
-        m_animTimer->setInterval(ms);
+    const int watchdogMs = frameIntervalMs() + 10;
+    if (m_animTimer && m_animTimer->interval() != watchdogMs)
+        m_animTimer->setInterval(watchdogMs);
 }
 
 void VideoWidget::showEvent(QShowEvent *e)
@@ -140,9 +146,10 @@ void VideoWidget::showEvent(QShowEvent *e)
 
 void VideoWidget::hideEvent(QHideEvent *e)
 {
+    m_animRunning = false;
     m_animTimer->stop();
-    m_vinylStep = 0;
-    m_spectrumStep = 0;
+    m_vinylStepNs = 0;
+    m_spectrumStepNs = 0;
     m_spectrum->setActive(false);
     QOpenGLWidget::hideEvent(e);
 }
@@ -197,15 +204,26 @@ void VideoWidget::updateAnimTimer()
     }
 
     if (rendered && (wantSpecAnim || m_spectrumVisible || wantVinylAnim)) {
-        if (!m_animTimer->isActive()) {
-            m_vinylStep = 0;
-            m_spectrumStep = 0;
+        if (!m_animRunning) {
+            m_animRunning = true;
+            m_vinylStepNs = 0;
+            m_spectrumStepNs = 0;
             m_animTimer->start();
+            update();
         }
     } else {
+        m_animRunning = false;
         m_animTimer->stop();
-        m_vinylStep = 0;
-        m_spectrumStep = 0;
+        m_vinylStepNs = 0;
+        m_spectrumStepNs = 0;
+    }
+}
+
+void VideoWidget::onFrameSwapped()
+{
+    if (m_animRunning && isRendered()) {
+        m_animTimer->start();
+        QMetaObject::invokeMethod(this, qOverload<>(&QWidget::update), Qt::QueuedConnection);
     }
 }
 
@@ -785,6 +803,18 @@ void VideoWidget::paintGL()
         return;
     }
 
+    if (m_animRunning) {
+        const qint64 nowNs = m_animClock.nsecsElapsed();
+        const bool vinylActive = stepVinyl(nowNs);
+        const bool specActive = stepSpectrum(nowNs);
+        if (!vinylActive && !specActive) {
+            m_animRunning = false;
+            m_animTimer->stop();
+        } else {
+            m_animTimer->start();
+        }
+    }
+
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     if (m_player->hasMedia() && m_player->state() != Player::Error) {
@@ -918,25 +948,34 @@ void VideoWidget::paintAudio(QPainter &p)
     const QRectF art((width() - side) / 2.0, (height() - side) / 2.0 - 40, side, side);
     if (m_vinylOut > 0.001)
         paintVinyl(p, art); // before the sleeve: only the part past its edge shows
-    QPainterPath clip;
-    clip.addRoundedRect(art, 12, 12);
     if (!m_art.isNull()) {
         const qreal dpr = devicePixelRatioF();
         const QSize targetPx(qRound(side * dpr), qRound(side * dpr));
         if (m_artScaled.isNull() || m_artScaledPx != targetPx || !qFuzzyCompare(m_artScaledDpr, dpr)) {
+            // Pre-bake the 12px rounded corners once so every animation frame
+            // blits a single texture without an OpenGL stencil clip pass.
             QPixmap scaled = m_art.scaled(targetPx, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
             scaled = scaled.copy((scaled.width() - targetPx.width()) / 2, (scaled.height() - targetPx.height()) / 2,
                                  targetPx.width(), targetPx.height());
             scaled.setDevicePixelRatio(dpr);
-            m_artScaled = scaled;
+            QPixmap rounded(targetPx);
+            rounded.setDevicePixelRatio(dpr);
+            rounded.fill(Qt::transparent);
+            QPainter rp(&rounded);
+            rp.setRenderHint(QPainter::Antialiasing);
+            QPainterPath roundClip;
+            roundClip.addRoundedRect(QRectF(0, 0, side, side), 12, 12);
+            rp.setClipPath(roundClip);
+            rp.drawPixmap(0, 0, scaled);
+            rp.end();
+            m_artScaled = rounded;
             m_artScaledPx = targetPx;
             m_artScaledDpr = dpr;
         }
-        p.save();
-        p.setClipPath(clip);
         p.drawPixmap(art.topLeft(), m_artScaled);
-        p.restore();
     } else {
+        QPainterPath clip;
+        clip.addRoundedRect(art, 12, 12);
         p.fillPath(clip, theme().tone(QColor(0x1c, 0x1c, 0x1c)));
         const int is = side / 3;
         p.drawPixmap(QPointF(art.center().x() - is / 2.0, art.center().y() - is / 2.0),
@@ -1124,30 +1163,21 @@ void VideoWidget::paintIdle(QPainter &p)
     p.drawText(QRectF(0, logo.bottom() + 28, width(), 24), Qt::AlignCenter, text);
 }
 
-bool VideoWidget::stepSpectrum(qint64 now)
+bool VideoWidget::stepSpectrum(qint64 nowNs)
 {
     if (!m_spectrumVisible && !(m_spectrum->isActive() && m_spectrum->isPlaying())) {
-        m_spectrumStep = 0;
+        m_spectrumStepNs = 0;
         return false;
     }
-    const float dt = m_spectrumStep > 0 ? qBound(0.004f, float(now - m_spectrumStep) / 1000.0f, 0.1f) : (1.0f / 60.0f);
-    m_spectrumStep = now;
+    const float dt =
+        m_spectrumStepNs > 0 ? qBound(0.001f, float(double(nowNs - m_spectrumStepNs) * 1e-9), 0.1f) : (1.0f / 60.0f);
+    m_spectrumStepNs = nowNs;
     const QString mode = AudioSpectrum::normalizeMode(m_player->visualizer());
     const bool alive = m_spectrum->step(dt, mode);
     m_spectrumVisible = (m_spectrum->isActive() && m_spectrum->isPlaying()) || alive;
     if (!m_spectrumVisible)
-        m_spectrumStep = 0;
+        m_spectrumStepNs = 0;
     return m_spectrumVisible;
-}
-
-void VideoWidget::stepAnimation()
-{
-    const qint64 now = m_animClock.elapsed();
-    const bool vinylActive = stepVinyl(now);
-    const bool specActive = stepSpectrum(now);
-    update();
-    if (!vinylActive && !specActive)
-        m_animTimer->stop();
 }
 
 void VideoWidget::paintSpectrum(QPainter &p) const
@@ -1331,12 +1361,12 @@ void VideoWidget::paintSpectrum(QPainter &p) const
 // ---------------------------------------------------------------------------
 // The record
 
-bool VideoWidget::stepVinyl(qint64 now)
+bool VideoWidget::stepVinyl(qint64 nowNs)
 {
     if (m_player->hasVideo() && !m_player->visualizerActive()) { // a video: no sleeve to slide out of
         m_vinylOut = 0.0;
         m_vinylAngle = 0.0;
-        m_vinylStep = 0;
+        m_vinylStepNs = 0;
         return false;
     }
     const bool enabled = m_vinylPrefOn;
@@ -1344,11 +1374,11 @@ bool VideoWidget::stepVinyl(qint64 now)
     // Paused keeps the record out but still: disabling or stopping puts it away.
     const qreal target = enabled && (spinning || m_player->state() == Player::Paused) ? 1.0 : 0.0;
     if (!spinning && qFuzzyCompare(m_vinylOut + 1.0, target + 1.0)) {
-        m_vinylStep = 0;
+        m_vinylStepNs = 0;
         return false;
     }
-    const qreal dt = m_vinylStep > 0 ? qBound(0.0, (now - m_vinylStep) / 1000.0, 0.2) : 0.0;
-    m_vinylStep = now;
+    const qreal dt = m_vinylStepNs > 0 ? qBound(0.0, double(nowNs - m_vinylStepNs) * 1e-9, 0.2) : 0.0;
+    m_vinylStepNs = nowNs;
     if (spinning && m_vinylOut > 0.99)
         m_vinylAngle = std::fmod(m_vinylAngle + 200.0 * dt, 360.0); // 33⅓ rpm
     const qreal slide = dt * 3.2; // out (or back in) in about a third of a second
@@ -1360,7 +1390,7 @@ bool VideoWidget::stepVinyl(qint64 now)
         m_vinylAngle = 0.0; // the next record starts from its beginning
     const bool active = spinning || !qFuzzyCompare(m_vinylOut + 1.0, target + 1.0);
     if (!active)
-        m_vinylStep = 0;
+        m_vinylStepNs = 0;
     return active;
 }
 

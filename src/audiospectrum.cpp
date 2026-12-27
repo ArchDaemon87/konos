@@ -355,7 +355,9 @@ struct AudioSpectrum::Capture {
         attr.tlength = UINT32_MAX;
         attr.prebuf = UINT32_MAX;
         attr.minreq = UINT32_MAX;
-        attr.fragsize = 1024 * sizeof(float);
+        // ~11.6 ms fragments (~86 Hz) so FFT targets refresh faster than 60 FPS
+        // without setting PA_STREAM_ADJUST_LATENCY (never renegotiates PipeWire quantum).
+        attr.fragsize = 512 * sizeof(float);
 
         // Omit PA_STREAM_ADJUST_LATENCY so PipeWire never forces a graph
         // quantum renegotiation (which would glitch live audio playback).
@@ -723,9 +725,9 @@ bool AudioSpectrum::step(float dt, const QString &mode)
         m_bandElapsed = 0.0f;
     }
 
-    const float attackAlpha = 1.0f - std::exp(-dt / 0.020f);
-    const float decayAlpha = 1.0f - std::exp(-dt / 0.115f);
-    const float waveAlpha = 1.0f - std::exp(-dt / (fresh ? 0.018f : 0.09f));
+    const float attackAlpha = 1.0f - std::exp(-dt / 0.024f);
+    const float decayAlpha = 1.0f - std::exp(-dt / 0.130f);
+    const float waveAlpha = 1.0f - std::exp(-dt / (fresh ? 0.022f : 0.095f));
     bool anyVisible = false;
 
     for (int i = 0; i < kWavePoints; ++i) {

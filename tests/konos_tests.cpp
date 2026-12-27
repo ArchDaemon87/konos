@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QListView>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QRegularExpression>
@@ -270,6 +271,7 @@ private slots:
     void showPresetsAttachedFileAndRules();
     void effectsResetFlushAndPersistence();
     void shortcutsKeyTextAndPersistence();
+    void queueTabUsesCompactMusicListView();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1913,6 +1915,20 @@ void KonosTests::shortcutsKeyTextAndPersistence()
     sc.setAll(sc.defaults());
     sc.reload();
     QCOMPARE(sc.keys(QStringLiteral("play")), sc.defaults().value(QStringLiteral("play")));
+}
+
+void KonosTests::queueTabUsesCompactMusicListView()
+{
+    LibraryView queueView(LibraryView::QueueTab);
+    auto *list = queueView.findChild<QListView *>();
+    QVERIFY(list != nullptr);
+    QCOMPARE(list->viewMode(), QListView::ListMode);
+
+    queueView.setQueue({QStringLiteral("/music/01.flac"), QStringLiteral("/music/02.flac")}, 0);
+    queueView.refresh();
+    QCOMPARE(list->viewMode(), QListView::ListMode);
+    QVERIFY(list->model() != nullptr);
+    QCOMPARE(list->model()->rowCount(), 2);
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

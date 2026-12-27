@@ -935,6 +935,7 @@ void MainWindow::playIndex(int index)
         updateQueueViews();
         return;
     }
+    ++m_playGen;
     m_index = index;
     m_current = m_queue.at(index);
     qint64 start = 0;
@@ -1037,8 +1038,9 @@ void MainWindow::onEndReached()
     const int repeat = prefs().integer("playback/repeat");
     const QString endedLoc = m_current;
     const int endedIdx = m_index;
-    QTimer::singleShot(0, this, [this, repeat, endedLoc, endedIdx] {
-        if (m_current != endedLoc || m_index != endedIdx || m_player->state() != Player::Ended)
+    const quint64 gen = m_playGen;
+    QTimer::singleShot(0, this, [this, repeat, endedLoc, endedIdx, gen] {
+        if (m_playGen != gen || m_current != endedLoc || m_index != endedIdx || m_player->state() != Player::Ended)
             return;
         if (repeat == 1)
             playIndex(m_index);

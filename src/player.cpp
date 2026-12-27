@@ -475,7 +475,11 @@ void Player::handleEvent(const libvlc_event_t *event, void *opaque)
             break;
         case libvlc_MediaPlayerStopped:
             self->setInMenu(false);
-            self->setState(Stopped);
+            // libVLC emits Stopped immediately after EndReached during normal EOF teardown;
+            // keep Ended so MainWindow::onEndReached() advances to the next track.
+            // Explicit Player::stop() sets Stopped directly.
+            if (self->m_state != Ended)
+                self->setState(Stopped);
             break;
         case libvlc_MediaPlayerEndReached:
             self->setInMenu(false);

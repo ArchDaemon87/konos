@@ -1,9 +1,9 @@
 #pragma once
 
 // Single source of the app version.
-#define KONOS_VERSION "0.8.2"
-#define KONOS_CHANNEL "beta"
-#define KONOS_VERSION_LABEL KONOS_VERSION " Beta"
+#define KONOS_VERSION "1.0.1"
+#define KONOS_CHANNEL ""
+#define KONOS_VERSION_LABEL KONOS_VERSION
 
 // The window's app id, which is also the desktop file name.
 #ifndef KONOS_APP_ID

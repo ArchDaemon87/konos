@@ -687,9 +687,16 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
 
     if (m_mode == QueueTab) {
         m_loc = {Section::Queue, {}, {}};
+        loadSort();
+        static_cast<EntryProxy *>(m_proxy)->key = m_sortKey;
+        // QueueTab must start in List mode (square album art rows) rather than Grid mode (16:9 video cards).
+        applyViewMode(1, false);
         m_dirtyReload = true;
     } else if (m_mode == Compact) {
         m_loc = {Section::Home, {}, {}};
+        loadSort();
+        static_cast<EntryProxy *>(m_proxy)->key = m_sortKey;
+        applyViewMode(m_viewForSection.value(int(Section::Home), 0) == 0 ? 0 : 1, false);
         m_dirtyReload = true;
     } else {
         navigate({Section::Home, {}, {}}, false);

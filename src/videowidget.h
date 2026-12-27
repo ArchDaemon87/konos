@@ -72,9 +72,9 @@ private:
     void paintMusicToggles(class QPainter &p, qreal topY, bool overlayCorner);
     void toggleVisualizer();
     void showVisualizerMenu(const QPoint &globalPos);
-    bool stepVinyl(qint64 now);
-    bool stepSpectrum(qint64 now);
-    void stepAnimation();
+    bool stepVinyl(qint64 nowNs);
+    bool stepSpectrum(qint64 nowNs);
+    void onFrameSwapped();
     bool isRendered() const;
     void releaseVideoVram();
     int frameIntervalMs() const;
@@ -148,16 +148,18 @@ private:
     // Where the title, artist, album, and music toggles were last painted.
     QRectF m_titleRect, m_artistRect, m_albumRect, m_visRect, m_vinylRect;
     Link m_hoverLink = NoLink;
-    // Unified refresh-synced animation timer for the spinning record and visualizer.
+    // Vsync-paced animation state for the spinning record and visualizer
+    // (driven by QOpenGLWidget::frameSwapped, with m_animTimer as fallback watchdog).
     class QTimer *m_animTimer = nullptr;
     QElapsedTimer m_animClock;
+    bool m_animRunning = false;
     qreal m_vinylOut = 0.0;   // 0: behind the cover, 1: half out
     qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
-    qint64 m_vinylStep = 0;   // when the last step ran
+    qint64 m_vinylStepNs = 0; // monotonic ns of the last presented vinyl step
 
     // Native monitor-synced vector FFT spectrum analyzer.
     class AudioSpectrum *m_spectrum = nullptr;
-    qint64 m_spectrumStep = 0;
+    qint64 m_spectrumStepNs = 0;
     bool m_spectrumVisible = false;
     QString m_lastSubText;
     QMetaObject::Connection m_screenConn;

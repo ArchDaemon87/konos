@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — 2026-12-27
+
+### Fixed
+- **Album and queue auto-advance.** Preserved `Player::Ended` when libVLC emits a follow-up `MediaPlayerStopped` event during normal end-of-track teardown so the queue reliably advances to the next track.
+- **Queue panel album art layout.** Initialized the Queue tab in List mode on construction so queued songs always render as compact square album-art rows instead of 16:9 video grid cards.
+- **Smoother visualizer and vinyl animations.** Switched `VideoWidget` animations to vsync-paced `frameSwapped` updates with nanosecond monotonic frame deltas, pre-baked rounded album-cover corners to remove per-frame stencil clipping, and doubled PulseAudio monitor capture frequency (~86 Hz) for fluid spectrum motion.
+
 ## 0.8.2 (beta) — 2026-12-07
 
 ### Fixed

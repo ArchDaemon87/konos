@@ -62,6 +62,7 @@ QString Profiles::fileFor(const QString &name) const
 
 void Profiles::saveCurrent() const
 {
+    fx().flush();
     QDir().mkpath(QFileInfo(fileFor(current())).path());
     QSettings main;
     QSettings out(fileFor(current()), QSettings::IniFormat);
@@ -91,7 +92,9 @@ void Profiles::switchTo(const QString &name)
             if (isShared(key))
                 continue;
             const QVariant v = in.value(key);
-            if (!main.contains(key) || main.value(key).toString() != v.toString() || v.typeId() == QMetaType::QStringList) {
+            const QVariant cur = main.value(key);
+            if (!main.contains(key) || cur.typeId() == QMetaType::QStringList || v.typeId() == QMetaType::QStringList ||
+                cur != v) {
                 main.setValue(key, v);
                 changedKeys << key;
             }
@@ -138,15 +141,15 @@ void Profiles::switchTo(const QString &name)
                             before.subBackgroundOpacity != after.subBackgroundOpacity ||
                             before.subMargin != after.subMargin || before.subEmbeddedStyle != after.subEmbeddedStyle;
     if (eqChanged)
-        fx().commit(Effects::Equalizer);
+        fx().notifyChanged(Effects::Equalizer);
     if (audioChanged)
-        fx().commit(Effects::AudioFilters);
+        fx().notifyChanged(Effects::AudioFilters);
     if (videoChanged)
-        fx().commit(Effects::VideoAdjust);
+        fx().notifyChanged(Effects::VideoAdjust);
     if (cropChanged)
-        fx().commit(Effects::Crop);
+        fx().notifyChanged(Effects::Crop);
     if (subChanged)
-        fx().commit(Effects::SubtitleStyle);
+        fx().notifyChanged(Effects::SubtitleStyle);
     emit Shortcuts::instance().changed();
     emit changed();
 }

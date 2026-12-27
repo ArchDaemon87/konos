@@ -77,6 +77,15 @@ void MiniPlayer::showEvent(QShowEvent *e)
     updateText();
 }
 
+void MiniPlayer::hideEvent(QHideEvent *e)
+{
+    if (m_dragging) {
+        m_dragging = false;
+        m_strip->setCursor(Qt::OpenHandCursor);
+    }
+    QWidget::hideEvent(e);
+}
+
 void MiniPlayer::updateText()
 {
     QString title = m_player->title();
@@ -97,8 +106,10 @@ void MiniPlayer::place()
         return;
     const int corner = qBound(0, prefs().integer("ui/miniCorner"), 3); // 0 TL, 1 TR, 2 BL, 3 BR
     const QRect r = parentWidget()->rect();
-    const int x = corner % 2 ? r.right() - width() - kMargin : r.left() + kMargin + 10;
-    const int y = corner >= 2 ? r.bottom() - height() - kMargin : r.top() + 70;
+    const int x = qBound(0, corner % 2 ? r.right() - width() - kMargin : r.left() + kMargin + 10,
+                         qMax(0, r.width() - width()));
+    const int y = qBound(0, corner >= 2 ? r.bottom() - height() - kMargin : r.top() + 70,
+                         qMax(0, r.height() - height()));
     move(x, y);
     raise();
 }
@@ -109,12 +120,6 @@ void MiniPlayer::paintEvent(QPaintEvent *)
     p.setRenderHint(QPainter::Antialiasing);
     const Palette &c = theme().pal();
     const int rad = theme().radius();
-    // A soft shadow, then the card.
-    for (int i = 4; i > 0; --i) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, 14 * i));
-        p.drawRoundedRect(QRectF(rect()).adjusted(4 - i, 6 - i, i - 4, i - 2), rad, rad);
-    }
     p.setBrush(c.panel);
     p.setPen(QPen(c.border, 1));
     p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), rad, rad);
@@ -138,9 +143,12 @@ bool MiniPlayer::eventFilter(QObject *obj, QEvent *event)
         break;
     }
     case QEvent::MouseMove:
-        if (m_dragging) {
-            const QPoint at = parentWidget()->mapFromGlobal(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
-            move(at - m_dragFrom);
+        if (m_dragging && parentWidget()) {
+            const QRect r = parentWidget()->rect();
+            const QPoint at =
+                parentWidget()->mapFromGlobal(static_cast<QMouseEvent *>(event)->globalPosition().toPoint()) - m_dragFrom;
+            move(qBound(0, at.x(), qMax(0, r.width() - width())),
+                 qBound(0, at.y(), qMax(0, r.height() - height())));
             return true;
         }
         break;

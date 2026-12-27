@@ -95,6 +95,16 @@ bool Database::initSchema()
     exec("PRAGMA synchronous = NORMAL;");
     exec("PRAGMA foreign_keys = ON;");
     exec("PRAGMA temp_store = MEMORY;");
+    exec("PRAGMA cache_size = -8192;");
+    exec("PRAGMA mmap_size = 33554432;");
+    exec("PRAGMA journal_size_limit = 16777216;");
+
+    // Fast path: skip 17 DDL statements + write transaction when schema is already current.
+    {
+        Statement ver(*this, "PRAGMA user_version;");
+        if (ver.stepRow() && ver.integer(0) >= 1)
+            return true;
+    }
 
     static constexpr const char *kSchema = R"sql(
         CREATE TABLE IF NOT EXISTS meta_flags (
@@ -196,19 +206,27 @@ bool Database::initSchema()
         );
     )sql";
 
-    if (!exec(kSchema))
+    Transaction tx(*this);
+    if (!tx.active())
         return false;
-    exec("PRAGMA user_version = 1;");
-    return true;
+    if (!exec(kSchema) || !exec("PRAGMA user_version = 1;"))
+        return false;
+    return tx.commit();
 }
 
-QString Database::flag(const QString &key) const
+QString Database::flag(const QString &key, bool *ok) const
 {
-    if (!m_db)
+    if (!m_db) {
+        if (ok)
+            *ok = false;
         return {};
+    }
     Statement st(const_cast<Database &>(*this), "SELECT value FROM meta_flags WHERE key = ?1;");
     st.bindText(1, key);
-    return st.stepRow() ? st.text(0) : QString();
+    const QString val = st.stepRow() ? st.text(0) : QString();
+    if (ok)
+        *ok = st.ok();
+    return val;
 }
 
 bool Database::setFlag(const QString &key, const QString &value)
@@ -253,11 +271,14 @@ bool Database::Transaction::commit()
 
 Database::Statement::Statement(Database &db, const char *sql)
 {
-    if (!db.raw())
+    if (!db.raw()) {
+        m_ok = false;
         return;
+    }
     if (sqlite3_prepare_v2(db.raw(), sql, -1, &m_stmt, nullptr) != SQLITE_OK) {
         qWarning("sqlite prepare failed: %s (%s)", sqlite3_errmsg(db.raw()), sql);
         m_stmt = nullptr;
+        m_ok = false;
     }
 }
 
@@ -271,6 +292,7 @@ void Database::Statement::reset()
 {
     if (!m_stmt)
         return;
+    m_ok = true;
     sqlite3_reset(m_stmt);
     sqlite3_clear_bindings(m_stmt);
 }
@@ -297,16 +319,31 @@ void Database::Statement::bindInt64(int col, qint64 v)
 
 bool Database::Statement::stepRow()
 {
-    return m_stmt && sqlite3_step(m_stmt) == SQLITE_ROW;
+    if (!m_stmt) {
+        m_ok = false;
+        return false;
+    }
+    const int rc = sqlite3_step(m_stmt);
+    if (rc == SQLITE_ROW)
+        return true;
+    if (rc == SQLITE_DONE)
+        return false;
+    m_ok = false;
+    if (sqlite3 *db = sqlite3_db_handle(m_stmt))
+        qWarning("sqlite stepRow failed (%d): %s", rc, sqlite3_errmsg(db));
+    return false;
 }
 
 bool Database::Statement::stepDone()
 {
-    if (!m_stmt)
+    if (!m_stmt) {
+        m_ok = false;
         return false;
+    }
     const int rc = sqlite3_step(m_stmt);
     if (rc == SQLITE_DONE)
         return true;
+    m_ok = false;
     if (sqlite3 *db = sqlite3_db_handle(m_stmt))
         qWarning("sqlite step failed (%d): %s", rc, sqlite3_errmsg(db));
     return false;

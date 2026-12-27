@@ -15,6 +15,7 @@ class SubtitleTimeline : public QWidget {
 public:
     SubtitleTimeline(Player *player, QWidget *parent);
     void refresh(); // the subtitle track or media changed
+    void updateTick();
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -26,7 +27,6 @@ protected:
     void hideEvent(QHideEvent *) override;
 
 private:
-    void updateTick();
     qint64 now() const; // playback time, smoothed between player updates
     QRectF lane() const;
     QRectF resetRect() const;
@@ -35,6 +35,7 @@ private:
     QString m_key;    // SubtitleCues key of the selected track, empty for none
     QString m_status; // shown when there are no cues to draw
     QVector<float> m_wave; // cached detailed waveform for current media
+    QVector<QRectF> m_waveRects; // reused across 30 FPS repaints
     qint64 m_span = 20000; // ms across the strip
     qint64 m_time = 0;
     QElapsedTimer m_since; // since m_time was reported

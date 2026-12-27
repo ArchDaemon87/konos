@@ -163,6 +163,9 @@ private:
     QHash<QString, QWidget *> m_items;
     QList<QWidget *> m_transient; // this layout's dividers
     QStringList m_shown;
+    QList<QWidget *> m_fitItems;
+    QList<QWidget *> m_fitOrder;
+    int m_spacerCount = 0;
     QString m_lastTimeText, m_lastDurText;
 };
 

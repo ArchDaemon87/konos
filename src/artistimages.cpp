@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -19,6 +20,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -37,8 +39,9 @@ QNetworkRequest request(const QUrl &url)
 
 ArtistImages &ArtistImages::instance()
 {
-    static ArtistImages images;
-    return images;
+    // Heap-allocated so QThreadPool workers never outlive a static destructor.
+    static ArtistImages *images = new ArtistImages;
+    return *images;
 }
 
 ArtistImages::ArtistImages()
@@ -79,27 +82,82 @@ QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
         m_diskFiles.remove(userName);
     }
 
-    // 1. A picture in the artist's own folder (Artist/Album/track → Artist/artist.jpg).
-    static const QStringList names = {"artist.jpg", "artist.png", "artist.webp", "Artist.jpg", "Artist.png"};
-    QSet<QString> dirs;
+    // 1. Check already-probed local folders in memory (no UI-thread stat() storm).
+    QStringList dirsToProbe;
+    QSet<QString> seenDirs;
+    const QString home = QDir::homePath();
     for (const QString &p : trackPaths) {
         const qsizetype s1 = p.lastIndexOf('/');
         if (s1 <= 0)
             continue;
+        auto consider = [&](const QString &d) {
+            if (d.isEmpty() || d == QLatin1String("/") || d == home || seenDirs.contains(d))
+                return;
+            seenDirs.insert(d);
+            const auto it = m_dirLocalArt.constFind(d);
+            if (it == m_dirLocalArt.constEnd())
+                dirsToProbe << d;
+        };
         const QString albumDir = p.left(s1);
-        dirs.insert(albumDir);
+        consider(albumDir);
         const qsizetype s2 = albumDir.lastIndexOf('/');
         if (s2 > 0)
-            dirs.insert(albumDir.left(s2));
-        if (dirs.size() >= 8)
+            consider(albumDir.left(s2));
+        if (seenDirs.size() >= 8)
             break;
     }
-    for (const QString &d : dirs)
-        for (const QString &n : names)
-            if (QFile::exists(d + QLatin1Char('/') + n))
-                return m_known[norm] = d + QLatin1Char('/') + n;
+    for (const QString &d : seenDirs) {
+        const QString found = m_dirLocalArt.value(d);
+        if (!found.isEmpty())
+            return m_known[norm] = found;
+    }
 
-    // 2. One fetched earlier. A ".none" marker means no source had one; ask
+    // 2. If any candidate folder hasn't been probed yet, probe off the UI thread first
+    //    so a local artist.jpg takes precedence without blocking painting.
+    if (!dirsToProbe.isEmpty() && !m_probingLocal.contains(norm)) {
+        m_probingLocal.insert(norm);
+        QThreadPool::globalInstance()->start([this, name, norm, dirsToProbe] {
+            static const QStringList names = {"artist.jpg", "artist.png", "artist.webp", "Artist.jpg", "Artist.png"};
+            QHash<QString, QString> probed;
+            QString found;
+            for (const QString &d : dirsToProbe) {
+                QString match;
+                for (const QString &n : names) {
+                    const QString candidate = d + QLatin1Char('/') + n;
+                    if (QFile::exists(candidate)) {
+                        match = candidate;
+                        break;
+                    }
+                }
+                probed.insert(d, match);
+                if (found.isEmpty() && !match.isEmpty())
+                    found = match;
+            }
+            QMetaObject::invokeMethod(this, [this, name, norm, probed, found] {
+                m_probingLocal.remove(norm);
+                for (auto it = probed.constBegin(); it != probed.constEnd(); ++it)
+                    m_dirLocalArt.insert(it.key(), it.value());
+                if (hasChoice(name))
+                    return;
+                if (!found.isEmpty()) {
+                    m_known[norm] = found;
+                    emit ready(name, found);
+                    return;
+                }
+                // No local artist image: resolve cached remote / queue remote lookup.
+                const QString resolved = image(name, {});
+                if (!resolved.isEmpty())
+                    emit ready(name, resolved);
+            }, Qt::QueuedConnection);
+        });
+        // While local probe runs, show already-cached remote image if present.
+        const QString jpgName = hash + QStringLiteral(".jpg");
+        if (m_diskFiles.contains(jpgName))
+            return m_cacheDir + QLatin1Char('/') + jpgName;
+        return {};
+    }
+
+    // 3. One fetched earlier. A ".none" marker means no source had one; ask
     //    again after a month in case it has since.
     const QString jpgName = hash + QStringLiteral(".jpg");
     if (m_diskFiles.contains(jpgName)) {
@@ -115,9 +173,9 @@ QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
             return m_known[norm] = QString();
     }
 
-    // 3. Look it up.
-    if (!m_queued.contains(name)) {
-        m_queued.insert(name);
+    // 4. Look it up.
+    if (!m_queued.contains(norm)) {
+        m_queued.insert(norm);
         m_queue.enqueue(name);
         if (!m_busy && !m_pace.isActive())
             m_pace.start(0);
@@ -214,54 +272,62 @@ void ArtistImages::resetChoice(const QString &name)
     m_diskFiles.remove(QFileInfo(userFile).fileName());
     m_diskFiles.remove(QFileInfo(noneFile).fileName());
     m_known.remove(normalised(name));
-    emit ready(name, image(name, {}));
+    // Emit empty so views re-query image(name, sampleTrackPaths) and still find local artist.jpg.
+    emit ready(name, QString());
 }
 
 void ArtistImages::next()
 {
-    if (m_busy || m_queue.isEmpty())
+    while (!m_busy && !m_queue.isEmpty()) {
+        const QString name = m_queue.dequeue();
+        const QString norm = normalised(name);
+        if (m_known.contains(norm) || hasChoice(name)) {
+            m_queued.remove(norm);
+            continue;
+        }
+        m_busy = true;
+        QUrl url("https://api.deezer.com/search/artist");
+        url.setQuery(QUrlQuery{{"q", name}, {"limit", "5"}});
+        QNetworkReply *reply = network()->get(request(url));
+        connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+            constexpr qint64 kMaxJson = 2 << 20;
+            if (got > kMaxJson || total > kMaxJson) {
+                reply->setProperty("tooBig", true);
+                reply->abort();
+            }
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, name, norm] {
+            reply->deleteLater();
+            if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
+                // Offline or refused: try again next time the list is shown.
+                m_queued.remove(norm);
+                m_busy = false;
+                m_pace.start();
+                return;
+            }
+            // Only take an exact name match, and skip Deezer's blank placeholder.
+            QString picture;
+            const QJsonArray data = QJsonDocument::fromJson(reply->readAll()).object().value("data").toArray();
+            for (const QJsonValue &v : data) {
+                const QJsonObject o = v.toObject();
+                if (normalised(o.value("name").toString()) != norm)
+                    continue;
+                const QString pic = o.value("picture_big").toString();
+                if (!pic.isEmpty() && !pic.contains("/artist//")) {
+                    picture = pic;
+                    break;
+                }
+            }
+            if (picture.isEmpty()) {
+                QStringList rest = ArtSources::artistSources();
+                rest.removeAll(ArtSources::Deezer);
+                fallback(name, rest);
+                return;
+            }
+            fetch(name, picture);
+        });
         return;
-    m_busy = true;
-    const QString name = m_queue.dequeue();
-    QUrl url("https://api.deezer.com/search/artist");
-    url.setQuery(QUrlQuery{{"q", name}, {"limit", "5"}});
-    QNetworkReply *reply = network()->get(request(url));
-    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
-        constexpr qint64 kMaxJson = 2 << 20;
-        if (got > kMaxJson || total > kMaxJson) {
-            reply->setProperty("tooBig", true);
-            reply->abort();
-        }
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, name] {
-        reply->deleteLater();
-        if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
-            // Offline or refused: try again next time the list is shown.
-            m_queued.remove(name);
-            m_busy = false;
-            m_pace.start();
-            return;
-        }
-        // Only take an exact name match, and skip Deezer's blank placeholder.
-        QString picture;
-        const QJsonArray data = QJsonDocument::fromJson(reply->readAll()).object().value("data").toArray();
-        for (const QJsonValue &v : data) {
-            const QJsonObject o = v.toObject();
-            if (normalised(o.value("name").toString()) != normalised(name))
-                continue;
-            const QString pic = o.value("picture_big").toString();
-            if (!pic.isEmpty() && !pic.contains("/artist//"))
-                picture = pic;
-            break;
-        }
-        if (picture.isEmpty()) {
-            QStringList rest = ArtSources::artistSources();
-            rest.removeAll(ArtSources::Deezer);
-            fallback(name, rest);
-            return;
-        }
-        fetch(name, picture);
-    });
+    }
 }
 
 void ArtistImages::fallback(const QString &name, QStringList sources, bool failed)
@@ -270,7 +336,7 @@ void ArtistImages::fallback(const QString &name, QStringList sources, bool faile
         if (failed) {
             // A source couldn't be asked: don't write it off for a month,
             // try again next time the list is shown.
-            m_queued.remove(name);
+            m_queued.remove(normalised(name));
             m_busy = false;
             m_pace.start();
         } else {
@@ -309,7 +375,7 @@ void ArtistImages::fetch(const QString &name, const QString &url)
         const auto err = img->error();
         if (err != QNetworkReply::NoError && err != QNetworkReply::ContentNotFoundError && !tooBig) {
             // Transient network error: don't poison the cache with a 30-day .none marker.
-            m_queued.remove(name);
+            m_queued.remove(normalised(name));
             m_busy = false;
             m_pace.start();
             return;
@@ -320,26 +386,50 @@ void ArtistImages::fetch(const QString &name, const QString &url)
 
 void ArtistImages::done(const QString &name, const QByteArray &data)
 {
+    const QString norm = normalised(name);
     const QString base = cacheBase(name);
-    QString file;
-    const QImage decoded = !data.isEmpty() ? QImage::fromData(data) : QImage();
-    if (!decoded.isNull()) {
-        if (DataFile::write(base + ".jpg", data)) {
-            file = base + ".jpg";
-            m_diskFiles.insert(QFileInfo(file).fileName());
+    QThreadPool::globalInstance()->start([this, name, norm, base, data] {
+        QString file;
+        QString markerName;
+        if (!data.isEmpty()) {
+            QBuffer inBuf;
+            inBuf.setData(data);
+            inBuf.open(QIODevice::ReadOnly);
+            QImageReader reader(&inBuf);
+            reader.setAutoTransform(true);
+            const QSize full = reader.size();
+            if (full.isValid() && (full.width() > 800 || full.height() > 800))
+                reader.setScaledSize(full.scaled(800, 800, Qt::KeepAspectRatio));
+            const QImage decoded = reader.read();
+            if (!decoded.isNull()) {
+                QByteArray encoded;
+                QBuffer outBuf(&encoded);
+                outBuf.open(QIODevice::WriteOnly);
+                if (decoded.save(&outBuf, "JPG", 88) && DataFile::write(base + QStringLiteral(".jpg"), encoded)) {
+                    file = base + QStringLiteral(".jpg");
+                    markerName = QFileInfo(file).fileName();
+                }
+            }
         }
-    } else {
-        const QString noneFile = base + QStringLiteral(".none");
-        QFile marker(noneFile);
-        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            marker.close();
-            m_diskFiles.insert(QFileInfo(noneFile).fileName());
+        if (file.isEmpty()) {
+            const QString noneFile = base + QStringLiteral(".none");
+            QFile marker(noneFile);
+            if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                marker.close();
+                markerName = QFileInfo(noneFile).fileName();
+            }
         }
-    }
-    m_known[normalised(name)] = file;
-    m_queued.remove(name);
-    m_busy = false;
-    if (!file.isEmpty())
-        emit ready(name, file);
-    m_pace.start();
+        QMetaObject::invokeMethod(this, [this, name, norm, file, markerName] {
+            if (!markerName.isEmpty())
+                m_diskFiles.insert(markerName);
+            m_queued.remove(norm);
+            m_busy = false;
+            if (!hasChoice(name)) {
+                m_known[norm] = file;
+                if (!file.isEmpty())
+                    emit ready(name, file);
+            }
+            m_pace.start();
+        }, Qt::QueuedConnection);
+    });
 }

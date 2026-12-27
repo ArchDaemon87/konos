@@ -10,7 +10,7 @@ const QSet<QString> kVideoExt = {"mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv
                                  "rm", "rmvb", "f4v", "mxf", "y4m"};
 const QSet<QString> kAudioExt = {"mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wav", "wma",
                                  "alac", "aiff", "aif", "ape", "mka", "wv", "mpc", "ac3", "dts",
-                                 "mid", "midi", "spx", "tta", "m4b"};
+                                 "mid", "midi", "spx", "tta", "m4b", "dsf"};
 const QSet<QString> kPlaylistExt = {"m3u", "m3u8", "pls", "xspf"};
 const QSet<QString> kSubtitleExt = {"srt", "ass", "ssa", "sub", "vtt", "idx", "smi", "txt"};
 

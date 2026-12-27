@@ -121,7 +121,8 @@ void AlbumTracksPanel::resizeEvent(QResizeEvent *)
     QFont f = font();
     f.setPixelSize(22);
     f.setWeight(QFont::DemiBold);
-    const int titleWidth = qMin(qCeil(QFontMetricsF(f).horizontalAdvance(m_album)) + 4, width() - 2 * kSide - 160);
+    const int titleWidth =
+        qBound(0, qCeil(QFontMetricsF(f).horizontalAdvance(m_album)) + 4, qMax(0, width() - 2 * kSide - 160));
     const int x = kSide + titleWidth + 18;
     m_play->setGeometry(x, 26, 34, 34);
     m_shuffle->setGeometry(x + 38, 26, 34, 34);
@@ -143,21 +144,32 @@ void AlbumTracksPanel::paintEvent(QPaintEvent *)
     title.setWeight(QFont::DemiBold);
     p.setFont(title);
     p.setPen(c.text);
-    const int titleWidth = qMin(qCeil(QFontMetricsF(title).horizontalAdvance(m_album)) + 4, width() - 2 * kSide - 160);
+    const int titleWidth =
+        qBound(0, qCeil(QFontMetricsF(title).horizontalAdvance(m_album)) + 4, qMax(0, width() - 2 * kSide - 160));
     p.drawText(QRect(kSide, 26, titleWidth, 34), Qt::AlignVCenter | Qt::AlignLeft,
                QFontMetrics(title).elidedText(m_album, Qt::ElideRight, titleWidth));
     QFont sub = font();
     sub.setPixelSize(15);
     p.setFont(sub);
     p.setPen(c.textDim);
-    p.drawText(QRect(kSide, 60, width() - 2 * kSide, 24), Qt::AlignVCenter | Qt::AlignLeft,
-               QFontMetrics(sub).elidedText(m_artist, Qt::ElideRight, width() - 2 * kSide));
+    p.drawText(QRect(kSide, 60, qMax(0, width() - 2 * kSide), 24), Qt::AlignVCenter | Qt::AlignLeft,
+               QFontMetrics(sub).elidedText(m_artist, Qt::ElideRight, qMax(0, width() - 2 * kSide)));
 
     QFont f = font();
     f.setPixelSize(14);
     QFont small = font();
     small.setPixelSize(13);
     small.setFeature(QFont::Tag("tnum"), 1); // digits line up
+    const QFontMetrics titleFm(f);
+    const QFontMetrics smallFm(small);
+    bool anyHour = false;
+    for (const Song &s : m_songs) {
+        if (s.ms >= 3600000) {
+            anyHour = true;
+            break;
+        }
+    }
+    const int lenWidth = smallFm.horizontalAdvance(anyHour ? QStringLiteral("0:00:00") : QStringLiteral("00:00")) + 8;
     for (int i = 0; i < m_songs.size(); ++i) {
         const Song &s = m_songs[i];
         const QRect r = songRect(i);
@@ -176,7 +188,6 @@ void AlbumTracksPanel::paintEvent(QPaintEvent *)
             p.drawText(num, Qt::AlignVCenter | Qt::AlignRight, QString::number(s.number ? s.number : i + 1));
         const QRect more = moreRect(i);
         const QString len = s.ms > 0 ? length(s.ms) : QString();
-        const int lenWidth = QFontMetrics(small).horizontalAdvance("00:00") + 8;
         const QRect lenRect(more.left() - lenWidth - 6, r.top(), lenWidth, r.height());
         if (!len.isEmpty())
             p.drawText(lenRect, Qt::AlignVCenter | Qt::AlignRight, len);
@@ -184,8 +195,8 @@ void AlbumTracksPanel::paintEvent(QPaintEvent *)
                      theme().pixmap("more", i == m_hover ? c.text : c.textMuted, 20, dpr));
         p.setFont(f);
         p.setPen(now ? theme().accent() : c.text);
-        const QRect text(num.right() + 16, r.top(), lenRect.left() - num.right() - 28, r.height());
-        p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(f).elidedText(s.title, Qt::ElideRight, text.width()));
+        const QRect text(num.right() + 16, r.top(), qMax(0, lenRect.left() - num.right() - 28), r.height());
+        p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft, titleFm.elidedText(s.title, Qt::ElideRight, text.width()));
     }
 
     p.setFont(sub);
@@ -197,16 +208,23 @@ void AlbumTracksPanel::mouseMoveEvent(QMouseEvent *e)
 {
     const int i = songAt(e->position().toPoint());
     if (i != m_hover) {
+        const int old = m_hover;
         m_hover = i;
         setCursor(i >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
-        update();
+        if (old >= 0)
+            update(songRect(old));
+        if (i >= 0)
+            update(songRect(i));
     }
 }
 
 void AlbumTracksPanel::leaveEvent(QEvent *)
 {
-    m_hover = -1;
-    update();
+    if (m_hover >= 0) {
+        const int old = m_hover;
+        m_hover = -1;
+        update(songRect(old));
+    }
 }
 
 void AlbumTracksPanel::mousePressEvent(QMouseEvent *e)

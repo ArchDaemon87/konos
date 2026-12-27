@@ -171,7 +171,11 @@ public:
 
     void clear()
     {
-        qDeleteAll(cards);
+        for (HomeCard *card : std::as_const(cards)) {
+            card->hide();
+            m_cards->removeWidget(card);
+            card->deleteLater();
+        }
         cards.clear();
     }
     HomeCard *add()
@@ -183,7 +187,7 @@ public:
     }
     // Shows the cards matching the filter that fit the width; hides the row
     // when there are none.
-    void relayout(const QString &filter)
+    int relayout(const QString &filter)
     {
         int x = 0, shown = 0;
         const int avail = width();
@@ -202,6 +206,7 @@ public:
             }
         }
         setVisible(shown > 0);
+        return shown;
     }
     int count() const { return int(cards.size()); }
 
@@ -262,21 +267,40 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     });
     m_reload.setSingleShot(true);
     m_reload.setInterval(1500);
-    connect(&m_reload, &QTimer::timeout, this, &HomePage::reload);
-    connect(&library(), &Library::favoritesChanged, this, &HomePage::reload);
+    connect(&m_reload, &QTimer::timeout, this, &HomePage::reloadOrDefer);
+    connect(&library(), &Library::favoritesChanged, this, &HomePage::reloadOrDefer);
     connect(&library(), &Library::positionsChanged, this, [this] {
+        if (!isVisible()) {
+            m_dirty = true;
+            return;
+        }
         for (HomeCard *c : std::as_const(m_continue->cards))
             c->update();
         // Rebuild only when a video joins or leaves Continue Watching; a new
         // position just redraws its card's progress bar (above).
-        if (isVisible() && continueWatching() != m_shownContinue)
+        if (continueWatching() != m_shownContinue)
             m_reload.start();
     });
     connect(&theme(), &Theme::changed, this, [this] { widget()->update(); });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         if (key == "ui/thumbSize")
-            reload();
+            reloadOrDefer();
     });
+}
+
+void HomePage::showEvent(QShowEvent *e)
+{
+    QScrollArea::showEvent(e);
+    if (m_dirty)
+        reload();
+}
+
+void HomePage::reloadOrDefer()
+{
+    if (isVisible())
+        reload();
+    else
+        m_dirty = true;
 }
 
 // Unfinished videos, most recent first.
@@ -293,6 +317,7 @@ QStringList HomePage::continueWatching() const
 
 void HomePage::reload()
 {
+    m_dirty = false;
     for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders})
         row->clear();
 
@@ -369,12 +394,14 @@ void HomePage::reload()
 void HomePage::setFilter(const QString &text)
 {
     m_filter = text.trimmed();
+    int shown = 0;
     for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders}) {
         row->filter = m_filter;
-        row->relayout(m_filter);
+        shown += row->relayout(m_filter);
     }
-    m_empty->setVisible(itemCount() == 0);
-    if (itemCount() == 0)
+    const bool empty = shown == 0;
+    m_empty->setVisible(empty);
+    if (empty)
         m_empty->setText(m_filter.isEmpty() ? tr("Nothing here yet.\nOpen a file with Ctrl+O, drop media onto the window,\n"
                                                  "or add folders in Settings → Library.")
                                             : tr("Nothing on Home matches “%1”.").arg(m_filter));

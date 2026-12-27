@@ -3,11 +3,14 @@
 #include "disc.h"
 
 #include <QByteArray>
+#include <QFile>
 #include <QFileSystemWatcher>
 #include <QList>
 #include <QObject>
+#include <QSocketNotifier>
 #include <QString>
 #include <QTimer>
+#include <QVariantMap>
 
 // External, USB, and other user-mounted drives plus live change notifications
 // via UDisks2 on D-Bus (event-driven, no polling).
@@ -49,11 +52,15 @@ signals:
 
 private slots:
     void scheduleRefresh();
+    void onPropertiesChanged(const QString &iface, const QVariantMap &changed, const QStringList &invalidated);
 
 private:
     DriveMonitor();
+    ~DriveMonitor() override;
     void armMountWatches();
 
     QFileSystemWatcher m_watcher;
+    QFile m_mountinfo;
+    QSocketNotifier *m_mountNotifier = nullptr;
     QTimer m_debounce;
 };

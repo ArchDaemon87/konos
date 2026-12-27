@@ -25,6 +25,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent *) override;
     void showEvent(QShowEvent *) override;
+    void hideEvent(QHideEvent *) override;
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:

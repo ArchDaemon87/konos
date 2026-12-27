@@ -2,12 +2,13 @@
 #include "prefs.h"
 #include "version.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QImageReader>
-#include <QBuffer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,7 +16,9 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimeZone>
 #include <QUrlQuery>
 #include <QXmlStreamReader>
@@ -108,8 +111,9 @@ QString stripHtml(QString s)
 
 NetFeeds &NetFeeds::instance()
 {
-    static NetFeeds n;
-    return n;
+    // Heap-allocated so QThreadPool workers never outlive a static destructor.
+    static NetFeeds *n = new NetFeeds;
+    return *n;
 }
 
 QNetworkAccessManager *NetFeeds::network()
@@ -138,14 +142,20 @@ NetFeeds::Feed NetFeeds::feed(const QString &key)
         return off;
     }
     Feed &f = m_feeds[key];
+    m_feedOrder.removeAll(key);
+    m_feedOrder.append(key);
+    const QDateTime now = QDateTime::currentDateTime();
     const QDateTime when = m_fetched.value(key);
-    if (!f.loading && (!f.loaded || when.secsTo(QDateTime::currentDateTime()) > 3600))
+    const QDateTime failed = m_failedAt.value(key);
+    const bool cooledDown = !failed.isValid() || failed.secsTo(now) > 20;
+    if (!f.loading && cooledDown && (!f.loaded || !when.isValid() || when.secsTo(now) > 3600))
         fetch(key);
     return f;
 }
 
 void NetFeeds::refresh(const QString &key)
 {
+    m_failedAt.remove(key);
     if (!m_feeds.value(key).loading)
         fetch(key);
 }
@@ -250,13 +260,29 @@ void NetFeeds::fetch(const QString &key)
             if (out.items.isEmpty())
                 out.error = tr("No podcasts found.");
         }
-        // Done: only stamp m_fetched on success so transient errors can retry.
+        // Done: only stamp m_fetched on success so transient errors can retry after cooldown.
         const bool ok = out.error.isEmpty();
         out.loading = false;
         out.loaded = true;
         m_feeds.insert(key, out);
-        if (ok)
-            m_fetched.insert(key, QDateTime::currentDateTime());
+        m_feedOrder.removeAll(key);
+        m_feedOrder.append(key);
+        constexpr int kMaxCachedFeeds = 24;
+        while (m_feeds.size() > kMaxCachedFeeds && !m_feedOrder.isEmpty()) {
+            const QString oldest = m_feedOrder.takeFirst();
+            if (oldest == key || m_feeds.value(oldest).loading)
+                continue;
+            m_feeds.remove(oldest);
+            m_fetched.remove(oldest);
+            m_failedAt.remove(oldest);
+        }
+        const QDateTime now = QDateTime::currentDateTime();
+        if (ok) {
+            m_fetched.insert(key, now);
+            m_failedAt.remove(key);
+        } else {
+            m_failedAt.insert(key, now);
+        }
         emit ready(key);
     });
 }
@@ -293,17 +319,31 @@ QPixmap NetFeeds::image(const QString &url)
         m_imageFailed.insert(url);
         return {};
     }
-    const QString file = imageCacheFile(url);
-    if (QFile::exists(file)) {
-        QPixmap pm(file);
-        cacheImage(url, pm);
-        return pm;
-    }
-    if (m_imagePending.contains(url))
+    if (m_imageLoading.contains(url) || m_imagePending.contains(url))
         return {};
-    m_imagePending.insert(url);
-    m_imageQueue.enqueue(url);
-    pumpImages();
+    const QString file = imageCacheFile(url);
+    m_imageLoading.insert(url);
+    QThreadPool::globalInstance()->start([this, url, file] {
+        QImage img;
+        if (QFile::exists(file)) {
+            QImageReader reader(file);
+            reader.setAutoTransform(true);
+            img = reader.read();
+        }
+        QMetaObject::invokeMethod(this, [this, url, img] {
+            m_imageLoading.remove(url);
+            if (!img.isNull()) {
+                cacheImage(url, QPixmap::fromImage(img));
+                emit imageReady(url);
+                return;
+            }
+            if (m_imagePending.contains(url) || m_imageFailed.contains(url))
+                return;
+            m_imagePending.insert(url);
+            m_imageQueue.enqueue(url);
+            pumpImages();
+        }, Qt::QueuedConnection);
+    });
     return {};
 }
 
@@ -320,8 +360,15 @@ void NetFeeds::pumpImages()
             QByteArray data = (!reply->property("tooBig").toBool() && reply->error() == QNetworkReply::NoError)
                                   ? reply->readAll()
                                   : QByteArray();
-            QPixmap pm;
-            if (!data.isEmpty()) {
+            if (data.isEmpty()) {
+                cacheImage(url, {});
+                emit imageReady(url);
+                pumpImages();
+                return;
+            }
+            m_imageLoading.insert(url);
+            pumpImages();
+            QThreadPool::globalInstance()->start([this, url, file, data = std::move(data)]() mutable {
                 QBuffer buf(&data);
                 QImageReader reader(&buf);
                 reader.setAutoTransform(true);
@@ -331,13 +378,16 @@ void NetFeeds::pumpImages()
                     reader.setScaledSize(sz.scaled(400, 400, Qt::KeepAspectRatio));
                 const QImage img = reader.read();
                 if (!img.isNull()) {
-                    pm = QPixmap::fromImage(img);
-                    img.save(file, "JPG", 88);
+                    QSaveFile sf(file);
+                    if (sf.open(QIODevice::WriteOnly) && img.save(&sf, "JPG", 88))
+                        sf.commit();
                 }
-            }
-            cacheImage(url, pm);
-            emit imageReady(url);
-            pumpImages();
+                QMetaObject::invokeMethod(this, [this, url, img] {
+                    m_imageLoading.remove(url);
+                    cacheImage(url, img.isNull() ? QPixmap() : QPixmap::fromImage(img));
+                    emit imageReady(url);
+                }, Qt::QueuedConnection);
+            });
         });
     }
 }
@@ -420,10 +470,22 @@ QList<NetFeeds::Item> NetFeeds::parseM3u(const QByteArray &data, const QUrl &bas
             continue;
         if (line.startsWith("#EXTINF")) {
             pending = Item();
-            // #EXTINF:-1 tvg-logo="…" group-title="News",Channel Name
-            const int comma = line.indexOf(',', line.lastIndexOf('"') + 1);
+            // #EXTINF:-1 tvg-logo="…" group-title="News",Channel "Name"
+            // Scan for the first comma outside quoted attribute values so quotes in the title don't truncate it.
+            int comma = -1;
+            bool inQuote = false;
+            for (int i = 7; i < line.size(); ++i) {
+                const QChar ch = line.at(i);
+                if (ch == '"')
+                    inQuote = !inQuote;
+                else if (ch == ',' && !inQuote) {
+                    comma = i;
+                    break;
+                }
+            }
             pending.title = comma >= 0 ? line.mid(comma + 1).trimmed() : QString();
-            auto it = attr.globalMatch(line);
+            const QString attrs = comma >= 0 ? line.left(comma) : line;
+            auto it = attr.globalMatch(attrs);
             while (it.hasNext()) {
                 const auto m = it.next();
                 if (m.captured(1) == "tvg-logo")

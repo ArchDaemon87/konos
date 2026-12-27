@@ -8,11 +8,13 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
+#include <QIconEngine>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
 #include <QPalette>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QStyleHints>
 #include <QSvgRenderer>
@@ -158,6 +160,7 @@ static const QHash<QString, QString> &iconSources()
         {"volume", R"(<path d="M10.5 5.5 6.5 9H3.5v6h3l4 3.5z"/><path d="M14.5 9.2a4 4 0 0 1 0 5.6"/><path d="M17.3 6.5a8 8 0 0 1 0 11"/>)"},
         {"volume-low", R"(<path d="M10.5 5.5 6.5 9H3.5v6h3l4 3.5z"/><path d="M14.5 9.2a4 4 0 0 1 0 5.6"/>)"},
         {"volume-mute", R"(<path d="M10.5 5.5 6.5 9H3.5v6h3l4 3.5z"/><path d="m15 9.5 5 5M20 9.5l-5 5"/>)"},
+        {"chevron-left", R"(<path d="m14.5 6-6 6 6 6"/>)"},
         {"chevron-right", R"(<path d="m9.5 6 6 6-6 6"/>)"},
         {"chevron-down", R"(<path d="m6 9.5 6 6 6-6"/>)"},
         {"chevron-up", R"(<path d="m6 14.5 6-6 6 6"/>)"},
@@ -350,6 +353,12 @@ Theme::Theme(const QString &omarchyDirectory, QObject *parent, const QString &hy
     // overrides can both set, so ask hyprctl rather than reading its config.
     // Without Hyprland the corners stay sharp, like Omarchy's default.
     const bool hyprland = omarchyDirectory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
+    m_persistRadius = hyprland && hyprctl.isEmpty();
+    if (m_persistRadius) {
+        const int cached = QSettings().value(QStringLiteral("omarchy/radius"), 0).toInt();
+        if (cached >= 0 && cached <= 64)
+            m_radius = cached;
+    }
     m_hyprctl = !hyprctl.isEmpty() ? hyprctl : hyprland ? QStandardPaths::findExecutable("hyprctl") : QString();
     m_roundingTimeout.setSingleShot(true);
     m_roundingTimeout.setInterval(500);
@@ -358,10 +367,14 @@ Theme::Theme(const QString &omarchyDirectory, QObject *parent, const QString &hy
     connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         m_roundingTimeout.stop();
         const auto value = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object().value("int");
-        if (code == 0 && status == QProcess::NormalExit && value.isDouble() && value.toInt(-1) >= 0 &&
-            value.toInt() != m_radius) {
-            m_radius = value.toInt();
-            emit changed();
+        if (code == 0 && status == QProcess::NormalExit && value.isDouble() && value.toInt(-1) >= 0) {
+            const int r = value.toInt();
+            if (m_persistRadius)
+                QSettings().setValue(QStringLiteral("omarchy/radius"), r);
+            if (r != m_radius) {
+                m_radius = r;
+                emit changed();
+            }
         }
         if (m_roundingAgain) {
             m_roundingAgain = false;
@@ -385,12 +398,22 @@ Theme::Theme(const QString &omarchyDirectory, QObject *parent, const QString &hy
     });
     connect(&m_events, &QLocalSocket::connected, this, [this] {
         m_reconnect.setInterval(1000);
-        refreshRounding();
+        // Initial startup already called refreshRounding() right below; only
+        // re-query on reconnect (e.g. Hyprland came up or restarted later).
+        if (m_eventsConnectedOnce)
+            refreshRounding();
+        m_eventsConnectedOnce = true;
     });
     m_reconnect.setSingleShot(true);
     m_reconnect.setInterval(1000);
-    connect(&m_events, &QLocalSocket::disconnected, &m_reconnect, qOverload<>(&QTimer::start));
-    connect(&m_events, &QLocalSocket::errorOccurred, &m_reconnect, qOverload<>(&QTimer::start));
+    connect(&m_events, &QLocalSocket::disconnected, this, [this] {
+        m_eventsConnectedOnce = true;
+        m_reconnect.start();
+    });
+    connect(&m_events, &QLocalSocket::errorOccurred, this, [this] {
+        m_eventsConnectedOnce = true;
+        m_reconnect.start();
+    });
     connect(&m_reconnect, &QTimer::timeout, this, [this, events] {
         m_reconnect.setInterval(std::min(m_reconnect.interval() * 2, 60000));
         m_events.abort();
@@ -508,14 +531,19 @@ void Theme::loadOmarchy()
     const QString themeShellPath = themeDir + "/shell.toml";
     const QString ancestor = nearestExistingAncestor(m_omDir);
     const QString shellAncestor = nearestExistingAncestor(QFileInfo(m_shellConfig).absolutePath());
-    QStringList candidates{ancestor,       QFileInfo(ancestor).absolutePath(),
-                           m_omDir,        themeDir,
+    const QString home = QDir::homePath();
+    auto safeWatch = [&](const QString &p) {
+        return !p.isEmpty() && p != "/" && p != "/home" && p != home && QFileInfo::exists(p);
+    };
+    QStringList candidates{ancestor,       m_omDir,        themeDir,
                            colorsPath,     themeDir + "/light.mode",
                            themeShellPath, shellAncestor,
                            m_shellConfig};
+    if (ancestor != m_omDir)
+        candidates << QFileInfo(ancestor).absolutePath();
     candidates.removeDuplicates();
     for (const QString &watch : candidates)
-        if (!watch.isEmpty() && QFileInfo::exists(watch))
+        if (safeWatch(watch))
             m_omWatcher.addPath(watch);
 
     m_textSize = readShellTextSize(m_shellConfig, themeShellPath);
@@ -673,12 +701,30 @@ bool Theme::isDark() const
     return m_mode == Dark;
 }
 
-QPixmap Theme::pixmap(const QString &name, const QColor &color, int size, qreal dpr) const
+namespace {
+struct PixmapKey {
+    QString name;
+    QRgb rgba = 0;
+    int size = 0;
+    int dpr100 = 0;
+    bool operator==(const PixmapKey &o) const
+    {
+        return rgba == o.rgba && size == o.size && dpr100 == o.dpr100 && name == o.name;
+    }
+};
+size_t qHash(const PixmapKey &k, size_t seed = 0) noexcept
+{
+    return qHashMulti(seed, k.name, k.rgba, k.size, k.dpr100);
+}
+} // namespace
+
+namespace {
+QPixmap renderIconPixmap(const QString &name, const QColor &color, int size, qreal dpr)
 {
     // Painted from paint events (buttons, list rows, menus), so render each
     // icon/colour/size combination once and evict LRU when full.
-    static QCache<QString, QPixmap> cache(1024);
-    const QString key = QStringLiteral("%1|%2|%3|%4").arg(name).arg(color.rgba()).arg(size).arg(dpr);
+    static QCache<PixmapKey, QPixmap> cache(1024);
+    const PixmapKey key{name, color.rgba(), size, qRound(dpr * 100.0)};
     if (QPixmap *hit = cache.object(key))
         return *hit;
 
@@ -701,13 +747,51 @@ QPixmap Theme::pixmap(const QString &name, const QColor &color, int size, qreal 
     return pm;
 }
 
+class ThemeIconEngine final : public QIconEngine {
+public:
+    ThemeIconEngine(QString name, QColor color) : m_name(std::move(name)), m_color(color) {}
+
+    void paint(QPainter *painter, const QRect &rect, QIcon::Mode mode, QIcon::State state) override
+    {
+        if (rect.isEmpty())
+            return;
+        const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
+        const int side = qMax(1, qMin(rect.width(), rect.height()));
+        const QPixmap pm = scaledPixmap(QSize(side, side), mode, state, dpr);
+        painter->drawPixmap(rect.topLeft() + QPoint((rect.width() - side) / 2, (rect.height() - side) / 2), pm);
+    }
+
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmap(size, mode, state, 2.0);
+    }
+
+    QPixmap scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State, qreal scale) override
+    {
+        const int side = qMax(1, qMin(size.width(), size.height()));
+        QColor c = m_color;
+        if (mode == QIcon::Disabled)
+            c.setAlphaF(c.alphaF() * 0.4);
+        return renderIconPixmap(m_name, c, side, scale > 0.0 ? scale : 2.0);
+    }
+
+    QIconEngine *clone() const override { return new ThemeIconEngine(m_name, m_color); }
+
+private:
+    QString m_name;
+    QColor m_color;
+};
+} // namespace
+
+QPixmap Theme::pixmap(const QString &name, const QColor &color, int size, qreal dpr) const
+{
+    return renderIconPixmap(name, color, size, dpr);
+}
+
 QIcon Theme::icon(const QString &name, const QColor &color) const
 {
     const QColor c = color.isValid() ? color : pal().textDim;
-    QIcon icon;
-    for (int s : {16, 24})
-        icon.addPixmap(pixmap(name, c, s, 2.0));
-    return icon;
+    return QIcon(new ThemeIconEngine(name, c));
 }
 
 void Theme::paintLogo(QPainter *p, const QRectF &r)

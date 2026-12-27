@@ -178,6 +178,7 @@ public:
     };
     // Calls fn with the most recent frame while it is locked (no-op if none).
     void withFrame(const std::function<void(const Frame &)> &fn) const;
+    void setAllow10Bit(bool allow) { m_allow10Bit.store(allow, std::memory_order_relaxed); }
     QSize videoSize() const; // display size
     QImage snapshot() const; // RGB copy of the current frame at display size
 
@@ -247,6 +248,7 @@ private:
     void restoreSessionState();
     QString audioChain() const;
     bool needsSoftwareDecoding() const;
+    bool isAudioOnlyMedia(const QString &location) const;
     bool tryActivateNativeSubtitle(int id);
     void checkOverlayDecoding();
 
@@ -310,7 +312,6 @@ private:
         unsigned width = 0, height = 0;
         unsigned displayWidth = 0, displayHeight = 0;
         unsigned pitchY = 0, pitchC = 0;
-        quint64 serial = 0;
         bool bt709 = false;
 
         FrameBuffer() = default;
@@ -320,21 +321,30 @@ private:
         bool allocate(size_t n);
     };
     static constexpr int kFrameSlots = 4;
+    static constexpr int kMaxFrameSlots = 12;
+    enum class SlotState { Free, Locked, Queued };
+    struct FrameSlot {
+        std::shared_ptr<FrameBuffer> buf;
+        SlotState state = SlotState::Free;
+        quint64 unlockSeq = 0;
+    };
 
     mutable QMutex m_vmemMediaMutex;
     libvlc_media_t *m_vmemMedia = nullptr; // retained copy read safely by vmemSetup
 
     mutable QMutex m_frameMutex;
-    std::shared_ptr<FrameBuffer> m_slots[kFrameSlots];
-    bool m_slotLocked[kFrameSlots]{};
+    QVector<FrameSlot> m_slots;
     int m_lastUnlocked = -1;
     int m_nextSlot = 0;
+    quint64 m_unlockSeq = 0;
     std::shared_ptr<FrameBuffer> m_frontFrame;
+    quint64 m_frontSerial = 0;
     PixelFormat m_pixelFormat = PixelFormat::I420;
     unsigned m_width = 0, m_height = 0;               // decoded (buffer) size
     unsigned m_displayWidth = 0, m_displayHeight = 0; // with sample aspect ratio applied
     quint64 m_serial = 0; // strictly monotonic across Player's lifetime
     bool m_inMenu = false;
+    std::atomic<bool> m_allow10Bit{true};
     std::atomic<bool> m_framePending{false};
     std::atomic<int> m_videoEs{-1};     // selected video track, set from libVLC events
     std::atomic<quint64> m_eventGen{0}; // bumped on open/stop/destroy to drop stale queued events

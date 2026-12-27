@@ -68,7 +68,11 @@ void Durations::load()
     if (!db.ensureOpen())
         return;
 
-    if (db.flag(QStringLiteral("migrated_durations")) != QLatin1String("1")) {
+    bool flagOk = false;
+    const QString migrated = db.flag(QStringLiteral("migrated_durations"), &flagOk);
+    if (!flagOk)
+        return;
+    if (migrated != QLatin1String("1")) {
         const QString legacy = legacyStoreFile();
         if (QFile::exists(legacy)) {
             bool readOk = true;
@@ -134,7 +138,7 @@ qint64 Durations::duration(const QString &location)
         return 0; // streams have no fixed length
     if (const auto it = m_byPath.constFind(location); it != m_byPath.cend())
         return it->ms;
-    if (m_failedPaths.contains(location) || !QFileInfo(location).isFile())
+    if (m_failedPaths.contains(location))
         return 0;
     if (!m_queued.contains(location)) {
         m_queued.insert(location);

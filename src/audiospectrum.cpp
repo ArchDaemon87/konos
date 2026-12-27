@@ -14,9 +14,68 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
+struct FftTables2048 {
+    std::array<uint16_t, AudioSpectrum::kFftSize> bitRev{};
+    std::array<float, AudioSpectrum::kFftSize> twRe{};
+    std::array<float, AudioSpectrum::kFftSize> twIm{};
+};
+
+const FftTables2048 &defaultFftTables()
+{
+    static const FftTables2048 tables = [] {
+        FftTables2048 t;
+        constexpr int n = AudioSpectrum::kFftSize;
+        for (int i = 0, j = 0; i < n; ++i) {
+            t.bitRev[size_t(i)] = uint16_t(j);
+            int bit = n >> 1;
+            for (; j & bit; bit >>= 1)
+                j ^= bit;
+            j ^= bit;
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            const int half = len >> 1;
+            const double ang = -2.0 * double(kPi) / double(len);
+            for (int j = 0; j < half; ++j) {
+                t.twRe[size_t(half + j)] = float(std::cos(ang * j));
+                t.twIm[size_t(half + j)] = float(std::sin(ang * j));
+            }
+        }
+        return t;
+    }();
+    return tables;
+}
+
 // Iterative in-place radix-2 Cooley-Tukey FFT. n must be a power of two.
 void fftRadix2(float *re, float *im, int n)
 {
+    if (n == AudioSpectrum::kFftSize) {
+        const auto &t = defaultFftTables();
+        for (int i = 0; i < n; ++i) {
+            const int j = int(t.bitRev[size_t(i)]);
+            if (i < j) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            const int half = len >> 1;
+            const float *wRe = t.twRe.data() + half;
+            const float *wIm = t.twIm.data() + half;
+            for (int i = 0; i < n; i += len) {
+                for (int j = 0; j < half; ++j) {
+                    const float uRe = re[i + j];
+                    const float uIm = im[i + j];
+                    const float vRe = re[i + j + half] * wRe[j] - im[i + j + half] * wIm[j];
+                    const float vIm = re[i + j + half] * wIm[j] + im[i + j + half] * wRe[j];
+                    re[i + j] = uRe + vRe;
+                    im[i + j] = uIm + vIm;
+                    re[i + j + half] = uRe - vRe;
+                    im[i + j + half] = uIm - vIm;
+                }
+            }
+        }
+        return;
+    }
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1)
@@ -139,18 +198,22 @@ void computeBandsInto(const float *samples, int count, int sampleRate, float *ou
             const int i0 = int(std::floor(spec.center));
             const int i1 = qMin(i0 + 1, half - 1);
             const float frac = spec.center - float(i0);
-            const float m0 = std::hypot(re[size_t(i0)], im[size_t(i0)]) * norm;
-            const float m1 = std::hypot(re[size_t(i1)], im[size_t(i1)]) * norm;
+            const float m0 = std::sqrt(re[size_t(i0)] * re[size_t(i0)] + im[size_t(i0)] * im[size_t(i0)]) * norm;
+            const float m1 = std::sqrt(re[size_t(i1)] * re[size_t(i1)] + im[size_t(i1)] * im[size_t(i1)]) * norm;
             mag = m0 + (m1 - m0) * frac;
         } else {
             float sumSq = 0.0f;
-            float peak = 0.0f;
+            float peakSq = 0.0f;
             for (int k = spec.bin0; k <= spec.bin1; ++k) {
-                const float m = std::hypot(re[size_t(k)], im[size_t(k)]) * norm;
-                sumSq += m * m;
-                peak = qMax(peak, m);
+                const float rk = re[size_t(k)];
+                const float ik = im[size_t(k)];
+                const float m2 = rk * rk + ik * ik;
+                sumSq += m2;
+                if (m2 > peakSq)
+                    peakSq = m2;
             }
-            const float rms = std::sqrt(sumSq / float(spec.bin1 - spec.bin0 + 1));
+            const float rms = std::sqrt(sumSq / float(spec.bin1 - spec.bin0 + 1)) * norm;
+            const float peak = std::sqrt(peakSq) * norm;
             mag = 0.65f * rms + 0.35f * peak;
         }
         return std::log1p(mag * spec.tilt * 22.0f);
@@ -195,7 +258,17 @@ struct AudioSpectrum::Capture {
     bool usingFallback = false;
     uint32_t foundIdx = PA_INVALID_INDEX;
     bool foundUncorked = false;
+    bool corked = false;
     QByteArray pidStr;
+
+    void setCorked(bool c)
+    {
+        corked = c;
+        if (stream && pa_stream_get_state(stream) == PA_STREAM_READY) {
+            if (pa_operation *op = pa_stream_cork(stream, c ? 1 : 0, nullptr, nullptr))
+                pa_operation_unref(op);
+        }
+    }
 
     void cancelQuery()
     {
@@ -239,7 +312,12 @@ struct AudioSpectrum::Capture {
     {
         auto *cap = static_cast<Capture *>(userdata);
         const pa_stream_state_t st = pa_stream_get_state(s);
-        if (st == PA_STREAM_FAILED && s == cap->stream) {
+        if (st == PA_STREAM_READY && s == cap->stream) {
+            if (bool(pa_stream_is_corked(s)) != cap->corked) {
+                if (pa_operation *op = pa_stream_cork(s, cap->corked ? 1 : 0, nullptr, nullptr))
+                    pa_operation_unref(op);
+            }
+        } else if (st == PA_STREAM_FAILED && s == cap->stream) {
             const bool wasMonitored = !cap->usingFallback;
             cap->closeStream();
             if (wasMonitored && cap->ctx && pa_context_get_state(cap->ctx) == PA_CONTEXT_READY)
@@ -281,7 +359,8 @@ struct AudioSpectrum::Capture {
 
         // Omit PA_STREAM_ADJUST_LATENCY so PipeWire never forces a graph
         // quantum renegotiation (which would glitch live audio playback).
-        const auto flags = pa_stream_flags_t(PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND);
+        const auto flags = pa_stream_flags_t(PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND |
+                                             (corked ? PA_STREAM_START_CORKED : PA_STREAM_NOFLAGS));
         if (sinkInputIdx != PA_INVALID_INDEX && pa_stream_set_monitor_stream(stream, sinkInputIdx) == 0) {
             monitoredIdx = sinkInputIdx;
             usingFallback = false;
@@ -351,7 +430,10 @@ struct AudioSpectrum::Capture {
             if (kind == PA_SUBSCRIPTION_EVENT_REMOVE && idx == cap->monitoredIdx) {
                 cap->closeStream();
                 cap->querySinkInputs();
-            } else if (kind == PA_SUBSCRIPTION_EVENT_NEW || kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+            } else if (kind == PA_SUBSCRIPTION_EVENT_NEW) {
+                cap->querySinkInputs();
+            } else if (kind == PA_SUBSCRIPTION_EVENT_CHANGE &&
+                       (cap->usingFallback || cap->monitoredIdx == PA_INVALID_INDEX || idx == cap->monitoredIdx)) {
                 cap->querySinkInputs();
             }
         } else if (facility == PA_SUBSCRIPTION_EVENT_SERVER && cap->usingFallback) {
@@ -432,6 +514,20 @@ void AudioSpectrum::setActive(bool active)
         stopCapture();
 }
 
+void AudioSpectrum::setPlaying(bool playing)
+{
+    if (m_playing == playing)
+        return;
+    m_playing = playing;
+#ifdef KONOS_HAS_PULSE
+    if (m_capture && m_capture->ml) {
+        pa_threaded_mainloop_lock(m_capture->ml);
+        m_capture->setCorked(!playing);
+        pa_threaded_mainloop_unlock(m_capture->ml);
+    }
+#endif
+}
+
 void AudioSpectrum::startCapture()
 {
 #ifdef KONOS_HAS_PULSE
@@ -440,6 +536,7 @@ void AudioSpectrum::startCapture()
     auto *cap = new Capture;
     cap->owner = this;
     cap->gen = ++m_captureGen;
+    cap->corked = !m_playing;
     cap->pidStr = QByteArray::number(QCoreApplication::applicationPid());
     cap->ml = pa_threaded_mainloop_new();
     if (!cap->ml) {
@@ -497,6 +594,10 @@ void AudioSpectrum::stopCapture()
         m_ringPos = 0;
     }
     m_lastAudioMs.store(-1000, std::memory_order_relaxed);
+    m_lastBandSeq = 0;
+    m_lastWaveSeq = 0;
+    m_lastTargets.fill(0.0f);
+    m_lastWaveTarget.fill(0.0f);
 }
 
 void AudioSpectrum::pushSamples(const float *samples, int count)
@@ -514,6 +615,7 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
             std::memcpy(m_ring.data(), samples + first, size_t(count - first) * sizeof(float));
         m_ringPos = (m_ringPos + count) % kFftSize;
     }
+    m_ringSeq.fetch_add(1, std::memory_order_release);
     m_lastAudioMs.store(m_clock.elapsed(), std::memory_order_relaxed);
 }
 
@@ -526,17 +628,25 @@ QVector<float> AudioSpectrum::computeBands(const float *samples, int count, int 
     return bands;
 }
 
-bool AudioSpectrum::step(float dt)
+bool AudioSpectrum::step(float dt, const QString &mode)
 {
     dt = qBound(0.001f, dt, 0.1f);
+    const bool needWave = mode.isEmpty() || mode == QLatin1String("wave");
+    const bool needBands = mode.isEmpty() || mode != QLatin1String("wave");
+
     std::array<float, kBandCount> target{};
     std::array<float, kWavePoints> waveTarget{};
 
     const qint64 now = m_clock.elapsed();
     const bool fresh = m_active && m_playing && (now - m_lastAudioMs.load(std::memory_order_relaxed)) < 250;
     if (fresh) {
+        m_waveElapsed = qMin(m_waveElapsed + dt, 0.25f);
+        m_bandElapsed = qMin(m_bandElapsed + dt, 0.25f);
+        const quint64 seq = m_ringSeq.load(std::memory_order_acquire);
+        const bool computeWave = needWave && seq != m_lastWaveSeq;
+        const bool computeBands = needBands && seq != m_lastBandSeq;
         std::array<float, kFftSize> linear{};
-        {
+        if (computeWave || computeBands) {
             QMutexLocker lock(&m_ringMutex);
             const int tail = kFftSize - m_ringPos;
             std::memcpy(linear.data(), m_ring.data() + m_ringPos, size_t(tail) * sizeof(float));
@@ -544,54 +654,73 @@ bool AudioSpectrum::step(float dt)
                 std::memcpy(linear.data() + tail, m_ring.data(), size_t(m_ringPos) * sizeof(float));
         }
 
-        // Extract a rising-zero-crossing-aligned oscilloscope slice (~17 ms) with smooth AGC.
-        constexpr int kWaveSpan = 768;
-        int start = kFftSize - kWaveSpan;
-        for (int i = kFftSize - kWaveSpan - 1; i >= kFftSize - kWaveSpan - 512 && i > 0; --i) {
-            if (linear[size_t(i - 1)] <= 0.0f && linear[size_t(i)] > 0.0f) {
-                start = i;
-                break;
+        if (computeWave) {
+            const float waveDt = m_waveElapsed;
+            m_waveElapsed = 0.0f;
+            m_lastWaveSeq = seq;
+            m_lastWaveTarget.fill(0.0f);
+            // Extract a rising-zero-crossing-aligned oscilloscope slice (~17 ms) with smooth AGC.
+            constexpr int kWaveSpan = 768;
+            int start = kFftSize - kWaveSpan;
+            for (int i = kFftSize - kWaveSpan - 1; i >= kFftSize - kWaveSpan - 512 && i > 0; --i) {
+                if (linear[size_t(i - 1)] <= 0.0f && linear[size_t(i)] > 0.0f) {
+                    start = i;
+                    break;
+                }
+            }
+            float wMax = 0.0f;
+            for (int i = 0; i < kWaveSpan; ++i)
+                wMax = qMax(wMax, std::abs(linear[size_t(start + i)]));
+            if (wMax > 0.002f) {
+                if (wMax > m_wavePeak)
+                    m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-waveDt / 0.06f));
+                else
+                    m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-waveDt / 1.4f));
+                const float inv = 1.0f / qMax(0.06f, m_wavePeak * 1.15f);
+                for (int i = 0; i < kWavePoints; ++i) {
+                    const float pos = float(i) * float(kWaveSpan - 1) / float(kWavePoints - 1);
+                    const int idx = int(pos);
+                    const float frac = pos - float(idx);
+                    const float s = linear[size_t(start + idx)] +
+                                    (linear[size_t(start + qMin(idx + 1, kWaveSpan - 1))] - linear[size_t(start + idx)]) * frac;
+                    m_lastWaveTarget[size_t(i)] = qBound(-1.0f, s * inv, 1.0f);
+                }
             }
         }
-        float wMax = 0.0f;
-        for (int i = 0; i < kWaveSpan; ++i)
-            wMax = qMax(wMax, std::abs(linear[size_t(start + i)]));
-        if (wMax > 0.002f) {
-            if (wMax > m_wavePeak)
-                m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-dt / 0.06f));
-            else
-                m_wavePeak += (wMax - m_wavePeak) * (1.0f - std::exp(-dt / 1.4f));
-            const float inv = 1.0f / qMax(0.06f, m_wavePeak * 1.15f);
-            for (int i = 0; i < kWavePoints; ++i) {
-                const float pos = float(i) * float(kWaveSpan - 1) / float(kWavePoints - 1);
-                const int idx = int(pos);
-                const float frac = pos - float(idx);
-                const float s = linear[size_t(start + idx)] +
-                                (linear[size_t(start + qMin(idx + 1, kWaveSpan - 1))] - linear[size_t(start + idx)]) * frac;
-                waveTarget[size_t(i)] = qBound(-1.0f, s * inv, 1.0f);
-            }
-        }
+        if (needWave)
+            waveTarget = m_lastWaveTarget;
 
-        std::array<float, kBandCount> raw{};
-        computeBandsInto(linear.data(), kFftSize, kSampleRate, raw.data(), kBandCount);
-        float frameMax = 0.0f;
-        for (float v : raw)
-            frameMax = qMax(frameMax, v);
+        if (computeBands) {
+            const float bandDt = m_bandElapsed;
+            m_bandElapsed = 0.0f;
+            m_lastBandSeq = seq;
+            m_lastTargets.fill(0.0f);
+            std::array<float, kBandCount> raw{};
+            computeBandsInto(linear.data(), kFftSize, kSampleRate, raw.data(), kBandCount);
+            float frameMax = 0.0f;
+            for (float v : raw)
+                frameMax = qMax(frameMax, v);
 
-        if (frameMax > 0.015f) {
-            // Smooth automatic gain control: quick to avoid clipping, slow to relax on quiet passages.
-            if (frameMax > m_agcPeak)
-                m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-dt / 0.08f));
-            else
-                m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-dt / 1.8f));
-            const float scale = 1.0f / qMax(0.28f, m_agcPeak * 1.08f);
-            for (int i = 0; i < kBandCount; ++i) {
-                const float prev = i > 0 ? raw[size_t(i - 1)] : raw[size_t(i)];
-                const float next = i + 1 < kBandCount ? raw[size_t(i + 1)] : raw[size_t(i)];
-                const float smoothed = 0.15f * prev + 0.70f * raw[size_t(i)] + 0.15f * next;
-                target[size_t(i)] = qBound(0.0f, smoothed * scale, 1.0f);
+            if (frameMax > 0.015f) {
+                // Smooth automatic gain control: quick to avoid clipping, slow to relax on quiet passages.
+                if (frameMax > m_agcPeak)
+                    m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-bandDt / 0.08f));
+                else
+                    m_agcPeak += (frameMax - m_agcPeak) * (1.0f - std::exp(-bandDt / 1.8f));
+                const float scale = 1.0f / qMax(0.28f, m_agcPeak * 1.08f);
+                for (int i = 0; i < kBandCount; ++i) {
+                    const float prev = i > 0 ? raw[size_t(i - 1)] : raw[size_t(i)];
+                    const float next = i + 1 < kBandCount ? raw[size_t(i + 1)] : raw[size_t(i)];
+                    const float smoothed = 0.15f * prev + 0.70f * raw[size_t(i)] + 0.15f * next;
+                    m_lastTargets[size_t(i)] = qBound(0.0f, smoothed * scale, 1.0f);
+                }
             }
         }
+        if (needBands)
+            target = m_lastTargets;
+    } else {
+        m_waveElapsed = 0.0f;
+        m_bandElapsed = 0.0f;
     }
 
     const float attackAlpha = 1.0f - std::exp(-dt / 0.020f);

@@ -14,13 +14,15 @@ Effects::Effects()
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(500);
     connect(&m_saveTimer, &QTimer::timeout, this, &Effects::save);
-    if (QCoreApplication::instance()) {
-        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
-            if (m_saveTimer.isActive()) {
-                m_saveTimer.stop();
-                save();
-            }
-        });
+    if (QCoreApplication::instance())
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &Effects::flush);
+}
+
+void Effects::flush()
+{
+    if (m_saveTimer.isActive()) {
+        m_saveTimer.stop();
+        save();
     }
 }
 
@@ -33,6 +35,11 @@ Effects &Effects::instance()
 void Effects::commit(Group group, bool live)
 {
     m_saveTimer.start();
+    emit changed(group, live);
+}
+
+void Effects::notifyChanged(Group group, bool live)
+{
     emit changed(group, live);
 }
 
@@ -146,6 +153,8 @@ void Effects::applyEqPreset(int index)
 
 void Effects::load()
 {
+    m_saveTimer.stop();
+    m_data = EffectsData{};
     QSettings s;
     s.beginGroup("effects");
     FIELDS(LOAD);

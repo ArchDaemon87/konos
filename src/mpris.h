@@ -3,6 +3,7 @@
 #include <QDBusAbstractAdaptor>
 #include <QDBusObjectPath>
 #include <QObject>
+#include <QPointer>
 #include <QStringList>
 #include <QVariantMap>
 #include <functional>
@@ -28,6 +29,8 @@ public:
     // Read by the adaptors.
     QString playbackStatus() const;
     QVariantMap metadata() const;
+    QString trackId() const;
+    qlonglong lengthUs() const;
     qlonglong position() const; // microseconds
     bool canGoNext() const;
     bool canGoPrevious() const;
@@ -66,9 +69,8 @@ signals:
 
 private:
     void publish(const char *interface, const QVariantMap &changed);
-    QString trackId() const;
 
-    Player *m_player = nullptr;
+    QPointer<Player> m_player;
     BoolFn m_canGoNext;
     BoolFn m_canGoPrevious;
     bool m_registered = false;

@@ -28,6 +28,7 @@ signals:
     void pluginsRequested();
 
 private:
+    void ensurePage(int page);
     void setPage(int page);
     void filter(const QString &text);
     QWidget *wrap(QWidget *content);
@@ -54,5 +55,6 @@ private:
     QList<QLabel *> m_groupLabels;
     QStringList m_titles;
     QList<QStringList> m_keywords;
+    QList<bool> m_pageBuilt;
     bool m_extensionsLoaded = false;
 };

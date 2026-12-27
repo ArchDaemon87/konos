@@ -47,8 +47,10 @@ private:
 
     QString m_cacheDir;
     QSet<QString> m_diskFiles; // filenames in m_cacheDir, avoids O(artists) stat() storms
+    QHash<QString, QString> m_dirLocalArt; // folder -> artist.{jpg,png,webp} ("" = none)
+    QSet<QString> m_probingLocal; // normalised(name) currently probing local folders
     QQueue<QString> m_queue;
-    QSet<QString> m_queued;
+    QSet<QString> m_queued; // keyed by normalised(name)
     QHash<QString, QString> m_known; // normalised(name) -> file ("" = none)
     bool m_busy = false;
     QTimer m_pace;

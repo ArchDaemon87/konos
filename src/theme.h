@@ -131,6 +131,8 @@ private:
     QTimer m_omReload;
 
     QString m_hyprctl;
+    bool m_persistRadius = false;
+    bool m_eventsConnectedOnce = false;
     int m_radius = 0;
     int m_textSize = 12;
     bool m_roundingAgain = false;

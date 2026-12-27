@@ -27,6 +27,8 @@ public:
     void stop();
     bool isRunning() const { return m_mp != nullptr; }
     QString location() const { return m_location; }
+    int port() const { return m_port; }
+    void setPort(int port) { m_port = port; }
 
 signals:
     void finished(bool ok, const QString &error);
@@ -36,6 +38,7 @@ private:
     void release();
     libvlc_media_player_t *m_mp = nullptr;
     QString m_location;
+    int m_port = 0;
     std::atomic<quint64> m_gen{0};
 };
 
@@ -46,6 +49,7 @@ public:
     // play(mrl, options): open it like any other item.
     using PlayFn = std::function<void(const QString &mrl, const QStringList &options)>;
     CaptureDeviceOverlay(QWidget *window, PlayFn play);
+    ~CaptureDeviceOverlay() override;
 
     struct Device {
         QString id, name;
@@ -61,6 +65,7 @@ private:
     Dropdown *m_camera, *m_cameraSound, *m_sound;
     QLabel *m_status;
     QPushButton *m_play;
+    QPointer<QProcess> m_pactl;
     PlayFn m_playFn;
 };
 
@@ -72,6 +77,7 @@ public:
     explicit ConvertJob(QObject *parent = nullptr);
     ~ConvertJob() override;
     bool start(const QStringList &primaryArgs, const QStringList &fallbackArgs, qint64 durationMs);
+    void setDurationMs(qint64 ms) { m_durationMs = ms; }
     void stop();
     bool isRunning() const { return m_proc != nullptr; }
 
@@ -96,6 +102,7 @@ class ConvertOverlay : public PanelOverlay {
 public:
     ConvertOverlay(const QStringList &files, QWidget *window);
     ~ConvertOverlay() override;
+    void dismiss() override;
 
     struct Profile {
         QString name, ext;

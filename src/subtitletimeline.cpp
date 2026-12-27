@@ -44,7 +44,8 @@ SubtitleTimeline::SubtitleTimeline(Player *player, QWidget *parent) : QWidget(pa
 
 void SubtitleTimeline::updateTick()
 {
-    if (isVisible() && m_player->state() == Player::Playing) {
+    const bool rendered = isVisible() && !(window() && window()->isMinimized());
+    if (rendered && m_player->state() == Player::Playing) {
         if (!m_tick.isActive())
             m_tick.start();
     } else {
@@ -67,6 +68,10 @@ void SubtitleTimeline::hideEvent(QHideEvent *e)
         setCursor(Qt::OpenHandCursor);
     }
     m_wheelAccum = 0;
+    m_wave.clear();
+    m_wave.squeeze();
+    m_waveRects.clear();
+    m_waveRects.squeeze();
     QWidget::hideEvent(e);
 }
 
@@ -182,13 +187,15 @@ void SubtitleTimeline::paintEvent(QPaintEvent *)
         const qint64 last = qMin<qint64>(m_wave.size() - 1, to / qint64(step) + 1);
         const double bw = qMax(1.0, step * pxPerMs - 1);
         if (last >= first) {
-            QVector<QRectF> rects;
-            rects.reserve(int(last - first + 1));
+            m_waveRects.clear();
+            const qsizetype count = qsizetype(last - first + 1);
+            if (m_waveRects.capacity() < count)
+                m_waveRects.reserve(count);
             for (qint64 i = first; i <= last; ++i) {
                 const double h = qMax(1.0, m_wave[int(i)] * (l.height() - 4));
-                rects.append(QRectF(xOf(qint64(i * step)), l.center().y() - h / 2, bw, h));
+                m_waveRects.append(QRectF(xOf(qint64(i * step)), l.center().y() - h / 2, bw, h));
             }
-            p.drawRects(rects);
+            p.drawRects(m_waveRects);
         }
     }
 

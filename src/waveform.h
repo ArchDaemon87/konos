@@ -3,6 +3,7 @@
 #include <QCache>
 #include <QObject>
 #include <QQueue>
+#include <QSet>
 #include <QVector>
 #include <atomic>
 
@@ -41,6 +42,8 @@ private:
     QString m_current;
     QQueue<QString> m_queue;
     QCache<QString, QVector<float>> m_memory;
+    QSet<QString> m_detailMigrated;
     QString m_detailPath; // the one detailed outline kept in memory
     QVector<float> m_detail;
+    QString m_cacheDir;
 };

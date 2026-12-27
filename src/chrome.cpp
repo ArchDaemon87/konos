@@ -102,9 +102,17 @@ TitleBar::TitleBar(QWidget *parent) : QWidget(parent)
 
 bool TitleBar::eventFilter(QObject *obj, QEvent *event)
 {
-    if (obj == m_logo && event->type() == QEvent::MouseButtonRelease) {
-        emit menuRequested(m_logo->mapToGlobal(QPoint(0, m_logo->height() + 8)));
-        return true;
+    if (obj == m_logo) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton)
+                return true; // prevent TitleBar::mousePressEvent from starting a Wayland window move
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton && m_logo->rect().contains(me->position().toPoint()))
+                emit menuRequested(m_logo->mapToGlobal(QPoint(0, m_logo->height() + 8)));
+            return true;
+        }
     }
     return QWidget::eventFilter(obj, event);
 }
@@ -188,7 +196,13 @@ void TitleBar::mousePressEvent(QMouseEvent *e)
 
 void TitleBar::mouseDoubleClickEvent(QMouseEvent *e)
 {
-    if (e->button() == Qt::LeftButton)
+    if (e->button() != Qt::LeftButton)
+        return;
+    if (m_mode == PipMode)
+        emit pipRequested();
+    else if (m_overlay)
+        emit fullscreenRequested();
+    else
         emit maximizeRequested();
 }
 
@@ -322,7 +336,10 @@ IconButton *NavBar::item(Section section) const
 void NavBar::rebuildPins()
 {
     while (QLayoutItem *item = m_pins->takeAt(0)) {
-        delete item->widget();
+        if (QWidget *w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
         delete item;
     }
     const QList<Library::Pin> pins = library().pins();
@@ -339,11 +356,11 @@ void NavBar::rebuildPins()
         if (p.kind == "network")
             return p.target == "radio" ? "radio" : "podcast";
         if (p.kind == "music") {
-            const QStringList parts =
-                p.target.contains(QChar('\x1f')) ? p.target.split(QChar('\x1f')) : p.target.split(QChar('\n'));
-            if (!parts.value(2).isEmpty() || parts.value(0) == "albums")
+            QString view, group, album;
+            Library::parseMusicPinTarget(p.target, &view, &group, &album);
+            if (!album.isEmpty() || view == "albums")
                 return "album";
-            return parts.value(0) == "artists" ? "artist" : parts.value(0) == "genres" ? "genre" : "song";
+            return view == "artists" ? "artist" : view == "genres" ? "genre" : "song";
         }
         return Library::isAudioFile(p.target) ? "note" : Library::isUrl(p.target) ? "stream" : "film";
     };
@@ -687,11 +704,20 @@ ControlBar::ControlBar(Player *player, QWidget *parent) : QWidget(parent), m_pla
     });
     connect(player, &Player::mediaChanged, this, [this, wantWave] {
         m_seek->setRange(0, 1);
+        m_seekThrottle.stop();
+        m_pendingSeek = -1;
         m_seek->setValue(0);
         // The seek bar shows the waveform (once it's decoded).
         m_seek->setWaveform(wantWave() ? Waveform::instance().peaks(m_player->location()) : QVector<float>());
         updateTime(0);
         updateState();
+    });
+    connect(&theme(), &Theme::changed, this, [this] {
+        if (QWidget *thumb = m_items.value("thumbnail"))
+            thumb->setStyleSheet(QString("background: %1; border-radius: 4px;").arg(theme().pal().input.name()));
+        for (QWidget *d : std::as_const(m_transient))
+            d->setStyleSheet(QString("background: %1;").arg(theme().pal().border.name()));
+        update();
     });
     connect(player, &Player::volumeChanged, this, [this](int v) {
         m_volume->setValue(v);
@@ -810,7 +836,9 @@ void ControlBar::rebuild()
             m_shown << id;
         }
     };
-    for (const QString &id : savedControls(true))
+    const QStringList leftControls = savedControls(true);
+    const QStringList rightControls = savedControls(false);
+    for (const QString &id : leftControls)
         place(id);
     m_layout->addSpacing(14);
     for (QWidget *w : {static_cast<QWidget *>(m_time), static_cast<QWidget *>(m_seek), static_cast<QWidget *>(m_duration)}) {
@@ -818,8 +846,43 @@ void ControlBar::rebuild()
         w->show();
     }
     m_layout->addSpacing(16);
-    for (const QString &id : savedControls(false))
+    for (const QString &id : rightControls)
         place(id);
+
+    // Precompute fitToWidth() ordering and spacer count once per layout rebuild.
+    m_spacerCount = int(leftControls.count("spacer") + rightControls.count("spacer"));
+    m_fitItems.clear();
+    m_fitOrder.clear();
+    QHash<QWidget *, int> ranks;
+    auto rankOf = [](const QString &id) {
+        if (id.isEmpty())
+            return 2; // divider
+        if (const ControlItem *it = controlItem(id); it && it->text)
+            return 0;
+        if (id == "thumbnail")
+            return 1;
+        static const QStringList core = {"settings", "subtitles", "audio", "queue", "next", "prev", "volume"};
+        const int idx = int(core.indexOf(id));
+        return idx < 0 ? 3 : 4 + idx;
+    };
+    QWidget *playWidget = m_items.value("play");
+    for (const QString &id : m_shown) {
+        if (QWidget *w = m_items.value(id)) {
+            m_fitItems << w;
+            ranks.insert(w, rankOf(id));
+        }
+    }
+    for (QWidget *d : std::as_const(m_transient)) {
+        m_fitItems << d;
+        ranks.insert(d, 2);
+    }
+    for (int i = m_fitItems.size() - 1; i >= 0; --i) {
+        if (m_fitItems[i] != playWidget)
+            m_fitOrder << m_fitItems[i];
+    }
+    std::stable_sort(m_fitOrder.begin(), m_fitOrder.end(),
+                     [&ranks](QWidget *a, QWidget *b) { return ranks.value(a) < ranks.value(b); });
+
     updateLabels();
     fitToWidth();
 }
@@ -833,44 +896,21 @@ void ControlBar::resizeEvent(QResizeEvent *e)
 void ControlBar::fitToWidth()
 {
     // Compute which items fit before calling setVisible() to avoid layout churn.
-    QList<QWidget *> items;
-    for (const QString &id : m_shown)
-        items << m_items.value(id);
-    items << m_transient;
-    auto rank = [this](QWidget *w) {
-        const QString id = m_items.key(w);
-        if (id.isEmpty())
-            return 2; // a divider
-        if (const ControlItem *it = controlItem(id); it && it->text)
-            return 0;
-        static const QStringList core = {"settings", "subtitles", "audio", "queue", "next", "prev", "volume"};
-        if (id == "thumbnail")
-            return 1;
-        if (!core.contains(id))
-            return 3;
-        return 4 + int(core.indexOf(id));
-    };
-    QList<QWidget *> order;
-    for (int i = items.size() - 1; i >= 0; --i) // within a rank, the rightmost goes first
-        if (m_items.key(items[i]) != "play")
-            order << items[i];
-    std::stable_sort(order.begin(), order.end(), [&](QWidget *a, QWidget *b) { return rank(a) < rank(b); });
-
     const int spacing = m_layout->spacing();
-    const int spacerExtra = 16 * int(savedControls(true).count("spacer") + savedControls(false).count("spacer"));
+    const int spacerExtra = 16 * m_spacerCount;
     int neededW = m_layout->contentsMargins().left() + m_layout->contentsMargins().right() + 30 + 140 + spacerExtra +
                   m_time->sizeHint().width() + m_duration->sizeHint().width() + 2 * spacing;
-    for (QWidget *it : items)
+    for (QWidget *it : std::as_const(m_fitItems))
         neededW += it->sizeHint().width() + spacing;
 
     QSet<QWidget *> hidden;
-    for (QWidget *w : order) {
+    for (QWidget *w : std::as_const(m_fitOrder)) {
         if (neededW <= width())
             break;
         hidden.insert(w);
         neededW -= w->sizeHint().width() + spacing;
     }
-    for (QWidget *w : items) {
+    for (QWidget *w : std::as_const(m_fitItems)) {
         const bool want = !hidden.contains(w);
         if (w->isVisibleTo(this) != want)
             w->setVisible(want);
@@ -893,14 +933,13 @@ void ControlBar::updateLabels()
     if (auto *l = qobject_cast<QLabel *>(m_items.value("thumbnail"))) {
         QPixmap pm;
         if (!m_player->artworkPath().isEmpty())
-            pm.load(m_player->artworkPath());
+            pm = Thumbnailer::instance().get(m_player->artworkPath());
         if (pm.isNull() && !loc.isEmpty() && !Library::isUrl(loc))
             pm = Thumbnailer::instance().get(loc);
-        if (!pm.isNull()) { // fill the box, cropped to the middle
-            pm = pm.scaled(l->size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-            pm = pm.copy((pm.width() - l->width()) / 2, (pm.height() - l->height()) / 2, l->width(), l->height());
-        }
-        l->setPixmap(pm.isNull() ? theme().pixmap("film", theme().pal().textDim, 18) : pm);
+        const qreal dpr = devicePixelRatioF();
+        if (!pm.isNull())
+            pm = Thumbnailer::scaled(pm, l->size(), dpr, Qt::KeepAspectRatioByExpanding);
+        l->setPixmap(pm.isNull() ? theme().pixmap("film", theme().pal().textDim, 18, dpr) : pm);
     }
 }
 

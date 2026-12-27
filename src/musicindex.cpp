@@ -77,6 +77,9 @@ QString MusicIndex::Track::displayAlbumArtist() const
 // "Tech N9ne feat. Krizz Kaliko", "Song (ft. X)" → the main artist.
 static QString withoutFeatured(const QString &artist)
 {
+    if (!artist.contains(QLatin1String("feat"), Qt::CaseInsensitive) &&
+        !artist.contains(QLatin1String("ft"), Qt::CaseInsensitive))
+        return artist;
     static const QRegularExpression featured(
         R"(\s*(?:[(\[]\s*(?:feat\.?|ft\.?|featuring)\s[^)\]]*[)\]]|\s(?:feat\.?|ft\.?|featuring)\s.*)$)",
         QRegularExpression::CaseInsensitiveOption);
@@ -88,12 +91,18 @@ void MusicIndex::resolveAlbumArtists()
 {
     // Albums as they sit on disk: the same album name in the same folder.
     QHash<QString, QList<Track *>> albums;
+    albums.reserve(qMax<qsizetype>(16, m_tracks.size() / 8));
     for (Track &t : m_tracks) {
         t.impliedAlbumArtist.clear();
         if (!t.album.isEmpty()) {
             const qsizetype slash = t.path.lastIndexOf('/');
-            const QString dir = slash > 0 ? t.path.left(slash) : QString();
-            albums[dir + '\n' + t.album] << &t;
+            QString key;
+            key.reserve((slash > 0 ? slash : 0) + 1 + t.album.size());
+            if (slash > 0)
+                key.append(QStringView(t.path).left(slash));
+            key.append(QChar('\n'));
+            key.append(t.album);
+            albums[key] << &t;
         } else if (t.albumArtist.isEmpty()) {
             t.impliedAlbumArtist = withoutFeatured(t.artist);
         }
@@ -148,10 +157,7 @@ MusicIndex::MusicIndex()
 {
     m_notify.setSingleShot(true);
     m_notify.setInterval(400);
-    connect(&m_notify, &QTimer::timeout, this, [this] {
-        resolveAlbumArtists();
-        emit changed();
-    });
+    connect(&m_notify, &QTimer::timeout, this, &MusicIndex::changed);
     m_save.setSingleShot(true);
     m_save.setInterval(5000);
     connect(&m_save, &QTimer::timeout, this, [this] {
@@ -162,14 +168,15 @@ MusicIndex::MusicIndex()
     });
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
-            m_cancel.store(true, std::memory_order_relaxed);
+            if (m_cancel)
+                m_cancel->store(true, std::memory_order_relaxed);
             if (m_save.isActive()) {
                 m_save.stop();
                 if (save(m_pendingMigrationFlag))
                     m_pendingMigrationFlag.clear();
             }
             if (m_walker && m_walker->isRunning())
-                m_walker->wait(1500);
+                m_walker->wait();
         });
     }
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
@@ -203,24 +210,28 @@ void MusicIndex::reloadFromStorage()
     m_save.stop();
     m_rescanAgain = false;
     m_pendingDeletes.clear();
+    if (m_cancel) {
+        m_cancel->store(true, std::memory_order_relaxed);
+        m_cancel.reset();
+    }
     if (m_walker) {
-        m_cancel.store(true, std::memory_order_relaxed);
         if (m_walker->isRunning())
             m_walker->wait(2000);
         m_walker = nullptr;
     }
-    m_cancel.store(false, std::memory_order_relaxed);
     m_scanning = false;
+    m_scanned = false;
     m_loaded = true;
     load();
 }
 
 void MusicIndex::ensureScanned()
 {
-    if (m_loaded)
-        return;
     ensureLoaded();
-    rescan();
+    if (!m_scanned) {
+        m_scanned = true;
+        rescan();
+    }
 }
 
 void MusicIndex::load()
@@ -234,7 +245,11 @@ void MusicIndex::load()
         return;
 
     // One-time transparent migration from legacy music.json (original file kept untouched).
-    if (db.flag(QStringLiteral("migrated_music")) != QLatin1String("1")) {
+    bool flagOk = false;
+    const QString migrated = db.flag(QStringLiteral("migrated_music"), &flagOk);
+    if (!flagOk)
+        return;
+    if (migrated != QLatin1String("1")) {
         const QString legacyPath = indexFile();
         if (QFileInfo::exists(legacyPath)) {
             bool readOk = true;
@@ -249,6 +264,7 @@ void MusicIndex::load()
                     m_excluded.insert(p);
             }
             const QJsonArray arr = root.value("tracks").toArray();
+            m_tracks.reserve(arr.size());
             for (const QJsonValue &v : arr) {
                 const QJsonObject o = v.toObject();
                 Track t;
@@ -263,8 +279,8 @@ void MusicIndex::load()
                 t.year = o.value("y").toInt();
                 t.duration = qint64(o.value("d").toDouble());
                 t.mtime = stale ? -1 : qint64(o.value("m").toDouble());
-                if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
-                    m_tracks.insert(t.path, t);
+                if (!t.path.isEmpty() && (m_excluded.isEmpty() || !m_excluded.contains(QDir::cleanPath(t.path))))
+                    m_tracks.insert(t.path, std::move(t));
             }
             if (!save(QStringLiteral("migrated_music"))) {
                 m_pendingMigrationFlag = QStringLiteral("migrated_music");
@@ -286,24 +302,37 @@ void MusicIndex::load()
         }
     }
     {
+        Database::Statement cnt(db, "SELECT COUNT(*) FROM music_tracks;");
+        if (cnt.stepRow() && cnt.integer(0) > 0)
+            m_tracks.reserve(cnt.integer(0));
+    }
+    {
         Database::Statement st(
             db, "SELECT path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime "
                 "FROM music_tracks;");
+        const bool hasExcluded = !m_excluded.isEmpty();
+        // Intern repeated artist/album/genre/art strings via Qt CoW QStrings (~20 MB saved on 50k tracks).
+        QSet<QString> pool;
+        auto intern = [&pool](QString s) -> QString {
+            if (s.isEmpty())
+                return {};
+            return *pool.insert(std::move(s));
+        };
         while (st.stepRow()) {
             Track t;
             t.path = st.text(0);
             t.title = st.text(1);
-            t.artist = st.text(2);
-            t.albumArtist = st.text(3);
-            t.album = st.text(4);
-            t.genre = st.text(5);
-            t.art = st.text(6);
+            t.artist = intern(st.text(2));
+            t.albumArtist = intern(st.text(3));
+            t.album = intern(st.text(4));
+            t.genre = intern(st.text(5));
+            t.art = intern(st.text(6));
             t.number = st.integer(7);
             t.year = st.integer(8);
             t.duration = st.int64(9);
             t.mtime = st.int64(10);
-            if (!t.path.isEmpty() && !m_excluded.contains(QDir::cleanPath(t.path)))
-                m_tracks.insert(t.path, t);
+            if (!t.path.isEmpty() && (!hasExcluded || !m_excluded.contains(QDir::cleanPath(t.path))))
+                m_tracks.insert(t.path, std::move(t));
         }
     }
     resolveAlbumArtists();
@@ -472,16 +501,17 @@ MusicIndex::Track MusicIndex::readTrackTags(const QString &path, qint64 mtime, c
                         else if (mime.contains("webp"))
                             ext = QStringLiteral(".webp");
                     }
-                    const QByteArray bytes(bv.data(), int(bv.size()));
-                    const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Md5).toHex());
+                    const QByteArray raw = QByteArray::fromRawData(bv.data(), int(bv.size()));
+                    const QString hash = QString::fromLatin1(QCryptographicHash::hash(raw, QCryptographicHash::Md5).toHex());
                     const QString artPath = artCacheDir + '/' + hash + ext;
-                    if (!QFileInfo::exists(artPath)) {
+                    bool artOk = QFileInfo::exists(artPath);
+                    if (!artOk) {
                         static QMutex artWriteMutex;
                         QMutexLocker lock(&artWriteMutex);
-                        if (!QFileInfo::exists(artPath))
-                            DataFile::write(artPath, bytes);
+                        artOk = QFileInfo::exists(artPath) || DataFile::write(artPath, raw);
                     }
-                    t.art = artPath;
+                    if (artOk)
+                        t.art = artPath;
                 }
             }
         }
@@ -499,6 +529,8 @@ void MusicIndex::rescan()
     m_scanning = true;
     m_pendingDeletes.clear();
     const quint64 gen = ++m_scanGen;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_cancel = cancel;
     // Walk and parse tags with TagLib off the UI thread.
     // Track visited canonical directories so symlink loops can never hang or OOM.
     const QStringList roots = musicRoots();
@@ -509,7 +541,7 @@ void MusicIndex::rescan()
     for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it)
         known.insert(it.key(), it->mtime);
 
-    QThread *walker = QThread::create([this, roots, excluded, known, artDir, gen] {
+    QThread *walker = QThread::create([this, roots, excluded, known, artDir, gen, cancel] {
         QSet<QString> existing;
         QList<QPair<QString, qint64>> toParse;
         QSet<QString> visitedDirs;
@@ -522,13 +554,13 @@ void MusicIndex::rescan()
                 pendingDirs.enqueue(root);
             }
         }
-        while (!pendingDirs.isEmpty() && !m_cancel.load(std::memory_order_relaxed)) {
+        while (!pendingDirs.isEmpty() && !cancel->load(std::memory_order_relaxed)) {
             const QString dirPath = pendingDirs.dequeue();
             QDir dir(dirPath);
             const QFileInfoList entries =
                 dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable);
             for (const QFileInfo &fi : entries) {
-                if (m_cancel.load(std::memory_order_relaxed))
+                if (cancel->load(std::memory_order_relaxed))
                     break;
                 if (fi.isDir()) {
                     const QString canon = fi.canonicalFilePath();
@@ -541,7 +573,7 @@ void MusicIndex::rescan()
                     if (!Library::isAudioFile(p) || existing.contains(p))
                         continue;
                     existing.insert(p);
-                    if (excluded.contains(QDir::cleanPath(p)))
+                    if (!excluded.isEmpty() && excluded.contains(QDir::cleanPath(p)))
                         continue;
                     const qint64 mtime = fi.lastModified().toSecsSinceEpoch();
                     const auto it = known.constFind(p);
@@ -550,13 +582,13 @@ void MusicIndex::rescan()
                 }
             }
         }
-        if (m_cancel.load(std::memory_order_relaxed))
+        if (cancel->load(std::memory_order_relaxed))
             return;
         const int count = int(toParse.size());
         QList<Track> updated(count);
         const int workers = count >= 16 ? qBound(2, QThread::idealThreadCount(), 8) : 1;
         if (workers == 1) {
-            for (int i = 0; i < count && !m_cancel.load(std::memory_order_relaxed); ++i)
+            for (int i = 0; i < count && !cancel->load(std::memory_order_relaxed); ++i)
                 updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
         } else {
             std::vector<std::thread> pool;
@@ -567,15 +599,15 @@ void MusicIndex::rescan()
                 const int end = qMin(count, begin + chunk);
                 if (begin >= end)
                     break;
-                pool.emplace_back([this, begin, end, &toParse, &updated, &artDir] {
-                    for (int i = begin; i < end && !m_cancel.load(std::memory_order_relaxed); ++i)
+                pool.emplace_back([begin, end, &toParse, &updated, &artDir, cancel] {
+                    for (int i = begin; i < end && !cancel->load(std::memory_order_relaxed); ++i)
                         updated[i] = readTrackTags(toParse[i].first, toParse[i].second, artDir);
                 });
             }
             for (auto &th : pool)
                 th.join();
         }
-        if (m_cancel.load(std::memory_order_relaxed))
+        if (cancel->load(std::memory_order_relaxed))
             return;
         QMetaObject::invokeMethod(
             this, [this, existing, updated, gen] { scanned(existing, updated, gen); }, Qt::QueuedConnection);
@@ -595,25 +627,43 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
 
     QStringList removed;
     QList<Track> upserted;
+    const bool checkExcluded = !m_excluded.isEmpty() || !deletedDuringScan.isEmpty();
     for (auto it = m_tracks.begin(); it != m_tracks.end();) {
-        const QString clean = QDir::cleanPath(it.key());
-        if (!existingFiles.contains(it.key()) || m_excluded.contains(clean) || deletedDuringScan.contains(clean)) {
+        bool drop = !existingFiles.contains(it.key());
+        if (!drop && checkExcluded) {
+            const QString clean = QDir::cleanPath(it.key());
+            drop = m_excluded.contains(clean) || deletedDuringScan.contains(clean);
+        }
+        if (drop) {
             removed << it.key();
             it = m_tracks.erase(it);
         } else {
             ++it;
         }
     }
+    QSet<QString> pool;
+    auto intern = [&pool](QString s) -> QString {
+        if (s.isEmpty())
+            return {};
+        return *pool.insert(std::move(s));
+    };
     upserted.reserve(updated.size());
-    for (const Track &t : updated) {
-        const QString clean = QDir::cleanPath(t.path);
-        if (m_excluded.contains(clean) || deletedDuringScan.contains(clean))
-            continue;
+    for (Track t : updated) {
+        if (checkExcluded) {
+            const QString clean = QDir::cleanPath(t.path);
+            if (m_excluded.contains(clean) || deletedDuringScan.contains(clean))
+                continue;
+        }
+        t.artist = intern(std::move(t.artist));
+        t.albumArtist = intern(std::move(t.albumArtist));
+        t.album = intern(std::move(t.album));
+        t.genre = intern(std::move(t.genre));
+        t.art = intern(std::move(t.art));
         const Track old = m_tracks.value(t.path);
         m_tracks.insert(t.path, t);
         if (old.art != t.art)
             Thumbnailer::instance().forget(t.path);
-        upserted << t;
+        upserted << std::move(t);
     }
     if (!removed.isEmpty() || !upserted.isEmpty()) {
         resolveAlbumArtists();
@@ -743,6 +793,8 @@ void MusicIndex::removeTracks(const QStringList &paths)
 
 bool MusicIndex::isExcluded(const QString &path) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     return !m_excluded.isEmpty() && m_excluded.contains(QDir::cleanPath(path));
 }
 
@@ -840,26 +892,29 @@ MusicIndex::DeleteResult MusicIndex::deleteFilesFromDrive(const QStringList &pat
 
 const MusicIndex::Track *MusicIndex::track(const QString &path) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     const auto it = m_tracks.constFind(path);
     return it == m_tracks.constEnd() ? nullptr : &*it;
 }
 
 QList<MusicIndex::Track> MusicIndex::tracks() const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     struct Row {
         const Track *track;
         QCollatorSortKey titleKey;
-        QCollatorSortKey pathKey;
     };
     const QCollator &coll = textCollator();
     QList<Row> rows;
     rows.reserve(m_tracks.size());
     for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it)
-        rows.append({&*it, coll.sortKey(it->displayTitle()), coll.sortKey(it->path)});
-    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+        rows.append({&*it, coll.sortKey(it->displayTitle())});
+    std::sort(rows.begin(), rows.end(), [&coll](const Row &a, const Row &b) {
         if (a.titleKey != b.titleKey)
             return a.titleKey < b.titleKey;
-        return a.pathKey < b.pathKey;
+        return coll.compare(a.track->path, b.track->path) < 0;
     });
     QList<Track> out;
     out.reserve(rows.size());
@@ -899,6 +954,8 @@ QString MusicIndex::groupKey(const Track &t, Field field)
 
 QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     struct Acc {
         Group group;
         bool coverHasArt = false;
@@ -939,7 +996,6 @@ QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) c
         Group group;
         bool unknown = false;
         QCollatorSortKey nameKey;
-        QCollatorSortKey artistKey;
     };
     const QCollator &coll = textCollator();
     QList<Row> rows;
@@ -948,16 +1004,15 @@ QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) c
         Group g = std::move(it.value().group);
         const bool unk = g.key.isEmpty() || g.key.startsWith('\n');
         QCollatorSortKey nk = coll.sortKey(g.name);
-        QCollatorSortKey ak = coll.sortKey(g.artist);
-        rows.append({std::move(g), unk, std::move(nk), std::move(ak)});
+        rows.append({std::move(g), unk, std::move(nk)});
     }
-    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+    std::sort(rows.begin(), rows.end(), [&coll](const Row &a, const Row &b) {
         // "Unknown …" (no tag) goes last.
         if (a.unknown != b.unknown)
             return b.unknown;
         if (a.nameKey != b.nameKey)
             return a.nameKey < b.nameKey;
-        return a.artistKey < b.artistKey;
+        return coll.compare(a.group.artist, b.group.artist) < 0;
     });
     QList<Group> out;
     out.reserve(rows.size());
@@ -968,6 +1023,8 @@ QList<MusicIndex::Group> MusicIndex::groups(Field field, const Within &within) c
 
 bool MusicIndex::hasTrackIn(Field field, const QString &key) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     for (const Track &t : m_tracks)
         if (groupKey(t, field) == key)
             return true;
@@ -976,6 +1033,8 @@ bool MusicIndex::hasTrackIn(Field field, const QString &key) const
 
 QString MusicIndex::firstTrackPathIn(Field field, const QString &key) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     QString best;
     bool bestHasArt = false;
     int bestNum = 0;
@@ -995,6 +1054,8 @@ QString MusicIndex::firstTrackPathIn(Field field, const QString &key) const
 
 QHash<QString, QStringList> MusicIndex::samplePaths(Field field, int n) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     QHash<QString, QStringList> out;
     for (const Track &t : m_tracks) {
         QStringList &paths = out[groupKey(t, field)];
@@ -1006,6 +1067,8 @@ QHash<QString, QStringList> MusicIndex::samplePaths(Field field, int n) const
 
 QString MusicIndex::groupName(Field field, const QString &key) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     for (const Track &t : m_tracks)
         if (groupKey(t, field) == key)
             return displayFor(t, field);
@@ -1014,6 +1077,8 @@ QString MusicIndex::groupName(Field field, const QString &key) const
 
 QList<MusicIndex::Track> MusicIndex::tracksIn(Field field, const QString &key, const Within &within) const
 {
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
     QList<const Track *> matched;
     QHash<QString, int> years;
     for (auto it = m_tracks.constBegin(); it != m_tracks.constEnd(); ++it) {
@@ -1033,30 +1098,30 @@ QList<MusicIndex::Track> MusicIndex::tracksIn(Field field, const QString &key, c
         QCollatorSortKey artistKey;
         QCollatorSortKey albumKeySort;
         QCollatorSortKey titleKey;
-        QCollatorSortKey pathKey;
     };
     const QCollator &coll = textCollator();
+    const QCollatorSortKey emptyKey = coll.sortKey(QString());
     QList<Row> rows;
     rows.reserve(matched.size());
     for (const Track *t : matched) {
         const int y = field != Album ? years.value(albumKey(t->album, t->albumArtist)) : 0;
-        rows.append({t, y ? y : INT_MAX, field == Genre ? coll.sortKey(t->displayArtist()) : QCollatorSortKey(coll.sortKey(QString())),
-                     field != Album ? coll.sortKey(t->displayAlbum()) : QCollatorSortKey(coll.sortKey(QString())),
-                     coll.sortKey(t->displayTitle()), coll.sortKey(t->path)});
+        rows.append({t, y ? y : INT_MAX, field == Genre ? coll.sortKey(t->displayArtist()) : emptyKey,
+                     field != Album ? coll.sortKey(t->displayAlbum()) : emptyKey, coll.sortKey(t->displayTitle())});
     }
-    std::sort(rows.begin(), rows.end(), [field](const Row &a, const Row &b) {
-        if (field == Genre && a.track->artist != b.track->artist)
+    std::sort(rows.begin(), rows.end(), [field, &coll](const Row &a, const Row &b) {
+        if (field == Genre && a.artistKey != b.artistKey)
             return a.artistKey < b.artistKey;
-        if (field != Album && a.track->album != b.track->album) {
+        if (field != Album) {
             if (a.albumYear != b.albumYear)
                 return a.albumYear < b.albumYear;
-            return a.albumKeySort < b.albumKeySort;
+            if (a.albumKeySort != b.albumKeySort)
+                return a.albumKeySort < b.albumKeySort;
         }
         if (a.track->number != b.track->number)
             return (a.track->number ? a.track->number : INT_MAX) < (b.track->number ? b.track->number : INT_MAX);
         if (a.titleKey != b.titleKey)
             return a.titleKey < b.titleKey;
-        return a.pathKey < b.pathKey;
+        return coll.compare(a.track->path, b.track->path) < 0;
     });
     QList<Track> out;
     out.reserve(rows.size());

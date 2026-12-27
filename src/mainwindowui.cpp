@@ -85,7 +85,6 @@ void MainWindow::buildUi()
     m_timeline->hide();
     m_infoCard = new MediaInfoCard(m_player, m_videoArea);
     m_infoCard->hide();
-    m_videoArea->installEventFilter(this);
 
     m_content = new QStackedWidget(body);
     m_content->setObjectName("Content");
@@ -188,8 +187,11 @@ void MainWindow::buildUi()
             m_side->openPin(pin);
             return;
         }
-        openSidePanel(Section::Home); // opens the panel; the pin then picks what it shows
+        m_sidePanel = true;
+        m_sidePanelDismissed = false;
+        m_sidebar = true;
         m_side->openPin(pin);
+        updateLayout();
     });
     connect(m_rail, &NavBar::sectionClicked, this, &MainWindow::openSidePanel);
     auto addMenu = [this](const QPoint &pos) {
@@ -662,7 +664,7 @@ QuickSettings *MainWindow::quick()
 SettingsOverlay *MainWindow::settings()
 {
     if (!m_settings) {
-        m_settings = new SettingsOverlay(m_player, centralWidget());
+        m_settings = new SettingsOverlay(m_player, this);
         connect(m_settings, &SettingsOverlay::openUrlRequested, this, [this](const QString &url) {
             library().addStream(url);
             playItems({url}, 0);
@@ -683,7 +685,7 @@ SettingsOverlay *MainWindow::settings()
 SubtitleOverlay *MainWindow::subtitles()
 {
     if (!m_subtitles) {
-        m_subtitles = new SubtitleOverlay(m_player, centralWidget());
+        m_subtitles = new SubtitleOverlay(m_player, this);
         m_subtitles->setQueueProvider([this] { return m_queue; });
         connect(m_subtitles, &SubtitleOverlay::settingsRequested, this,
                 [this] { settings()->open(SettingsOverlay::Subtitles); });

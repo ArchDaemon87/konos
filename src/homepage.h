@@ -28,7 +28,11 @@ signals:
     void albumRequested(const QString &key); // a favorite album
     void sectionRequested(Section section); // a row's "›" header
 
+protected:
+    void showEvent(QShowEvent *e) override;
+
 private:
+    void reloadOrDefer();
     void showMenu(const QString &path, EntryKind kind, const QPoint &globalPos);
     void showFavoriteMenu(int index, const QPoint &globalPos);
 
@@ -36,6 +40,7 @@ private:
     QLabel *m_empty;
     QString m_filter;
     QTimer m_reload; // progress changes can move videos in or out of Continue Watching
+    bool m_dirty = false;
     QStringList continueWatching() const;
     QStringList m_shownContinue; // what Continue Watching shows now
 };

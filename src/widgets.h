@@ -127,7 +127,7 @@ public:
     void setHoverTracking(bool on) { m_hoverTracking = on; setMouseTracking(on); }
     bool isDragging() const { return m_dragging; }
     // Draw the track as a waveform (bars of these 0..1 peaks) instead of a bar.
-    void setWaveform(const QVector<float> &peaks) { m_wave = peaks; m_binnedWidth = -1; update(); }
+    void setWaveform(const QVector<float> &peaks) { m_wave = peaks; m_binnedWidth = -1; m_wavePathRect = {}; m_lastPaintPx = -1; update(); }
 
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
@@ -164,7 +164,11 @@ private:
     QVector<float> m_wave;
     mutable QVector<float> m_binned;
     mutable int m_binnedWidth = -1;
+    mutable QPainterPath m_wavePath;
+    mutable QRectF m_wavePathRect;
     qreal m_hoverX = -1;
+    mutable int m_lastPaintPx = -1;
+    mutable int m_lastPaintSpan = -1;
 };
 
 // Wedge-shaped volume meter from the control bar.

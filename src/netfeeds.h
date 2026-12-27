@@ -74,9 +74,12 @@ private:
     void fetch(const QString &key);
 
     QHash<QString, Feed> m_feeds;
+    QStringList m_feedOrder;
     QHash<QString, QDateTime> m_fetched;
+    QHash<QString, QDateTime> m_failedAt;
     QCache<QString, QPixmap> m_images{16 * 1024}; // KB, so a long radio session can't grow without end
     QSet<QString> m_imageFailed;                  // not asked for again this run
+    QSet<QString> m_imageLoading;                 // disk-cache read or decode in flight on worker thread
     QSet<QString> m_imagePending;
     QQueue<QString> m_imageQueue;
 };

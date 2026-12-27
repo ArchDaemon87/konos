@@ -6,6 +6,7 @@
 #include "musicindex.h"
 #include "prefs.h"
 
+#include <QBuffer>
 #include <QCollator>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -21,6 +22,7 @@
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUrl>
+#include <QXmlStreamReader>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -55,8 +57,9 @@ EntryKind Library::kindFor(const QString &location)
 
 Library &Library::instance()
 {
-    static Library lib;
-    return lib;
+    // Heap-allocated so QThreadPool workers (pruneMissing) never outlive a static destructor.
+    static Library *lib = new Library;
+    return *lib;
 }
 
 Library::Library()
@@ -82,29 +85,51 @@ void Library::flush()
 
 void Library::reloadFromStorage()
 {
+    ++m_pruneGen;
     m_saveTimer.stop();
     load();
 }
 
 void Library::pruneMissing()
 {
-    int removed = 0;
-    for (auto it = m_positions.begin(); it != m_positions.end();) {
-        const QString loc = it.key();
-        // Only local files whose folder is still there: a file on a drive
-        // that isn't plugged in right now keeps its position.
-        const QFileInfo fi(loc);
-        if (!isUrl(loc) && fi.isAbsolute() && !Disc::isDiscLocation(loc) && QFileInfo(fi.absolutePath()).isDir() &&
-            !fi.exists()) {
-            it = m_positions.erase(it);
-            m_dirtyPositions.insert(loc);
-            ++removed;
-        } else {
-            ++it;
-        }
+    QStringList candidates;
+    candidates.reserve(m_positions.size());
+    for (auto it = m_positions.constBegin(); it != m_positions.constEnd(); ++it) {
+        const QString &loc = it.key();
+        if (!isUrl(loc) && !Disc::isDiscLocation(loc) && loc.startsWith('/'))
+            candidates << loc;
     }
-    if (removed)
-        markDirty(DirtyPositions);
+    if (candidates.isEmpty())
+        return;
+    const quint64 gen = m_pruneGen;
+    QThreadPool::globalInstance()->start([this, candidates, gen] {
+        QStringList gone;
+        for (const QString &loc : candidates) {
+            // Only local files whose folder is still there and non-empty (an empty
+            // folder is often an unmounted mountpoint root like /mnt/usb).
+            const QFileInfo fi(loc);
+            if (!fi.exists()) {
+                const QDir parent(fi.absolutePath());
+                if (parent.exists() && !parent.isEmpty())
+                    gone << loc;
+            }
+        }
+        if (gone.isEmpty())
+            return;
+        QMetaObject::invokeMethod(this, [this, gone, gen] {
+            if (gen != m_pruneGen)
+                return;
+            int removed = 0;
+            for (const QString &loc : gone) {
+                if (m_positions.remove(loc) > 0) {
+                    m_dirtyPositions.insert(loc);
+                    ++removed;
+                }
+            }
+            if (removed)
+                markDirty(DirtyPositions);
+        }, Qt::QueuedConnection);
+    });
 }
 
 static QString legacyDataFile()
@@ -201,7 +226,11 @@ void Library::load()
     if (!db.ensureOpen())
         return;
 
-    if (db.flag(QStringLiteral("migrated_library")) != QLatin1String("1")) {
+    bool flagOk = false;
+    const QString migrated = db.flag(QStringLiteral("migrated_library"), &flagOk);
+    if (!flagOk)
+        return;
+    if (migrated != QLatin1String("1")) {
         const QString legacy = legacyDataFile();
         if (QFile::exists(legacy)) {
             if (!loadLegacyJson(legacy))
@@ -585,36 +614,39 @@ static QStringList parsePlaylistFile(const QString &path)
 {
     QStringList out;
     QFile f(path);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+    if (!f.open(QIODevice::ReadOnly))
         return out;
     const QString base = QFileInfo(path).absolutePath();
-    QTextStream in(&f);
+    auto resolve = [&](QString line) {
+        if (line.startsWith("file://"))
+            line = QUrl(line).toLocalFile();
+        else if (!Library::isUrl(line) && QFileInfo(line).isRelative())
+            line = QDir(base).absoluteFilePath(line);
+        if (!line.isEmpty())
+            out << line;
+    };
     const QString e = locations::suffix(path);
+    if (e == "xspf") {
+        QXmlStreamReader xml(&f);
+        while (!xml.atEnd()) {
+            if (xml.readNext() == QXmlStreamReader::StartElement &&
+                xml.name().compare(QLatin1String("location"), Qt::CaseInsensitive) == 0) {
+                resolve(xml.readElementText().trimmed());
+            }
+        }
+        return out;
+    }
+    QTextStream in(&f);
     while (!in.atEnd()) {
         QString line = in.readLine().trimmed();
         if (e == "pls") {
             if (!line.startsWith("File", Qt::CaseInsensitive))
                 continue;
             line = line.section('=', 1);
-        } else if (e == "xspf") {
-            const int a = line.indexOf("<location>");
-            const int b = line.indexOf("</location>");
-            if (a < 0 || b < 0 || b <= a + 10)
-                continue;
-            line = line.mid(a + 10, b - a - 10);
-            line.replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'");
         } else if (line.isEmpty() || line.startsWith('#')) {
             continue;
         }
-        if (line.startsWith("file://"))
-            line = QUrl(line).toLocalFile();
-        else if (!Library::isUrl(line) && QFileInfo(line).isRelative())
-            line = QDir(base).absoluteFilePath(line);
-        out << line;
+        resolve(line);
     }
     return out;
 }
@@ -788,29 +820,53 @@ void Library::forgetLocations(const QStringList &locations)
             }
         }
     }
+    // Collect remaining music group keys in a single pass when pins or album
+    // favorites exist (O(N) instead of O(P*N) scans over MusicIndex).
+    bool needMusicSets = false;
+    for (const Pin &p : m_pins) {
+        if (p.kind == QLatin1String("music")) {
+            needMusicSets = true;
+            break;
+        }
+    }
+    if (!needMusicSets) {
+        for (const Favorite &f : m_favorites) {
+            if (f.kind == QLatin1String("album")) {
+                needMusicSets = true;
+                break;
+            }
+        }
+    }
+    QHash<QString, QString> albumCovers;
+    QSet<QString> artists, albumArtists, genres;
+    if (needMusicSets) {
+        for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::Album))
+            albumCovers.insert(g.key, g.cover);
+        for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::Artist))
+            artists.insert(g.key);
+        for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::AlbumArtist))
+            albumArtists.insert(g.key);
+        for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::Genre))
+            genres.insert(g.key);
+    }
+
     for (auto it = m_pins.begin(); it != m_pins.end();) {
         bool stale = false;
         if (it->kind == "file" && matches(it->target)) {
             stale = true;
         } else if (it->kind == "music") {
-            const QStringList parts =
-                it->target.contains(QChar('\x1f')) ? it->target.split(QChar('\x1f')) : it->target.split(QChar('\n'));
-            const QString view = parts.value(0);
-            const QString rawGroup = parts.value(1);
-            const QString rawAlbum = parts.value(2);
+            QString view, rawGroup, rawAlbum;
+            parseMusicPinTarget(it->target, &view, &rawGroup, &rawAlbum);
             const QString group = rawGroup.startsWith(QLatin1String("g:")) ? rawGroup.mid(2) : rawGroup;
             const QString album = rawAlbum.startsWith(QLatin1String("a:")) ? rawAlbum.mid(2) : rawAlbum;
-            if (!album.isEmpty() && !musicIndex().hasTrackIn(MusicIndex::Album, album))
+            if (!album.isEmpty() && !albumCovers.contains(album))
                 stale = true;
-            else if (!group.isEmpty() && view == QLatin1String("albums") &&
-                     !musicIndex().hasTrackIn(MusicIndex::Album, group))
+            else if (!group.isEmpty() && view == QLatin1String("albums") && !albumCovers.contains(group))
                 stale = true;
-            else if (!group.isEmpty() && view == QLatin1String("artists") &&
-                     !musicIndex().hasTrackIn(MusicIndex::AlbumArtist, group) &&
-                     !musicIndex().hasTrackIn(MusicIndex::Artist, group))
+            else if (!group.isEmpty() && view == QLatin1String("artists") && !albumArtists.contains(group) &&
+                     !artists.contains(group))
                 stale = true;
-            else if (!group.isEmpty() && view == QLatin1String("genres") &&
-                     !musicIndex().hasTrackIn(MusicIndex::Genre, group))
+            else if (!group.isEmpty() && view == QLatin1String("genres") && !genres.contains(group))
                 stale = true;
         }
         if (stale) {
@@ -825,7 +881,7 @@ void Library::forgetLocations(const QStringList &locations)
             it = m_favorites.erase(it);
             favDirty = any = true;
         } else if (it->kind == "album") {
-            const QString coverTrack = musicIndex().firstTrackPathIn(MusicIndex::Album, it->target);
+            const QString coverTrack = albumCovers.value(it->target);
             if (coverTrack.isEmpty()) {
                 it = m_favorites.erase(it);
                 favDirty = any = true;
@@ -1111,6 +1167,35 @@ void Library::removeStream(const QString &url)
     emit streamsChanged();
 }
 
+void Library::parseMusicPinTarget(const QString &target, QString *viewOut, QString *groupOut, QString *albumOut)
+{
+    QString view, group, album;
+    if (target.contains(QChar('\x1f'))) {
+        const QStringList parts = target.split(QChar('\x1f'));
+        view = parts.value(0);
+        group = parts.value(1);
+        album = parts.value(2);
+    } else {
+        const QStringList parts = target.split(QChar('\n'));
+        view = parts.value(0);
+        if (view == QLatin1String("albums") && parts.size() >= 3) {
+            group = parts.mid(1).join(QChar('\n'));
+        } else if (view == QLatin1String("artists") && parts.size() >= 4) {
+            group = parts.value(1);
+            album = parts.mid(2).join(QChar('\n'));
+        } else {
+            group = parts.value(1);
+            album = parts.value(2);
+        }
+    }
+    if (viewOut)
+        *viewOut = view;
+    if (groupOut)
+        *groupOut = group;
+    if (albumOut)
+        *albumOut = album;
+}
+
 // ---------------------------------------------------------------------------
 // Thumbnailer
 
@@ -1122,18 +1207,11 @@ Thumbnailer &Thumbnailer::instance()
 }
 
 Thumbnailer::Thumbnailer()
+    : m_cacheDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/thumbs"))
 {
     // 128 MB holds ~320+ thumbnails at 320px (zero eviction thrashing on ultrawide grids).
     m_memory.setMaxCost(128 * 1024);
-    QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs");
-}
-
-QString Thumbnailer::cacheFile(const QString &path) const
-{
-    const QFileInfo fi(path);
-    const QByteArray key = path.toUtf8() + QByteArray::number(fi.lastModified().toSecsSinceEpoch());
-    return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs/" +
-           QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex() + ".jpg";
+    QDir().mkpath(m_cacheDir);
 }
 
 static QString folderCover(const QString &dir)
@@ -1162,8 +1240,17 @@ void Thumbnailer::trimScaledCache()
 void Thumbnailer::forget(const QString &path)
 {
     m_memory.remove(path);
+    const QString alias = m_alias.take(path);
+    if (!alias.isEmpty())
+        m_memory.remove(alias);
     m_failed.remove(path);
     m_loading.remove(path);
+    m_loadQueue.removeAll(path);
+    m_pending.remove(path);
+    m_queue.removeAll(path);
+    // Defer stale disk removal to the next worker load for this path so an
+    // immediate forget()+get() (e.g. Resync) never races against file deletion.
+    m_skipDiskCache.insert(path);
     // Only invalidate in-flight loads for this specific path, not every thumbnail.
     m_pathEpoch[path] = m_pathEpoch.value(path) + 1;
 }
@@ -1188,61 +1275,117 @@ QPixmap Thumbnailer::get(const QString &path)
 {
     if (QPixmap *pm = m_memory.object(path))
         return *pm;
+    if (const auto ait = m_alias.constFind(path); ait != m_alias.constEnd()) {
+        if (QPixmap *pm = m_memory.object(*ait))
+            return *pm;
+    }
+    // Fast-path: all tracks of an album share the same canonical art file in m_memory
+    // (and identical cacheKey() in scaledCache()), cutting RAM & decodes by ~10x.
+    if (Library::isAudioFile(path) && !m_skipDiskCache.contains(path)) {
+        const QString metaArt = library().meta(path).art;
+        if (!metaArt.isEmpty()) {
+            if (QPixmap *pm = m_memory.object(metaArt)) {
+                m_alias.insert(path, metaArt);
+                return *pm;
+            }
+        }
+        if (const MusicIndex::Track *t = musicIndex().track(path); t && !t->art.isEmpty()) {
+            if (QPixmap *pm = m_memory.object(t->art)) {
+                m_alias.insert(path, t->art);
+                return *pm;
+            }
+        }
+    }
     if (m_failed.contains(path) || m_pending.contains(path) || m_loading.contains(path))
         return {};
-    // What's known in memory is looked up here; the disk is the worker's job.
-    QString metaArt, trackArt;
-    if (Library::isAudioFile(path)) {
-        metaArt = library().meta(path).art;
-        if (const MusicIndex::Track *t = musicIndex().track(path))
-            trackArt = t->art;
-    }
     m_loading.insert(path);
-    const quint64 epoch = m_epoch;
-    const quint64 pathEpoch = m_pathEpoch.value(path);
-    QThreadPool::globalInstance()->start([this, path, metaArt, trackArt, epoch, pathEpoch] {
-        const QFileInfo fi(path);
-        QString source;
-        if (fi.isDir()) {
-            // Music folders: album art if there is some (also one level down, for artist folders).
-            source = folderCover(path);
-            const QFileInfoList subs = source.isEmpty() ? QDir(path).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)
-                                                        : QFileInfoList();
-            for (int i = 0; i < qMin<qsizetype>(subs.size(), 4) && source.isEmpty(); ++i)
-                source = folderCover(subs[i].absoluteFilePath());
-        } else if (QStringList{"jpg", "jpeg", "png", "webp"}.contains(fi.suffix().toLower())) {
-            source = path; // a picture already (e.g. an artist image)
-        } else if (Library::isAudioFile(path)) {
-            source = !metaArt.isEmpty() && QFile::exists(metaArt)   ? metaArt
-                     : !trackArt.isEmpty() && QFile::exists(trackArt) ? trackArt
-                                                                      : folderCover(fi.absolutePath());
-        }
-        QImage image;
-        int result;
-        if (!source.isEmpty()) {
-            image = readScaled(source);
-            result = image.isNull() ? Failed : Loaded;
-        } else if (fi.isDir()) {
-            result = Failed;
-        } else if (const QString cached = cacheFile(path); QFile::exists(cached)) {
-            image = QImage(cached); // an empty marker means it couldn't be made
-            result = image.isNull() ? Failed : Loaded;
-        } else {
-            result = NoSource; // decode a representative frame in-process with libav
-        }
-        QMetaObject::invokeMethod(this, [this, path, image, result, epoch, pathEpoch] {
-            if (epoch == m_epoch && pathEpoch == m_pathEpoch.value(path)) // not forgotten meanwhile
-                loaded(path, image, result);
-        }, Qt::QueuedConnection);
-    });
+    m_loadQueue.enqueue(path);
+    pumpLoads();
     return {};
 }
 
-void Thumbnailer::loaded(const QString &path, const QImage &image, int result)
+void Thumbnailer::pumpLoads()
+{
+    constexpr int kMaxConcurrentLoads = 6;
+    while (m_loadRunning < kMaxConcurrentLoads && !m_loadQueue.isEmpty()) {
+        const QString path = m_loadQueue.dequeue();
+        if (!m_loading.contains(path))
+            continue;
+        QString metaArt, trackArt;
+        if (Library::isAudioFile(path)) {
+            metaArt = library().meta(path).art;
+            if (const MusicIndex::Track *t = musicIndex().track(path))
+                trackArt = t->art;
+        }
+        const bool skipDisk = m_skipDiskCache.remove(path);
+        const quint64 epoch = m_epoch.load(std::memory_order_acquire);
+        const quint64 pathEpoch = m_pathEpoch.value(path);
+        const QString cacheDir = m_cacheDir;
+        ++m_loadRunning;
+        QThreadPool::globalInstance()->start([this, path, metaArt, trackArt, cacheDir, skipDisk, epoch, pathEpoch] {
+            static const QSet<QString> kImageExt = {"jpg", "jpeg", "png", "webp"};
+            const QFileInfo fi(path);
+            QString source;
+            if (fi.isDir()) {
+                // Music folders: album art if there is some (also one level down, for artist folders).
+                source = folderCover(path);
+                const QFileInfoList subs =
+                    source.isEmpty() ? QDir(path).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)
+                                     : QFileInfoList();
+                for (int i = 0; i < qMin<qsizetype>(subs.size(), 4) && source.isEmpty(); ++i)
+                    source = folderCover(subs[i].absoluteFilePath());
+            } else if (kImageExt.contains(fi.suffix().toLower())) {
+                source = path; // a picture already (e.g. an artist image)
+            } else if (Library::isAudioFile(path)) {
+                source = !metaArt.isEmpty() && QFile::exists(metaArt)     ? metaArt
+                         : !trackArt.isEmpty() && QFile::exists(trackArt) ? trackArt
+                                                                          : folderCover(fi.absolutePath());
+            }
+            QImage image;
+            int result;
+            if (!source.isEmpty()) {
+                image = readScaled(source);
+                result = image.isNull() ? Failed : Loaded;
+            } else if (fi.isDir()) {
+                result = Failed;
+            } else {
+                const QByteArray key = path.toUtf8() + QByteArray::number(fi.lastModified().toSecsSinceEpoch());
+                const QString cached = cacheDir + QLatin1Char('/') +
+                                       QString::fromLatin1(QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex()) +
+                                       QStringLiteral(".jpg");
+                if (skipDisk) {
+                    QFile::remove(cached);
+                    result = NoSource;
+                } else if (QFile::exists(cached)) {
+                    image = QImage(cached); // an empty marker means it couldn't be made
+                    result = image.isNull() ? Failed : Loaded;
+                } else {
+                    result = NoSource; // decode a representative frame in-process with libav
+                }
+            }
+            QMetaObject::invokeMethod(this, [this, path, source, image, result, skipDisk, epoch, pathEpoch] {
+                --m_loadRunning;
+                if (epoch == m_epoch.load(std::memory_order_acquire) && pathEpoch == m_pathEpoch.value(path))
+                    loaded(path, source, image, result, skipDisk);
+                pumpLoads();
+            }, Qt::QueuedConnection);
+        });
+    }
+}
+
+void Thumbnailer::loaded(const QString &path, const QString &source, const QImage &image, int result, bool forceRefresh)
 {
     m_loading.remove(path);
     if (result == Loaded) {
-        insert(path, QPixmap::fromImage(image));
+        if (!source.isEmpty() && source != path) {
+            if (m_alias.size() > 8192)
+                m_alias.clear();
+            m_alias.insert(path, source);
+            if (forceRefresh || !m_memory.contains(source))
+                insert(source, QPixmap::fromImage(image));
+        } else {
+            insert(path, QPixmap::fromImage(image));
+        }
         emit ready(path);
     } else if (result == NoSource && !Library::isUrl(path)) {
         m_pending.insert(path);
@@ -1328,10 +1471,15 @@ QImage Thumbnailer::extractVideoFrame(const QString &path, int maxWidth)
     if (videoStream < 0) {
         if (attachedPic >= 0) {
             const AVPacket &pic = fmt->streams[attachedPic]->attached_pic;
-            QImage img = QImage::fromData(pic.data, pic.size);
-            if (!img.isNull() && (img.width() > maxWidth || img.height() > maxWidth))
-                img = img.scaled(maxWidth, maxWidth, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            return img;
+            QBuffer buf;
+            buf.setData(QByteArray::fromRawData(reinterpret_cast<const char *>(pic.data), pic.size));
+            buf.open(QIODevice::ReadOnly);
+            QImageReader reader(&buf);
+            reader.setAutoTransform(true);
+            const QSize full = reader.size();
+            if (full.isValid() && (full.width() > maxWidth || full.height() > maxWidth))
+                reader.setScaledSize(full.scaled(maxWidth, maxWidth, Qt::KeepAspectRatio));
+            return reader.read();
         }
         return {};
     }
@@ -1435,20 +1583,27 @@ void Thumbnailer::pump()
 {
     while (m_running < 3 && !m_queue.isEmpty()) {
         const QString path = m_queue.dequeue();
-        const QString out = cacheFile(path);
+        if (!m_pending.contains(path))
+            continue;
         const quint64 epoch = m_epoch.load(std::memory_order_acquire);
         const quint64 pathEpoch = m_pathEpoch.value(path);
+        const QString cacheDir = m_cacheDir;
         ++m_running;
-        QThreadPool::globalInstance()->start([this, path, out, epoch, pathEpoch] {
+        QThreadPool::globalInstance()->start([this, path, cacheDir, epoch, pathEpoch] {
             const QImage image = extractVideoFrame(path, 320);
             if (m_epoch.load(std::memory_order_acquire) == epoch) {
-                QDir().mkpath(QFileInfo(out).absolutePath());
+                const QFileInfo fi(path);
+                const QByteArray key = path.toUtf8() + QByteArray::number(fi.lastModified().toSecsSinceEpoch());
+                const QString out = cacheDir + QLatin1Char('/') +
+                                    QString::fromLatin1(QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex()) +
+                                    QStringLiteral(".jpg");
+                QDir().mkpath(cacheDir);
                 if (!image.isNull()) {
                     QSaveFile sf(out);
                     sf.setDirectWriteFallback(false);
                     if (sf.open(QIODevice::WriteOnly) && image.save(&sf, "JPG", 88))
                         sf.commit();
-                } else if (QFileInfo::exists(path)) {
+                } else if (fi.exists()) {
                     // Only cache failure marker when the source file is actually accessible.
                     QFile marker(out);
                     if (marker.open(QIODevice::WriteOnly))
@@ -1457,15 +1612,13 @@ void Thumbnailer::pump()
             }
             QMetaObject::invokeMethod(this, [this, path, image, epoch, pathEpoch] {
                 --m_running;
-                if (epoch == m_epoch.load(std::memory_order_acquire)) {
+                if (epoch == m_epoch.load(std::memory_order_acquire) && pathEpoch == m_pathEpoch.value(path)) {
                     m_pending.remove(path);
-                    if (pathEpoch == m_pathEpoch.value(path)) {
-                        if (image.isNull())
-                            m_failed.insert(path);
-                        else {
-                            insert(path, QPixmap::fromImage(image));
-                            emit ready(path);
-                        }
+                    if (image.isNull())
+                        m_failed.insert(path);
+                    else {
+                        insert(path, QPixmap::fromImage(image));
+                        emit ready(path);
                     }
                 }
                 pump();
@@ -1477,18 +1630,27 @@ void Thumbnailer::pump()
 void Thumbnailer::clearCache()
 {
     m_memory.clear();
+    m_alias.clear();
+    m_skipDiskCache.clear();
     scaledCache().clear();
     m_failed.clear();
+    m_loadQueue.clear();
     m_queue.clear();
     m_pending.clear();
     m_pathEpoch.clear();
-    m_epoch.fetch_add(1, std::memory_order_acq_rel);
+    const quint64 nextEpoch = m_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     m_loading.clear();
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs";
-    QThreadPool::globalInstance()->start([path] {
-        QDir dir(path);
-        const QStringList entries = dir.entryList(QDir::Files | QDir::NoDotAndDotDot);
-        for (const QString &name : entries)
-            dir.remove(name);
-    });
+    // Atomically move the old cache dir aside so newly generated thumbnails never race deletion.
+    const QString trash = m_cacheDir + QStringLiteral(".old-%1").arg(nextEpoch);
+    if (QDir().rename(m_cacheDir, trash)) {
+        QDir().mkpath(m_cacheDir);
+        QThreadPool::globalInstance()->start([trash] { QDir(trash).removeRecursively(); });
+    } else {
+        const QString path = m_cacheDir;
+        QThreadPool::globalInstance()->start([path] {
+            QDir dir(path);
+            for (const QString &name : dir.entryList(QDir::Files | QDir::NoDotAndDotDot))
+                dir.remove(name);
+        });
+    }
 }

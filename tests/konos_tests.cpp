@@ -17,20 +17,26 @@
 #include "collation.h"
 #include "database.h"
 #include "datafile.h"
+#include "disc.h"
 #include "drives.h"
 #include "durations.h"
+#include "effects.h"
 #include "filedialogs.h"
 #include "filepicker.h"
+#include "library.h"
 #include "librarylocation.h"
 #include "libraryview.h"
 #include "locations.h"
 #include "mainwindow.h"
 #include "mediadialogs.h"
 #include "musicindex.h"
+#include "netfeeds.h"
+#include "opensubtitles.h"
 #include "player.h"
 #include "portalfilepicker.h"
 #include "prefs.h"
 #include "shortcuts.h"
+#include "showpresets.h"
 #include "subtitlecues.h"
 #include "subtitleparse.h"
 #include "taglibopen.h"
@@ -252,6 +258,18 @@ private slots:
     void libavThumbnailAndEmbeddedSubtitleExtract();
     void convertProfilesBuildVaapiAndCpuArgs();
     void sqliteMigrationAndPersistence();
+    void subtitleParseAssDrawingsEntitiesAndMalformedSrt();
+    void subtitleCuesInvalidatesOnFileChange();
+    void netFeedsParseM3uAndRss();
+    void libraryParseMusicPinTarget();
+    void databaseStatementOkAndFlagStatus();
+    void musicIndexSortOrderAndStrictWeakOrdering();
+    void discUrlEncodingAndCopyProtection();
+    void audioSpectrumFftTablesAndModes();
+    void openSubtitlesGuessAndMovieHash();
+    void showPresetsAttachedFileAndRules();
+    void effectsResetFlushAndPersistence();
+    void shortcutsKeyTextAndPersistence();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -469,6 +487,7 @@ void KonosTests::fileKinds_data()
     QTest::newRow("mkv") << "movie.mkv" << "video";
     QTest::newRow("suffix case is ignored") << "MOVIE.MKV" << "video";
     QTest::newRow("flac") << "song.flac" << "audio";
+    QTest::newRow("dsd audio") << "track.dsf" << "audio";
     QTest::newRow("audiobook") << "book.m4b" << "audio";
     QTest::newRow("m3u") << "list.m3u" << "playlist";
     QTest::newRow("m3u8 is a playlist, not audio") << "radio.m3u8" << "playlist";
@@ -489,8 +508,9 @@ void KonosTests::fileKinds()
     QCOMPARE(locations::isPlaylist(path), what == "playlist");
     QCOMPARE(locations::isSubtitle(path), what == "subtitle");
     // One thing cannot be two kinds at once.
-    const int kinds = (what == "video") + (what == "audio") + (what == "playlist") + (what == "subtitle");
-    QCOMPARE(kinds <= 1, true);
+    const int kinds = int(locations::isVideo(path)) + int(locations::isAudio(path)) +
+                      int(locations::isPlaylist(path)) + int(locations::isSubtitle(path));
+    QVERIFY(kinds <= 1);
 }
 
 void KonosTests::urlsAreToldApartFromPaths()
@@ -612,26 +632,26 @@ void KonosTests::themeAsksHyprlandAgainOnlyWhenItReloads()
     QLocalServer events;
     QVERIFY(events.listen(hypr.filePath("events.sock")));
 
-    // Once on start, and once more when the event socket connects.
+    // Once on start (initial event socket connect does not duplicate the query).
     Theme t(dir.path(), nullptr, command, events.fullServerName());
     QTRY_VERIFY(events.hasPendingConnections());
     QLocalSocket *hyprland = events.nextPendingConnection();
-    QTRY_COMPARE(lineCount(hypr.filePath("calls")), 2);
+    QTRY_COMPARE(lineCount(hypr.filePath("calls")), 1);
     QTRY_COMPARE(t.radius(), 4);
     QCOMPARE(t.smallRadius(), 4);
 
     QVERIFY(writeBytes(hypr.filePath("response.json"), "{\"int\":10}"));
     QTest::qWait(300);
-    QCOMPARE(lineCount(hypr.filePath("calls")), 2);
+    QCOMPARE(lineCount(hypr.filePath("calls")), 1);
     // Events arrive in pieces; only a whole configreloaded line counts.
     hyprland->write("activewindow>>kitty,~\nconfigrel");
     hyprland->flush();
     QTest::qWait(100);
-    QCOMPARE(lineCount(hypr.filePath("calls")), 2);
+    QCOMPARE(lineCount(hypr.filePath("calls")), 1);
     hyprland->write("oaded>>\n");
     QTRY_COMPARE(t.radius(), 10);
     QCOMPARE(t.smallRadius(), 4);
-    QCOMPARE(lineCount(hypr.filePath("calls")), 3);
+    QCOMPARE(lineCount(hypr.filePath("calls")), 2);
 }
 
 void KonosTests::themeReachesHyprlandOnceItListens()
@@ -1232,9 +1252,9 @@ void KonosTests::convertProfilesBuildVaapiAndCpuArgs()
     QVERIFY(cpuArgs.contains("scale=-2:'min(720,ih)'"));
 
     // Audio-only Opus profile drops video and uses libopus.
-    const auto &opus = list.at(3);
-    QCOMPARE(opus.ext, QString("opus"));
-    const QStringList audioArgs = ConvertOverlay::ffmpegArgs(opus, "/tmp/song.flac", "/tmp/song.opus", 1080, true);
+    const auto opusIt = std::find_if(list.cbegin(), list.cend(), [](const auto &p) { return p.ext == "opus"; });
+    QVERIFY(opusIt != list.cend());
+    const QStringList audioArgs = ConvertOverlay::ffmpegArgs(*opusIt, "/tmp/song.flac", "/tmp/song.opus", 1080, true);
     QVERIFY(!audioArgs.contains("-vaapi_device"));
     QVERIFY(audioArgs.contains("-vn"));
     QVERIFY(audioArgs.contains("libopus"));
@@ -1374,6 +1394,525 @@ void KonosTests::sqliteMigrationAndPersistence()
         QVERIFY(tx.commit());
     }
     QCOMPARE(database().flag(QStringLiteral("rollback_test")), QStringLiteral("committed"));
+}
+
+void KonosTests::subtitleParseAssDrawingsEntitiesAndMalformedSrt()
+{
+    // ASS: bare {\p1}...{\p0}, compound {\an7\p1}...{\p0}Visible, unclosed {\p1}, and regular {\pos}.
+    const QByteArray ass =
+        "[Events]\r\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100{\\p0}\r\n"
+        "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an7\\p1}m 0 0 l 50 50{\\p0}Visible text\r\n"
+        "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 10 10 l 20 20\r\n"
+        "Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\pos(10,20)}Keep &amp;lt; &lt;me&gt; &quot;now&quot; &#39;ok&#39;&nbsp;&apos;yes&apos;\r\n";
+    const auto assCues = parseSubtitleCues(ass);
+    QCOMPARE(assCues.size(), 2);
+    QCOMPARE(assCues[0].text, QString("Visible text"));
+    QCOMPARE(assCues[1].text, QString("Keep &lt; <me> \"now\" 'ok' 'yes'"));
+
+    // SRT with missing blank lines, bare CR line endings, and a numeric dialogue line that is NOT a cue index.
+    const QByteArray srt =
+        "1\r00:00:01,000 --> 00:00:02,000\rLine A\r42\r"
+        "2\r00:00:03,000 --> 00:00:04,000\rLine B\r";
+    const auto srtCues = parseSubtitleCues(srt);
+    QCOMPARE(srtCues.size(), 2);
+    QCOMPARE(srtCues[0].text, QString("Line A 42"));
+    QCOMPARE(srtCues[1].text, QString("Line B"));
+}
+
+void KonosTests::subtitleCuesInvalidatesOnFileChange()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("ep.srt");
+    auto cleanup = qScopeGuard([&] { SubtitleCues::instance().invalidate(path); });
+
+    QVERIFY(writeBytes(path, "1\n00:00:01,000 --> 00:00:02,000\nFirst\n"));
+    QCOMPARE(SubtitleCues::instance().state(path), SubtitleCues::Ready);
+    QCOMPARE(SubtitleCues::instance().cues(path).size(), 1);
+    QCOMPARE(SubtitleCues::instance().cues(path).first().text, QString("First"));
+
+    QVERIFY(writeBytes(path, "1\n00:00:01,000 --> 00:00:02,000\nUpdated subtitle line\n"));
+    QCOMPARE(SubtitleCues::instance().state(path), SubtitleCues::Ready);
+    QCOMPARE(SubtitleCues::instance().cues(path).first().text, QString("Updated subtitle line"));
+}
+
+void KonosTests::netFeedsParseM3uAndRss()
+{
+    const QByteArray m3u =
+        "#EXTM3U\n"
+        "#EXTINF:-1 tvg-logo=\"https://ex.invalid/a.png\" group-title=\"News, World\",Channel \"HD\" 1\n"
+        "live/ch1.ts\n"
+        "https://stream.invalid/direct.aac\n"
+        "#EXTINF:-1,Bad Local\n"
+        "file:///etc/passwd\n"
+        "#EXTINF:-1,Bad JS\n"
+        "javascript:alert(1)\n";
+    QVERIFY(NetFeeds::isChannelList(m3u));
+    QVERIFY(!NetFeeds::isChannelList("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg.ts\n"));
+
+    const auto items = NetFeeds::parseM3u(m3u, QUrl("https://tv.invalid/list/index.m3u"));
+    QCOMPARE(items.size(), 2);
+    QCOMPARE(items[0].title, QString("Channel \"HD\" 1"));
+    QCOMPARE(items[0].detail, QString("News, World"));
+    QCOMPARE(items[0].image, QString("https://ex.invalid/a.png"));
+    QCOMPARE(items[0].url, QString("https://tv.invalid/list/live/ch1.ts"));
+    QCOMPARE(items[1].title, QString("direct.aac"));
+    QCOMPARE(items[1].url, QString("https://stream.invalid/direct.aac"));
+
+    const QByteArray rss = R"xml(<?xml version="1.0"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+          <channel>
+            <title>Test Show</title>
+            <itunes:image href="https://pod.invalid/cover.jpg"/>
+            <item>
+              <title>Episode 1</title>
+              <enclosure url="https://pod.invalid/ep1.mp3" type="audio/mpeg"/>
+              <itunes:duration>1:02:03</itunes:duration>
+            </item>
+            <item>
+              <title>Unsafe Episode</title>
+              <enclosure url="file:///tmp/evil.mp3" type="audio/mpeg"/>
+            </item>
+          </channel>
+        </rss>)xml";
+    QVERIFY(NetFeeds::isFeed(rss));
+    const NetFeeds::Feed feed = NetFeeds::parseRss(rss);
+    QCOMPARE(feed.title, QString("Test Show"));
+    QCOMPARE(feed.image, QString("https://pod.invalid/cover.jpg"));
+    QCOMPARE(feed.items.size(), 1);
+    QCOMPARE(feed.items[0].title, QString("Episode 1"));
+    QCOMPARE(feed.items[0].url, QString("https://pod.invalid/ep1.mp3"));
+    QCOMPARE(feed.items[0].image, QString("https://pod.invalid/cover.jpg"));
+    QVERIFY(feed.items[0].detail.contains("1h 2m"));
+}
+
+void KonosTests::libraryParseMusicPinTarget()
+{
+    QString view, group, album;
+    // Current \x1f-delimited format (preserves embedded '\n' inside album keys).
+    Library::parseMusicPinTarget(QStringLiteral("albums\x1f" "g:Melissa\nMercyful Fate\x1f"), &view, &group, &album);
+    QCOMPARE(view, QString("albums"));
+    QCOMPARE(group, QString("g:Melissa\nMercyful Fate"));
+    QCOMPARE(album, QString());
+
+    Library::parseMusicPinTarget(QStringLiteral("artists\x1f" "g:Band\x1f" "a:Album\nBand"), &view, &group, &album);
+    QCOMPARE(view, QString("artists"));
+    QCOMPARE(group, QString("g:Band"));
+    QCOMPARE(album, QString("a:Album\nBand"));
+
+    // Legacy '\n'-delimited formats.
+    Library::parseMusicPinTarget(QStringLiteral("albums\ng:Album\nArtist"), &view, &group, &album);
+    QCOMPARE(view, QString("albums"));
+    QCOMPARE(group, QString("g:Album\nArtist"));
+    QCOMPARE(album, QString());
+
+    Library::parseMusicPinTarget(QStringLiteral("artists\ng:Band\na:Album\nBand"), &view, &group, &album);
+    QCOMPARE(view, QString("artists"));
+    QCOMPARE(group, QString("g:Band"));
+    QCOMPARE(album, QString("a:Album\nBand"));
+
+    Library::parseMusicPinTarget(QStringLiteral("genres\ng:Metal"), &view, &group, &album);
+    QCOMPARE(view, QString("genres"));
+    QCOMPARE(group, QString("g:Metal"));
+    QCOMPARE(album, QString());
+
+    // Null output pointers are safe.
+    Library::parseMusicPinTarget(QStringLiteral("songs\x1f\x1f"), &view, nullptr, nullptr);
+    QCOMPARE(view, QString("songs"));
+}
+
+void KonosTests::databaseStatementOkAndFlagStatus()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto cleanup = qScopeGuard([] { database().close(); });
+
+    QVERIFY(database().openPath(dir.filePath("stmt.db")));
+    bool ok = false;
+    QCOMPARE(database().flag(QStringLiteral("absent"), &ok), QString());
+    QVERIFY(ok);
+
+    QVERIFY(database().setFlag(QStringLiteral("k"), QStringLiteral("v")));
+    QCOMPARE(database().flag(QStringLiteral("k"), &ok), QString("v"));
+    QVERIFY(ok);
+
+    // Invalid SQL marks Statement not ok.
+    {
+        Database::Statement bad(database(), "SELECT * FROM no_such_table;");
+        QVERIFY(!bad.ok());
+        QVERIFY(!bad.stepRow());
+        QVERIFY(!bad.stepDone());
+    }
+    // Constraint violation marks Statement not ok; reset() restores ok.
+    {
+        Database::Statement ins(database(), "INSERT INTO meta_flags(key, value) VALUES (?1, ?2);");
+        QVERIFY(ins.ok());
+        ins.bindText(1, QStringLiteral("k"));
+        ins.bindText(2, QStringLiteral("dup"));
+        QVERIFY(!ins.stepDone());
+        QVERIFY(!ins.ok());
+        ins.reset();
+        QVERIFY(ins.ok());
+        ins.bindText(1, QStringLiteral("k2"));
+        ins.bindText(2, QStringLiteral("ok"));
+        QVERIFY(ins.stepDone());
+        QVERIFY(ins.ok());
+    }
+    // Reopen hits user_version >= 1 fast path and preserves data.
+    database().close();
+    QVERIFY(database().openPath(dir.filePath("stmt.db")));
+    {
+        Database::Statement ver(database(), "PRAGMA user_version;");
+        QVERIFY(ver.stepRow());
+        QVERIFY(ver.integer(0) >= 1);
+    }
+    QCOMPARE(database().flag(QStringLiteral("k2"), &ok), QString("ok"));
+    QVERIFY(ok);
+
+    // Closed DB reports ok == false.
+    database().close();
+    QCOMPARE(database().flag(QStringLiteral("k2"), &ok), QString());
+    QVERIFY(!ok);
+    Database::Statement closed(database(), "SELECT 1;");
+    QVERIFY(!closed.ok());
+}
+
+void KonosTests::musicIndexSortOrderAndStrictWeakOrdering()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+    auto cleanup = qScopeGuard([&] {
+        database().close();
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    QVERIFY(database().ensureOpen());
+    QVERIFY(database().setFlag(QStringLiteral("migrated_music"), QStringLiteral("1")));
+    {
+        Database::Transaction tx(database());
+        QVERIFY(tx.active());
+        Database::Statement ins(
+            database(),
+            "INSERT INTO music_tracks (path, title, artist, album_artist, album, genre, art, track_number, year, duration, mtime) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
+        auto add = [&](const char *p, const char *t, const char *a, const char *aa, const char *al, const char *g,
+                       const char *art, int num, int yr) {
+            ins.reset();
+            ins.bindText(1, QString::fromUtf8(p));
+            ins.bindText(2, QString::fromUtf8(t));
+            ins.bindText(3, QString::fromUtf8(a));
+            ins.bindText(4, QString::fromUtf8(aa));
+            ins.bindText(5, QString::fromUtf8(al));
+            ins.bindText(6, QString::fromUtf8(g));
+            ins.bindText(7, QString::fromUtf8(art));
+            ins.bindInt(8, num);
+            ins.bindInt(9, yr);
+            ins.bindInt64(10, 180000);
+            ins.bindInt64(11, 1700000000);
+            QVERIFY(ins.stepDone());
+        };
+        add("/m/a1/t2.flac", "Second", "Main Artist", "", "Later Album", "Rock", "", 2, 2020);
+        add("/m/a1/t1b.flac", "Part 10", "Main Artist feat. Guest", "", "Later Album", "Rock", "/art/later.jpg", 1, 2020);
+        add("/m/a1/t1a.flac", "Part 2", "Main Artist", "", "Later Album", "Rock", "", 1, 2020);
+        add("/m/a1/t0.flac", "Bonus", "Main Artist", "", "Later Album", "Rock", "", 0, 2020);
+        add("/m/a2/old.flac", "Classic", "Main Artist", "", "Early Album", "Rock", "", 1, 1995);
+        add("/m/a3/noyr.flac", "Mystery", "Main Artist", "", "Undated Album", "Rock", "", 1, 0);
+        add("/m/u/raw.flac", "Untagged", "", "", "", "", "", 0, 0);
+        QVERIFY(tx.commit());
+    }
+
+    musicIndex().reloadFromStorage();
+
+    // Album view: track number 1 (Part 2 before Part 10), then 2, then 0 (unknown) last.
+    const QString laterKey = MusicIndex::albumKey(QStringLiteral("Later Album"), QString());
+    const QList<MusicIndex::Track> albumTracks = musicIndex().tracksIn(MusicIndex::Album, laterKey);
+    QCOMPARE(albumTracks.size(), 4);
+    QCOMPARE(albumTracks[0].title, QString("Part 2"));
+    QCOMPARE(albumTracks[1].title, QString("Part 10"));
+    QCOMPARE(albumTracks[2].title, QString("Second"));
+    QCOMPARE(albumTracks[3].title, QString("Bonus"));
+
+    // Artist view: orders by album year ascending (1995 -> 2020 -> 0 unknown).
+    const QList<MusicIndex::Track> artistTracks = musicIndex().tracksIn(MusicIndex::AlbumArtist, QStringLiteral("Main Artist"));
+    QCOMPARE(artistTracks.size(), 6);
+    QCOMPARE(artistTracks[0].album, QString("Early Album"));
+    QCOMPARE(artistTracks[1].album, QString("Later Album"));
+    QCOMPARE(artistTracks[5].album, QString("Undated Album"));
+
+    // Album groups: Unknown Album sorted last, cover picked from track with non-empty art.
+    const auto albums = musicIndex().groups(MusicIndex::Album);
+    QVERIFY(albums.size() >= 4);
+    QCOMPARE(albums.last().key, MusicIndex::albumKey(QString(), QString()));
+    auto laterGroup = std::find_if(albums.cbegin(), albums.cend(), [&](const auto &g) { return g.key == laterKey; });
+    QVERIFY(laterGroup != albums.cend());
+    QCOMPARE(laterGroup->cover, QString("/m/a1/t1b.flac"));
+    QCOMPARE(laterGroup->year, 2020);
+
+    // AlbumArtist merges "Main Artist feat. Guest" into "Main Artist".
+    const auto albumArtists = musicIndex().groups(MusicIndex::AlbumArtist);
+    auto mainGroup = std::find_if(albumArtists.cbegin(), albumArtists.cend(),
+                                  [](const auto &g) { return g.key == QLatin1String("Main Artist"); });
+    QVERIFY(mainGroup != albumArtists.cend());
+    QCOMPARE(mainGroup->count, 6);
+}
+
+void KonosTests::discUrlEncodingAndCopyProtection()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString bdAacs = dir.filePath("My Disc #1?100%");
+    const QString bdBoth = dir.filePath("Dual Prot");
+    const QString bdClean = dir.filePath("Clean Disc");
+    QVERIFY(QDir().mkpath(bdAacs + "/AACS"));
+    QVERIFY(QDir().mkpath(bdBoth + "/aacs"));
+    QVERIFY(QDir().mkpath(bdBoth + "/bdsvm"));
+    QVERIFY(QDir().mkpath(bdClean));
+
+    Disc::Drive d;
+    d.type = Disc::Type::BluRay;
+    d.device = "/dev/sr0";
+    d.mountPoint = bdAacs;
+    const QStringList items = d.items();
+    QCOMPARE(items.size(), 1);
+    const QString mrl = items.first();
+    QVERIFY2(mrl.startsWith(QLatin1String("bluray:///")), qPrintable(mrl));
+    QVERIFY(mrl.contains("%20"));
+    QVERIFY(mrl.contains("%23"));
+    QVERIFY(mrl.contains("%3F"));
+    QVERIFY(mrl.contains("%25"));
+    QVERIFY(Disc::isDiscLocation(mrl));
+    QVERIFY(locations::isUrl(mrl));
+    QCOMPARE(Disc::displayName(mrl), QString("Blu-ray"));
+    QCOMPARE(Disc::copyProtection(mrl), QString("AACS"));
+
+    d.mountPoint = bdBoth;
+    QCOMPARE(Disc::copyProtection(d.items().first()), QString("AACS and BD+"));
+    d.mountPoint = bdClean;
+    QCOMPARE(Disc::copyProtection(d.items().first()), QString());
+    QCOMPARE(Disc::copyProtection(QStringLiteral("dvd:///dev/sr0")), QString());
+
+    Disc::Drive cd;
+    cd.type = Disc::Type::AudioCd;
+    cd.device = "/dev/sr0";
+    cd.audioTracks = 3;
+    QCOMPARE(cd.items(), QStringList({"cdda:///dev/sr0#1", "cdda:///dev/sr0#2", "cdda:///dev/sr0#3"}));
+    QCOMPARE(Disc::displayName(QStringLiteral("cdda:///dev/sr0#3")), QString("Audio CD — Track 3"));
+}
+
+void KonosTests::audioSpectrumFftTablesAndModes()
+{
+    auto sine = [](int n, double hz) {
+        QVector<float> buf(n);
+        for (int i = 0; i < n; ++i)
+            buf[i] = float(std::sin(2.0 * M_PI * hz * i / AudioSpectrum::kSampleRate));
+        return buf;
+    };
+    auto argmax = [](const QVector<float> &v) {
+        int best = 0;
+        for (int i = 1; i < v.size(); ++i)
+            if (v[i] > v[best])
+                best = i;
+        return best;
+    };
+
+    // Fast path (N = 2048 precomputed twiddles) and generic fallback (N = 1024) agree on frequency order.
+    for (int n : {2048, 1024}) {
+        const auto low = AudioSpectrum::computeBands(sine(n, 220.0).constData(), n);
+        const auto high = AudioSpectrum::computeBands(sine(n, 4000.0).constData(), n);
+        QCOMPARE(low.size(), AudioSpectrum::kBandCount);
+        QCOMPARE(high.size(), AudioSpectrum::kBandCount);
+        QVERIFY(argmax(low) < argmax(high));
+        for (float v : low)
+            QVERIFY(std::isfinite(v) && v >= 0.0f);
+    }
+
+    // Edge cases: null/empty and constant DC produce finite non-negative outputs.
+    QCOMPARE(AudioSpectrum::computeBands(nullptr, 0).size(), AudioSpectrum::kBandCount);
+    QVector<float> dc(AudioSpectrum::kFftSize, 0.5f);
+    for (float v : AudioSpectrum::computeBands(dc.constData(), dc.size()))
+        QVERIFY(std::isfinite(v) && v >= 0.0f);
+
+    // Mode-aware step() and pushSamples() without opening PulseAudio.
+    AudioSpectrum spec;
+    QVERIFY(!spec.step(1.0f / 60.0f, QStringLiteral("wave")));
+    QVERIFY(!spec.step(1.0f / 60.0f, QStringLiteral("spectrum")));
+    spec.m_active = true;
+    spec.m_playing = true;
+    const auto tone = sine(AudioSpectrum::kFftSize, 1000.0);
+    spec.pushSamples(tone.constData(), tone.size());
+
+    // Wave mode populates waveform without computing FFT bars.
+    QVERIFY(spec.step(1.0f / 60.0f, QStringLiteral("wave")));
+    float waveEnergy = 0.0f;
+    for (float v : spec.waveform())
+        waveEnergy = qMax(waveEnergy, std::abs(v));
+    QVERIFY(waveEnergy > 0.05f);
+    QCOMPARE(spec.m_lastBandSeq, quint64(0));
+
+    // Switching to spectrum populates bars and caches ringSeq.
+    QVERIFY(spec.step(1.0f / 60.0f, QStringLiteral("spectrum")));
+    float barPeak = 0.0f;
+    for (float v : spec.bars())
+        barPeak = qMax(barPeak, v);
+    QVERIFY(barPeak > 0.05f);
+    QVERIFY(spec.m_lastBandSeq > 0);
+}
+
+void KonosTests::openSubtitlesGuessAndMovieHash()
+{
+    const auto tv = OpenSubtitles::guess(QStringLiteral("/v/The.Wire.S02E05.1080p.WEB-DL.mkv"));
+    QCOMPARE(tv.text, QString("The Wire"));
+    QCOMPARE(tv.season, 2);
+    QCOMPARE(tv.episode, 5);
+
+    const auto xEp = OpenSubtitles::guess(QStringLiteral("/v/Firefly.1x09.720p.mkv"));
+    QCOMPARE(xEp.text, QString("Firefly"));
+    QCOMPARE(xEp.season, 1);
+    QCOMPARE(xEp.episode, 9);
+
+    const auto movie = OpenSubtitles::guess(QStringLiteral("/v/Blade.Runner.2049.(2017).2160p.UHD.BluRay.[Grp].mkv"));
+    QCOMPARE(movie.text, QString("Blade Runner 2049"));
+    QCOMPARE(movie.year, 2017);
+    QCOMPARE(movie.season, -1);
+    QCOMPARE(movie.episode, -1);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QCOMPARE(OpenSubtitles::movieHash(dir.filePath("missing.mkv")), QString());
+    const QString tiny = dir.filePath("tiny.mkv");
+    QVERIFY(writeBytes(tiny, QByteArray(1024, '\0')));
+    QCOMPARE(OpenSubtitles::movieHash(tiny), QString());
+
+    // 128 KiB all-zeros: hash == file size (0x20000).
+    const QString zeros = dir.filePath("zeros.mkv");
+    QVERIFY(writeBytes(zeros, QByteArray(131072, '\0')));
+    QCOMPARE(OpenSubtitles::movieHash(zeros), QString("0000000000020000"));
+
+    // signOut clears token + baseUrl and emits accountChanged().
+    const QString settingsDir = dir.filePath("cfg");
+    QVERIFY(QDir().mkpath(settingsDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir);
+    prefs().reload();
+    prefs().set("opensubtitles/token", QStringLiteral("tok"));
+    prefs().set("opensubtitles/baseUrl", QStringLiteral("vip-api.opensubtitles.com"));
+    QSignalSpy spy(&OpenSubtitles::instance(), &OpenSubtitles::accountChanged);
+    OpenSubtitles::instance().signOut();
+    QVERIFY(prefs().string("opensubtitles/token").isEmpty());
+    QVERIFY(prefs().string("opensubtitles/baseUrl").isEmpty());
+    QCOMPARE(int(spy.count()), 1);
+}
+
+void KonosTests::showPresetsAttachedFileAndRules()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+    const QString video = dir.filePath("Ep 1 #2.mkv");
+    const QString sub = dir.filePath("Ep 1 #2.srt");
+    const QString audio = dir.filePath("Ep 1 #2.mka");
+    QVERIFY(writeBytes(video, "v"));
+    QVERIFY(writeBytes(sub, "1\n00:00:01,000 --> 00:00:02,000\nhi\n"));
+    QVERIFY(writeBytes(audio, "a"));
+
+    ShowPresets::FolderTracks ft;
+    ft.subFiles.insert("Ep 1 #2.mkv", sub);
+    ft.audioFiles.insert("Ep 1 #2.mkv", audio);
+    ShowPresets::instance().setFolderTracks(dir.path(), ft);
+    auto cleanup = qScopeGuard([&] {
+        ShowPresets::instance().setFolderTracks(dir.path(), {});
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    QCOMPARE(ShowPresets::instance().attachedFile(video, true), sub);
+    const QString fileUrl = QUrl::fromLocalFile(video).toString();
+    QCOMPARE(ShowPresets::instance().attachedFile(fileUrl, true), sub);
+    QCOMPARE(ShowPresets::instance().attachedFile(fileUrl, false), audio);
+
+    QVERIFY(QFile::remove(sub));
+    QCOMPARE(ShowPresets::instance().attachedFile(fileUrl, true), QString());
+
+    QVERIFY(!ShowPresets::describeRule(QString()).isEmpty());
+    QVERIFY(!ShowPresets::describeRule(QStringLiteral("off")).isEmpty());
+    QVERIFY(!ShowPresets::describeRule(QStringLiteral("track:2")).isEmpty());
+    QVERIFY(!ShowPresets::describeRule(QStringLiteral("lang:en")).isEmpty());
+}
+
+void KonosTests::effectsResetFlushAndPersistence()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+
+    EffectsData def;
+    QVERIFY(def.videoAdjustDefault());
+    def.brightness = 1.25f;
+    QVERIFY(!def.videoAdjustDefault());
+
+    fx().d() = EffectsData{};
+    fx().d().brightness = 1.4f;
+    fx().d().cropTop = 12;
+    QSignalSpy spy(&fx(), &Effects::changed);
+    fx().commit(Effects::VideoAdjust, true);
+    QCOMPARE(int(spy.count()), 1);
+    fx().flush();
+
+    // Mutate in memory without saving, then load() must restore flushed values.
+    fx().d().brightness = 0.5f;
+    fx().load();
+    QCOMPARE(fx().data().brightness, 1.4f);
+    QCOMPARE(fx().data().cropTop, 12);
+
+    // resetGroup(VideoAdjust) restores video defaults without touching crop.
+    fx().resetGroup(Effects::VideoAdjust);
+    QVERIFY(fx().data().videoAdjustDefault());
+    QCOMPARE(fx().data().cropTop, 12);
+    fx().flush();
+}
+
+void KonosTests::shortcutsKeyTextAndPersistence()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+
+    QCOMPARE(Shortcuts::keyText(QKeySequence()), QString());
+    QCOMPARE(Shortcuts::keyText(QKeySequence(Qt::Key_Left)), QString("←"));
+    QCOMPARE(Shortcuts::keyText(QKeySequence(Qt::Key_Escape)), QString("Esc"));
+    QCOMPARE(Shortcuts::keyText(QKeySequence(QStringLiteral("Ctrl+Shift+O"))), QString("Ctrl + Shift + O"));
+
+    Shortcuts &sc = Shortcuts::instance();
+    sc.reload();
+    QAction act;
+    sc.bind(&act, QStringLiteral("play"));
+
+    auto custom = sc.defaults();
+    custom.insert(QStringLiteral("play"), {QKeySequence(QStringLiteral("Ctrl+P"))});
+    custom.insert(QStringLiteral("mute"), {}); // explicitly cleared
+    sc.setAll(custom);
+    QCOMPARE(act.shortcut(), QKeySequence(QStringLiteral("Ctrl+P")));
+
+    sc.reload();
+    QCOMPARE(sc.keys(QStringLiteral("play")), QList<QKeySequence>({QKeySequence(QStringLiteral("Ctrl+P"))}));
+    QVERIFY(sc.keys(QStringLiteral("mute")).isEmpty());
+
+    // Resetting back to defaults restores original keys.
+    sc.setAll(sc.defaults());
+    sc.reload();
+    QCOMPARE(sc.keys(QStringLiteral("play")), sc.defaults().value(QStringLiteral("play")));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

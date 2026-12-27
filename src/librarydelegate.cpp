@@ -461,7 +461,7 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
         if (cols.size() > 1) {
             QStyleOptionViewItem shifted = option;
             shifted.rect = option.rect.adjusted(0, band, 0, 0);
-            paintDetails(p, shifted, index);
+            paintDetails(p, shifted, index, cols);
         }
         p->restore();
         return;
@@ -568,7 +568,8 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
 }
 
 // The columns after the name in a details row.
-void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
+void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index,
+                                 const QList<QPair<Column, QRectF>> &cols) const
 {
     const Palette &c = theme().pal();
     const auto kind = EntryKind(index.data(KindRole).toInt());
@@ -578,8 +579,8 @@ void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option
     f.setPixelSize(13);
     p->setFont(f);
     const QFontMetrics fm(f);
-    const QRectF r = QRectF(option.rect).adjusted(4, 1, 0, -1);
-    const auto cols = columnRects(r);
+    // Avoid constructing/tearing down a QLocale twice per row on every paint.
+    const QLocale loc;
     for (int i = 1; i < cols.size(); ++i) {
         const auto [col, rect] = cols.at(i);
         QString text;
@@ -603,12 +604,12 @@ void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option
         }
         case Column::Size:
             if (media && index.data(SizeRole).toLongLong() > 0)
-                text = QLocale().formattedDataSize(index.data(SizeRole).toLongLong(), 1);
+                text = loc.formattedDataSize(index.data(SizeRole).toLongLong(), 1);
             align = Qt::AlignRight;
             break;
         case Column::Modified:
             if (index.data(DateRole).toDateTime().isValid())
-                text = QLocale().toString(index.data(DateRole).toDateTime(), QLocale::ShortFormat);
+                text = loc.toString(index.data(DateRole).toDateTime(), QLocale::ShortFormat);
             break;
         case Column::Progress: {
             if (kind != EntryKind::Video)

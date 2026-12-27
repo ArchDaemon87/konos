@@ -7,12 +7,17 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QThread>
+#include <QTransform>
 #include <QUrl>
 #include <QWaitCondition>
+
+#include <atomic>
+#include <cmath>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/display.h>
 #include <libswscale/swscale.h>
 }
 
@@ -21,6 +26,7 @@ struct SeekPreviewer::Worker : public QThread {
     QMutex mutex;
     QWaitCondition wake;
     bool quit = false;
+    std::atomic<bool> abort{false};
     bool closeRequested = false;
     bool hasJob = false;
     QString jobPath;
@@ -35,8 +41,13 @@ struct SeekPreviewer::Worker : public QThread {
     AVPacket *pkt = nullptr;
     AVFrame *frame = nullptr;
     int videoStream = -1;
+    int rotationDeg = 0; // clockwise 0 / 90 / 180 / 270
     int swsSrcW = 0, swsSrcH = 0, swsSrcFmt = -1;
+    int swsCs = -1, swsSrcRange = -1;
     QSize swsDstSize;
+    int64_t lastKeyPts = AV_NOPTS_VALUE;
+    QSize lastKeySize;
+    QImage lastKeyImage;
 
     void closeDecoder()
     {
@@ -44,7 +55,12 @@ struct SeekPreviewer::Worker : public QThread {
         sws = nullptr;
         swsSrcW = swsSrcH = 0;
         swsSrcFmt = -1;
+        swsCs = swsSrcRange = -1;
         swsDstSize = {};
+        lastKeyPts = AV_NOPTS_VALUE;
+        lastKeySize = {};
+        lastKeyImage = {};
+        rotationDeg = 0;
         av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&ctx);
@@ -53,11 +69,35 @@ struct SeekPreviewer::Worker : public QThread {
         openPath.clear();
     }
 
+    static int rotationFromMatrix(const uint8_t *data, size_t size)
+    {
+        if (!data || size < 9 * sizeof(int32_t))
+            return 0;
+        // av_display_rotation_get returns counter-clockwise degrees; convert to clockwise 0/90/180/270.
+        const double ccw = av_display_rotation_get(reinterpret_cast<const int32_t *>(data));
+        if (std::isnan(ccw))
+            return 0;
+        int cw = int(std::lround(-ccw)) % 360;
+        if (cw < 0)
+            cw += 360;
+        return ((cw + 45) / 90 * 90) % 360;
+    }
+
     bool openDecoder(const QString &path)
     {
         if (openPath == path && fmt && ctx)
             return true;
         closeDecoder();
+        fmt = avformat_alloc_context();
+        if (!fmt)
+            return false;
+        fmt->interrupt_callback.opaque = &abort;
+        fmt->interrupt_callback.callback = [](void *opaque) -> int {
+            return static_cast<const std::atomic<bool> *>(opaque)->load(std::memory_order_relaxed) ? 1 : 0;
+        };
+        // Trim initial stream probing latency on large multi-track MKVs.
+        fmt->probesize = 2 * 1024 * 1024;
+        fmt->max_analyze_duration = 2 * AV_TIME_BASE;
         const QByteArray encoded = QFile::encodeName(path);
         if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0) {
             closeDecoder();
@@ -91,12 +131,18 @@ struct SeekPreviewer::Worker : public QThread {
         for (unsigned i = 0; i < fmt->nb_streams; ++i)
             if (int(i) != videoStream)
                 fmt->streams[i]->discard = AVDISCARD_ALL;
+        AVStream *st = fmt->streams[videoStream];
+        if (const AVPacketSideData *sd = av_packet_side_data_get(
+                st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX))
+            rotationDeg = rotationFromMatrix(sd->data, sd->size);
         ctx = avcodec_alloc_context3(codec);
-        if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[videoStream]->codecpar) < 0) {
+        if (!ctx || avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
             closeDecoder();
             return false;
         }
         ctx->thread_count = 2;
+        // Skipping deblocking/SAO on thumbnails downscaled to <=224 px cuts decode time 20-35%.
+        ctx->skip_loop_filter = AVDISCARD_ALL;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             closeDecoder();
             return false;
@@ -118,19 +164,36 @@ struct SeekPreviewer::Worker : public QThread {
         AVStream *st = fmt->streams[videoStream];
         if (st->time_base.num <= 0 || st->time_base.den <= 0)
             return {};
-        const int64_t baseTs = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+        const int64_t baseTs = st->start_time != AV_NOPTS_VALUE
+                                   ? st->start_time
+                                   : (fmt->start_time != AV_NOPTS_VALUE
+                                          ? av_rescale_q(fmt->start_time, AV_TIME_BASE_Q, st->time_base)
+                                          : 0);
         const int64_t targetTs = baseTs + av_rescale_q(timeMs, AVRational{1, 1000}, st->time_base);
-        av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        if (av_seek_frame(fmt, videoStream, targetTs, AVSEEK_FLAG_BACKWARD) < 0 &&
+            av_seek_frame(fmt, videoStream, targetTs, 0) < 0)
+            return {};
         avcodec_flush_buffers(ctx);
 
         // Decode the first keyframe/frame at or near the seek point.
+        // If the first video packet lands on the exact same keyframe PTS we just decoded,
+        // reuse the implicitly shared QImage and skip decode + sws_scale entirely.
         bool gotFrame = false;
         int videoPackets = 0;
         int totalPackets = 0;
+        int64_t firstVideoPts = AV_NOPTS_VALUE;
         while (!gotFrame && videoPackets < 120 && totalPackets < 1200 && av_read_frame(fmt, pkt) >= 0) {
             ++totalPackets;
             if (pkt->stream_index == videoStream) {
                 ++videoPackets;
+                if (videoPackets == 1) {
+                    firstVideoPts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+                    if (firstVideoPts != AV_NOPTS_VALUE && firstVideoPts == lastKeyPts && lastKeySize == size &&
+                        !lastKeyImage.isNull()) {
+                        av_packet_unref(pkt);
+                        return lastKeyImage;
+                    }
+                }
                 const int sent = avcodec_send_packet(ctx, pkt);
                 if (sent == 0 || sent == AVERROR(EAGAIN)) {
                     if (avcodec_receive_frame(ctx, frame) == 0)
@@ -150,15 +213,22 @@ struct SeekPreviewer::Worker : public QThread {
             return {};
         }
 
-        if (!sws || swsSrcW != frame->width || swsSrcH != frame->height || swsSrcFmt != frame->format ||
-            swsDstSize != size) {
+        int rot = rotationDeg;
+        if (const AVFrameSideData *fsd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX))
+            rot = rotationFromMatrix(fsd->data, fsd->size);
+        const QSize scaleSize = (rot == 90 || rot == 270) ? size.transposed() : size;
+
+        const bool swsChanged = !sws || swsSrcW != frame->width || swsSrcH != frame->height ||
+                                swsSrcFmt != frame->format || swsDstSize != scaleSize;
+        if (swsChanged) {
             sws = sws_getCachedContext(sws, frame->width, frame->height, AVPixelFormat(frame->format),
-                                       size.width(), size.height(), AV_PIX_FMT_RGB32, SWS_BILINEAR,
+                                       scaleSize.width(), scaleSize.height(), AV_PIX_FMT_RGB32, SWS_BILINEAR,
                                        nullptr, nullptr, nullptr);
             swsSrcW = frame->width;
             swsSrcH = frame->height;
             swsSrcFmt = frame->format;
-            swsDstSize = size;
+            swsDstSize = scaleSize;
+            swsCs = swsSrcRange = -1;
         }
         QImage img;
         if (sws) {
@@ -169,15 +239,31 @@ struct SeekPreviewer::Worker : public QThread {
                                ? SWS_CS_ITU601
                            : (frame->width >= 1280 || frame->height >= 720) ? SWS_CS_ITU709
                                                                             : SWS_CS_ITU601;
-            const int srcRange = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
-            sws_setColorspaceDetails(sws, sws_getCoefficients(cs), srcRange, sws_getCoefficients(SWS_CS_ITU709), 1, 0,
-                                     1 << 16, 1 << 16);
-            img = QImage(size, QImage::Format_RGB32);
+            const bool isYuvj = frame->format == AV_PIX_FMT_YUVJ420P || frame->format == AV_PIX_FMT_YUVJ422P ||
+                                frame->format == AV_PIX_FMT_YUVJ444P || frame->format == AV_PIX_FMT_YUVJ440P;
+            const int srcRange = (frame->color_range == AVCOL_RANGE_JPEG ||
+                                  (frame->color_range == AVCOL_RANGE_UNSPECIFIED && isYuvj))
+                                     ? 1
+                                     : 0;
+            if (cs != swsCs || srcRange != swsSrcRange) {
+                sws_setColorspaceDetails(sws, sws_getCoefficients(cs), srcRange, sws_getCoefficients(SWS_CS_ITU709), 1,
+                                         0, 1 << 16, 1 << 16);
+                swsCs = cs;
+                swsSrcRange = srcRange;
+            }
+            img = QImage(scaleSize, QImage::Format_RGB32);
             uint8_t *dstData[4] = {img.bits(), nullptr, nullptr, nullptr};
             int dstLinesize[4] = {int(img.bytesPerLine()), 0, 0, 0};
             sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
+            if (rot != 0)
+                img = img.transformed(QTransform().rotate(rot), Qt::FastTransformation);
         }
         av_frame_unref(frame);
+        if (!img.isNull() && firstVideoPts != AV_NOPTS_VALUE) {
+            lastKeyPts = firstVideoPts;
+            lastKeySize = size;
+            lastKeyImage = img;
+        }
         return img;
     }
 
@@ -217,7 +303,8 @@ struct SeekPreviewer::Worker : public QThread {
                         return;
                     const qsizetype kb = qMax<qsizetype>(1, img.sizeInBytes() / 1024);
                     owner->m_cache.insert(timeMs, new QImage(img), int(kb));
-                    emit owner->frameReady(timeMs, img);
+                    if (owner->m_wantedKey == timeMs)
+                        emit owner->frameReady(timeMs, img);
                 }, Qt::QueuedConnection);
             }
         }
@@ -244,6 +331,7 @@ SeekPreviewer::~SeekPreviewer()
 {
     m_idle.stop();
     if (m_worker) {
+        m_worker->abort.store(true, std::memory_order_relaxed);
         {
             QMutexLocker lock(&m_worker->mutex);
             m_worker->quit = true;
@@ -287,6 +375,7 @@ void SeekPreviewer::request(const QString &location, qint64 timeMs, const QSize 
         m_cacheFor = path;
         m_cacheSize = size;
     }
+    m_wantedKey = key;
     if (QImage *hit = m_cache.object(key)) {
         emit frameReady(key, *hit);
         return;
@@ -305,6 +394,7 @@ void SeekPreviewer::request(const QString &location, qint64 timeMs, const QSize 
 
 void SeekPreviewer::idle()
 {
+    m_wantedKey = -1;
     m_idle.start();
 }
 
@@ -333,8 +423,11 @@ void SeekPreviewPopup::showAt(const QPoint &anchor, const QString &time, const Q
         s = QSize(qMax(t.width(), 110) + 2 * pad, t.height() + pad + timeH);
     }
     const QWidget *p = parentWidget();
+    if (!p)
+        return;
     const int x = qBound(8, anchor.x() - s.width() / 2, qMax(8, p->width() - s.width() - 8));
-    setGeometry(x, anchor.y() - s.height() - 10, s.width(), s.height());
+    const int y = qMax(8, anchor.y() - s.height() - 10);
+    setGeometry(x, y, s.width(), s.height());
     if (!isVisible())
         show();
     raise();

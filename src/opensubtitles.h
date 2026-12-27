@@ -68,14 +68,20 @@ signals:
     void accountChanged();
 
 private:
+    enum class Kind { Subtitle, Auth };
+    struct QueuedOp {
+        Kind kind;
+        std::function<void()> fn;
+    };
     OpenSubtitles();
-    QNetworkRequest request(const QString &path, const QUrlQuery &query = {}) const;
+    QNetworkRequest request(const QString &path, const QUrlQuery &query = {}, bool useAuth = true) const;
     // Requests go out at most four a second (the API allows five).
-    void enqueue(std::function<void()> send);
+    void enqueue(Kind kind, std::function<void()> send);
     QString errorFor(QNetworkReply *reply, const QByteArray &body) const;
 
     QNetworkAccessManager *m_net;
-    QQueue<std::function<void()>> m_queue;
+    QQueue<QueuedOp> m_queue;
     QTimer m_pace;
     quint64 m_authGen = 0;
+    quint64 m_searchGen = 0;
 };

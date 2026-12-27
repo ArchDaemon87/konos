@@ -81,27 +81,32 @@ MprisServer::MprisServer(Player *player, BoolFn nextEnabled, BoolFn previousEnab
     });
     connect(m_player, &Player::metaChanged, this,
             [this] { publish(kPlayerInterface, {{"Metadata", metadata()}}); });
-    connect(m_player, &Player::lengthChanged, this,
-            [this] { publish(kPlayerInterface, {{"Metadata", metadata()}}); });
+    connect(m_player, &Player::lengthChanged, this, [this] {
+        publish(kPlayerInterface, {{"Metadata", metadata()}, {"CanSeek", canSeek()}});
+    });
     connect(m_player, &Player::seeked, this, [this](qint64 ms) { emit seeked(qMax<qint64>(0, ms) * 1000); });
     connect(m_player, &Player::volumeChanged, this,
+            [this] { publish(kPlayerInterface, {{"Volume", volume()}}); });
+    connect(m_player, &Player::mutedChanged, this,
             [this] { publish(kPlayerInterface, {{"Volume", volume()}}); });
     connect(m_player, &Player::rateChanged, this, [this] { publish(kPlayerInterface, {{"Rate", rate()}}); });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         if (key == QLatin1String("playback/repeat"))
-            publish(kPlayerInterface, {{"LoopStatus", loopStatus()}});
+            publish(kPlayerInterface, {{"LoopStatus", loopStatus()}, {"CanGoNext", canGoNext()}});
         else if (key == QLatin1String("playback/shuffle"))
-            publish(kPlayerInterface, {{"Shuffle", shuffle()}});
+            publish(kPlayerInterface, {{"Shuffle", shuffle()}, {"CanGoNext", canGoNext()}});
     });
 }
 
 MprisServer::~MprisServer()
 {
+    if (!m_registered)
+        return;
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected())
         return;
     bus.unregisterObject(QString::fromLatin1(kObjectPath));
-    if (m_registered && !m_serviceName.isEmpty())
+    if (!m_serviceName.isEmpty())
         bus.unregisterService(m_serviceName);
 }
 
@@ -122,8 +127,15 @@ QString MprisServer::trackId() const
     return m_trackId.isEmpty() ? QStringLiteral("/org/konos/track/0") : m_trackId;
 }
 
+qlonglong MprisServer::lengthUs() const
+{
+    return (m_player && m_player->length() > 0) ? m_player->length() * 1000 : 0;
+}
+
 QString MprisServer::playbackStatus() const
 {
+    if (!m_player)
+        return QStringLiteral("Stopped");
     switch (m_player->state()) {
     case Player::Playing:
     case Player::Buffering:
@@ -140,10 +152,10 @@ QString MprisServer::playbackStatus() const
 QVariantMap MprisServer::metadata() const
 {
     QVariantMap m;
-    if (!m_player->hasMedia())
+    if (!m_player || !m_player->hasMedia())
         return m; // no track: MPRIS wants an empty map
     m[QStringLiteral("mpris:trackid")] = QVariant::fromValue(QDBusObjectPath(trackId()));
-    const qint64 lengthMicros = m_player->length() > 0 ? m_player->length() * 1000 : 0;
+    const qint64 lengthMicros = lengthUs();
     if (lengthMicros > 0)
         m[QStringLiteral("mpris:length")] = lengthMicros;
     const QString title = m_player->title();
@@ -164,7 +176,7 @@ QVariantMap MprisServer::metadata() const
 
 qlonglong MprisServer::position() const
 {
-    return qMax<qint64>(0, m_player->time()) * 1000;
+    return m_player ? qMax<qint64>(0, m_player->time()) * 1000 : 0;
 }
 
 bool MprisServer::canGoNext() const
@@ -179,12 +191,12 @@ bool MprisServer::canGoPrevious() const
 
 bool MprisServer::canPlay() const
 {
-    return m_player->hasMedia();
+    return m_player && m_player->hasMedia();
 }
 
 bool MprisServer::canSeek() const
 {
-    return m_player->hasMedia() && m_player->isSeekable();
+    return m_player && m_player->hasMedia() && m_player->isSeekable();
 }
 
 QString MprisServer::loopStatus() const
@@ -217,33 +229,46 @@ void MprisServer::setShuffle(bool on)
 
 double MprisServer::volume() const
 {
+    if (!m_player || m_player->isMuted())
+        return 0.0;
     return m_player->volume() / 100.0;
 }
 
 void MprisServer::setVolume(double volume)
 {
+    if (!m_player)
+        return;
     // MPRIS says 0.0-1.0; Konos goes to 1.25 like VLC.
     m_player->setVolume(int(qRound(qBound(0.0, volume, 1.25) * 100)));
 }
 
 double MprisServer::rate() const
 {
-    return m_player->rate();
+    return m_player ? m_player->rate() : 1.0;
 }
 
 void MprisServer::setRate(double rate)
 {
+    if (!m_player)
+        return;
+    // Per MPRIS2, setting Rate to 0.0 behaves like Pause.
+    if (rate <= 0.0) {
+        m_player->pause();
+        return;
+    }
     m_player->setRate(float(rate));
 }
 
 void MprisServer::seekBy(qlonglong offsetUs)
 {
-    m_player->seekRelative(offsetUs / 1000);
+    if (m_player && canSeek())
+        m_player->seekRelative(offsetUs / 1000);
 }
 
 void MprisServer::seekTo(qlonglong positionUs)
 {
-    m_player->seek(positionUs / 1000);
+    if (m_player && canSeek())
+        m_player->seek(positionUs / 1000);
 }
 
 void MprisServer::next()
@@ -258,22 +283,26 @@ void MprisServer::previous()
 
 void MprisServer::play()
 {
-    m_player->play();
+    if (m_player)
+        m_player->play();
 }
 
 void MprisServer::pause()
 {
-    m_player->pause();
+    if (m_player)
+        m_player->pause();
 }
 
 void MprisServer::playPause()
 {
-    m_player->togglePause();
+    if (m_player)
+        m_player->togglePause();
 }
 
 void MprisServer::stop()
 {
-    m_player->stop();
+    if (m_player)
+        m_player->stop();
 }
 
 void MprisServer::openUri(const QString &uri)
@@ -399,9 +428,12 @@ void MprisPlayerAdaptor::Seek(qlonglong offset)
 
 void MprisPlayerAdaptor::SetPosition(const QDBusObjectPath &trackId, qlonglong position)
 {
-    // Only the track that is actually playing can be positioned.
-    const QString id = m_server->metadata().value(QStringLiteral("mpris:trackid")).value<QDBusObjectPath>().path();
-    if (!id.isEmpty() && id != trackId.path())
+    // Only the track that is actually playing can be positioned, and MPRIS2
+    // ignores out-of-range positions (< 0 or > mpris:length).
+    if (!m_server->canPlay() || m_server->trackId() != trackId.path())
+        return;
+    const qlonglong len = m_server->lengthUs();
+    if (position < 0 || (len > 0 && position > len))
         return;
     m_server->seekTo(position);
 }

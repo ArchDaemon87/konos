@@ -129,8 +129,9 @@ Onboarding::Onboarding(QWidget *window) : QWidget(window)
         l->addLayout(foot);
         m_steps->addWidget(page);
         connect(browse, &QPushButton::clicked, this, [this] {
+            const QPointer<Onboarding> self(this);
             const QString dir = FileDialogs::existingDirectory(this->window(), tr("Choose a media folder"), m_folder->text());
-            if (!dir.isEmpty())
+            if (self && !dir.isEmpty())
                 m_folder->setText(dir);
         });
         connect(next, &QPushButton::clicked, this, [this] { setStep(1); });

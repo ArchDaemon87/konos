@@ -12,14 +12,16 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QThreadPool>
 #include <QtEndian>
 
 static const char *kUserAgent = "Konos v" KONOS_VERSION;
 
 OpenSubtitles &OpenSubtitles::instance()
 {
-    static OpenSubtitles o;
-    return o;
+    // Heap-allocated so QThreadPool movieHash() workers never outlive a static destructor.
+    static OpenSubtitles *o = new OpenSubtitles;
+    return *o;
 }
 
 OpenSubtitles::OpenSubtitles() : m_net(NetFeeds::network())
@@ -30,7 +32,7 @@ OpenSubtitles::OpenSubtitles() : m_net(NetFeeds::network())
             m_pace.stop();
             return;
         }
-        m_queue.dequeue()();
+        m_queue.dequeue().fn();
     });
 }
 
@@ -56,23 +58,32 @@ static bool isValidOsHost(const QString &host)
 
 void OpenSubtitles::cancelQueued()
 {
-    m_queue.clear();
-    m_pace.stop();
+    ++m_searchGen;
+    // Only drop pending subtitle searches/downloads; keep queued signIn() requests intact.
+    QQueue<QueuedOp> kept;
+    while (!m_queue.isEmpty()) {
+        QueuedOp op = m_queue.dequeue();
+        if (op.kind == Kind::Auth)
+            kept.enqueue(std::move(op));
+    }
+    m_queue = std::move(kept);
+    if (m_queue.isEmpty())
+        m_pace.stop();
 }
 
-void OpenSubtitles::enqueue(std::function<void()> send)
+void OpenSubtitles::enqueue(Kind kind, std::function<void()> send)
 {
-    m_queue.enqueue(std::move(send));
+    m_queue.enqueue({kind, std::move(send)});
     if (!m_pace.isActive()) {
-        m_queue.dequeue()();
+        m_queue.dequeue().fn();
         m_pace.start();
     }
 }
 
-QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &query) const
+QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &query, bool useAuth) const
 {
     // Signed-in accounts may be sent to another host (VIP); validate domain before attaching credentials.
-    const QString rawHost = prefs().string("opensubtitles/baseUrl").trimmed();
+    const QString rawHost = useAuth ? prefs().string("opensubtitles/baseUrl").trimmed() : QString();
     const QString host = isValidOsHost(rawHost) ? rawHost : QStringLiteral("api.opensubtitles.com");
     QUrl url("https://" + host + "/api/v1" + path);
     if (!query.isEmpty()) {
@@ -90,7 +101,7 @@ QNetworkRequest OpenSubtitles::request(const QString &path, const QUrlQuery &que
     req.setRawHeader("User-Agent", kUserAgent);
     req.setRawHeader("Accept", "application/json");
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    if (signedIn())
+    if (useAuth && signedIn())
         req.setRawHeader("Authorization", "Bearer " + prefs().string("opensubtitles/token").toUtf8());
     // Never forward Api-Key / Authorization headers across cross-origin redirects.
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
@@ -103,8 +114,11 @@ QString OpenSubtitles::errorFor(QNetworkReply *reply, const QByteArray &body) co
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QJsonObject json = QJsonDocument::fromJson(body).object();
     QString message = json.value("message").toString();
-    if (message.isEmpty() && json.value("errors").isArray())
-        message = json.value("errors").toArray().first().toString();
+    if (message.isEmpty() && json.value("errors").isArray()) {
+        const QJsonArray errs = json.value("errors").toArray();
+        if (!errs.isEmpty())
+            message = errs.first().toString();
+    }
     switch (status) {
     case 401:
         return tr("OpenSubtitles didn't accept the sign-in. Sign in again in Settings → Subtitles.");
@@ -128,80 +142,98 @@ void OpenSubtitles::search(const Query &q, SearchDone done)
         done({}, tr("Add an OpenSubtitles API key in Settings → Subtitles."));
         return;
     }
-    QUrlQuery query;
-    const QString hash = q.path.isEmpty() ? QString() : movieHash(q.path);
-    if (!hash.isEmpty())
-        query.addQueryItem("moviehash", hash);
-    if (!q.text.trimmed().isEmpty())
-        query.addQueryItem("query", q.text.trimmed());
-    if (!q.language.isEmpty())
-        query.addQueryItem("languages", q.language);
-    if (q.season >= 0)
-        query.addQueryItem("season_number", QString::number(q.season));
-    if (q.episode >= 0)
-        query.addQueryItem("episode_number", QString::number(q.episode));
-    if (q.year > 0 && q.episode < 0)
-        query.addQueryItem("year", QString::number(q.year));
+    auto sendWithHash = [this, q, done](const QString &hash) {
+        QUrlQuery query;
+        if (!hash.isEmpty())
+            query.addQueryItem("moviehash", hash);
+        if (!q.text.trimmed().isEmpty())
+            query.addQueryItem("query", q.text.trimmed());
+        if (!q.language.isEmpty())
+            query.addQueryItem("languages", q.language);
+        if (q.season >= 0)
+            query.addQueryItem("season_number", QString::number(q.season));
+        if (q.episode >= 0)
+            query.addQueryItem("episode_number", QString::number(q.episode));
+        if (q.year > 0 && q.episode < 0)
+            query.addQueryItem("year", QString::number(q.year));
 
-    enqueue([this, query, q, done] {
-        QNetworkReply *reply = m_net->get(request("/subtitles", query));
-        connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
-            constexpr qint64 kMaxJson = 4 << 20;
-            if (got > kMaxJson || total > kMaxJson) {
-                reply->setProperty("tooBig", true);
-                reply->abort();
-            }
-        });
-        connect(reply, &QNetworkReply::finished, this, [this, reply, q, done] {
-            reply->deleteLater();
-            const QByteArray body = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
-            if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
-                done({}, errorFor(reply, body));
-                return;
-            }
-            QList<Result> out;
-            for (const QJsonValue &item : QJsonDocument::fromJson(body).object().value("data").toArray()) {
-                const QJsonObject a = item.toObject().value("attributes").toObject();
-                const QJsonObject feature = a.value("feature_details").toObject();
-                for (const QJsonValue &f : a.value("files").toArray()) {
-                    Result r;
-                    r.fileId = f.toObject().value("file_id").toInteger();
-                    r.fileName = f.toObject().value("file_name").toString();
-                    r.release = a.value("release").toString();
-                    r.language = a.value("language").toString();
-                    r.downloads = a.value("download_count").toInt();
-                    r.hashMatch = a.value("moviehash_match").toBool();
-                    r.hearingImpaired = a.value("hearing_impaired").toBool();
-                    r.title = feature.value("title").toString();
-                    if (r.title.isEmpty())
-                        r.title = feature.value("movie_name").toString();
-                    r.season = feature.value("season_number").toInt(-1);
-                    r.episode = feature.value("episode_number").toInt(-1);
-                    if (r.fileId > 0)
-                        out << r;
+        enqueue(Kind::Subtitle, [this, query, q, done] {
+            QNetworkReply *reply = m_net->get(request("/subtitles", query));
+            connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
+                constexpr qint64 kMaxJson = 4 << 20;
+                if (got > kMaxJson || total > kMaxJson) {
+                    reply->setProperty("tooBig", true);
+                    reply->abort();
                 }
-            }
-            // Best first: same file (hash), right episode, most downloaded.
-            auto score = [&q](const Result &r) {
-                int s = r.hashMatch ? 4 : 0;
-                if (q.episode >= 0 && r.episode == q.episode && (q.season < 0 || r.season == q.season))
-                    s += 2;
-                return s;
-            };
-            std::stable_sort(out.begin(), out.end(), [&](const Result &a, const Result &b) {
-                return score(a) != score(b) ? score(a) > score(b) : a.downloads > b.downloads;
             });
-            if (q.episode >= 0) {
-                // Drop other episodes of the show when the right one is there.
-                QList<Result> exact;
-                for (const Result &r : std::as_const(out))
-                    if (r.hashMatch || (r.episode == q.episode && (q.season < 0 || r.season == q.season)))
-                        exact << r;
-                if (!exact.isEmpty())
-                    out = exact;
-            }
-            done(out, {});
+            connect(reply, &QNetworkReply::finished, this, [this, reply, q, done] {
+                reply->deleteLater();
+                const QByteArray body = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
+                const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                if (status == 401 && signedIn())
+                    signOut(); // drop expired token & VIP baseUrl so next search works anonymously
+                if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError) {
+                    done({}, errorFor(reply, body));
+                    return;
+                }
+                QList<Result> out;
+                for (const QJsonValue &item : QJsonDocument::fromJson(body).object().value("data").toArray()) {
+                    const QJsonObject a = item.toObject().value("attributes").toObject();
+                    const QJsonObject feature = a.value("feature_details").toObject();
+                    for (const QJsonValue &f : a.value("files").toArray()) {
+                        Result r;
+                        r.fileId = f.toObject().value("file_id").toInteger();
+                        r.fileName = f.toObject().value("file_name").toString();
+                        r.release = a.value("release").toString();
+                        r.language = a.value("language").toString();
+                        r.downloads = a.value("download_count").toInt();
+                        r.hashMatch = a.value("moviehash_match").toBool();
+                        r.hearingImpaired = a.value("hearing_impaired").toBool();
+                        r.title = feature.value("title").toString();
+                        if (r.title.isEmpty())
+                            r.title = feature.value("movie_name").toString();
+                        r.season = feature.value("season_number").toInt(-1);
+                        r.episode = feature.value("episode_number").toInt(-1);
+                        if (r.fileId > 0)
+                            out << r;
+                    }
+                }
+                // Best first: same file (hash), right episode, most downloaded.
+                auto score = [&q](const Result &r) {
+                    int s = r.hashMatch ? 4 : 0;
+                    if (q.episode >= 0 && r.episode == q.episode && (q.season < 0 || r.season == q.season))
+                        s += 2;
+                    return s;
+                };
+                std::stable_sort(out.begin(), out.end(), [&](const Result &a, const Result &b) {
+                    return score(a) != score(b) ? score(a) > score(b) : a.downloads > b.downloads;
+                });
+                if (q.episode >= 0) {
+                    // Drop other episodes of the show when the right one is there.
+                    QList<Result> exact;
+                    for (const Result &r : std::as_const(out))
+                        if (r.hashMatch || (r.episode == q.episode && (q.season < 0 || r.season == q.season)))
+                            exact << r;
+                    if (!exact.isEmpty())
+                        out = exact;
+                }
+                done(out, {});
+            });
         });
+    };
+
+    if (q.path.isEmpty()) {
+        sendWithHash(QString());
+        return;
+    }
+    // Compute 128 KiB head+tail movie hash off the GUI thread (avoids stalls on SMB/NAS/folder batches).
+    const quint64 gen = m_searchGen;
+    QThreadPool::globalInstance()->start([this, path = q.path, sendWithHash, gen] {
+        const QString hash = movieHash(path);
+        QMetaObject::invokeMethod(this, [this, sendWithHash, hash, gen] {
+            if (gen == m_searchGen)
+                sendWithHash(hash);
+        }, Qt::QueuedConnection);
     });
 }
 
@@ -211,7 +243,7 @@ void OpenSubtitles::download(qint64 fileId, DownloadDone done)
         done({}, {}, -1, tr("Add an OpenSubtitles API key in Settings → Subtitles."));
         return;
     }
-    enqueue([this, fileId, done] {
+    enqueue(Kind::Subtitle, [this, fileId, done] {
         const QByteArray body = QJsonDocument(QJsonObject{{"file_id", fileId}}).toJson(QJsonDocument::Compact);
         QNetworkReply *reply = m_net->post(request("/download"), body);
         connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
@@ -226,11 +258,8 @@ void OpenSubtitles::download(qint64 fileId, DownloadDone done)
             const QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
             const QJsonObject json = QJsonDocument::fromJson(data).object();
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (status == 401 && signedIn()) {
-                // Expired sign-in: drop it so the next try goes out anonymously.
-                prefs().set("opensubtitles/token", QString());
-                emit accountChanged();
-            }
+            if (status == 401 && signedIn())
+                signOut(); // expired sign-in: clear both token and VIP baseUrl
             if (reply->error() != QNetworkReply::NoError || json.value("link").toString().isEmpty()) {
                 QString error = errorFor(reply, data);
                 if (status == 406 && !json.value("reset_time").toString().isEmpty())
@@ -278,17 +307,16 @@ void OpenSubtitles::signIn(const QString &user, const QString &password, std::fu
         return;
     }
     const quint64 authGen = ++m_authGen;
-    // Sign in against the default host; the reply names the host to use.
-    prefs().set("opensubtitles/baseUrl", QString());
-    prefs().set("opensubtitles/token", QString());
-    enqueue([this, user, password, done, authGen] {
+    // Sign in against the default host without an Authorization header; keep
+    // any existing session intact if the login attempt fails transiently.
+    enqueue(Kind::Auth, [this, user, password, done, authGen] {
         if (authGen != m_authGen) {
             done({});
             return;
         }
         const QByteArray body =
             QJsonDocument(QJsonObject{{"username", user}, {"password", password}}).toJson(QJsonDocument::Compact);
-        QNetworkReply *reply = m_net->post(request("/login"), body);
+        QNetworkReply *reply = m_net->post(request("/login", {}, false), body);
         connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
             constexpr qint64 kMaxJson = 1 << 20;
             if (got > kMaxJson || total > kMaxJson) {

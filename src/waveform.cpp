@@ -27,52 +27,162 @@ QSet<QString> &failed()
     return set;
 }
 
-float sampleMagnitude(const AVFrame *frame, int index, int channels)
+// Compute peak magnitude in [start, end) across up to 8 channels, hoisting
+// format & planar dispatch out of the inner sample loop for auto-vectorization.
+float slicePeak(const AVFrame *frame, int start, int end, int channels)
 {
-    if (channels <= 0)
+    if (channels <= 0 || start >= end)
         return 0.0f;
     const AVSampleFormat fmt = AVSampleFormat(frame->format);
-    const bool planar = av_sample_fmt_is_planar(fmt) != 0;
     const int chCount = qBound(1, channels, 8);
     uint8_t *const *planes = frame->extended_data ? frame->extended_data : frame->data;
     if (!planes || !planes[0])
         return 0.0f;
 
-    float peak = 0.0f;
-    for (int ch = 0; ch < chCount; ++ch) {
-        const uint8_t *buf = planar ? planes[ch] : planes[0];
-        if (!buf)
-            continue;
-        const int pos = planar ? index : (index * channels + ch);
-        float v = 0.0f;
-        switch (fmt) {
-        case AV_SAMPLE_FMT_FLT:
-        case AV_SAMPLE_FMT_FLTP:
-            v = std::min(1.0f, std::abs(reinterpret_cast<const float *>(buf)[pos]));
-            break;
-        case AV_SAMPLE_FMT_DBL:
-        case AV_SAMPLE_FMT_DBLP:
-            v = std::min(1.0f, float(std::abs(reinterpret_cast<const double *>(buf)[pos])));
-            break;
-        case AV_SAMPLE_FMT_S16:
-        case AV_SAMPLE_FMT_S16P:
-            v = std::abs(float(reinterpret_cast<const int16_t *>(buf)[pos])) / 32768.0f;
-            break;
-        case AV_SAMPLE_FMT_S32:
-        case AV_SAMPLE_FMT_S32P:
-            v = std::abs(float(reinterpret_cast<const int32_t *>(buf)[pos])) / 2147483648.0f;
-            break;
-        case AV_SAMPLE_FMT_U8:
-        case AV_SAMPLE_FMT_U8P:
-            v = std::abs(int(buf[pos]) - 128) / 128.0f;
-            break;
-        default:
-            return 0.0f;
+    switch (fmt) {
+    case AV_SAMPLE_FMT_FLTP: {
+        float peak = 0.0f;
+        for (int ch = 0; ch < chCount; ++ch) {
+            const auto *p = reinterpret_cast<const float *>(planes[ch]);
+            if (!p)
+                continue;
+            for (int i = start; i < end; ++i) {
+                const float v = std::abs(p[i]);
+                if (v > peak)
+                    peak = v;
+            }
         }
-        if (v > peak)
-            peak = v;
+        return std::min(1.0f, peak);
     }
-    return peak;
+    case AV_SAMPLE_FMT_FLT: {
+        const auto *p = reinterpret_cast<const float *>(planes[0]);
+        float peak = 0.0f;
+        const int n = end * channels;
+        for (int i = start * channels; i < n; i += channels) {
+            for (int ch = 0; ch < chCount; ++ch) {
+                const float v = std::abs(p[i + ch]);
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, peak);
+    }
+    case AV_SAMPLE_FMT_S16P: {
+        int peak = 0;
+        for (int ch = 0; ch < chCount; ++ch) {
+            const auto *p = reinterpret_cast<const int16_t *>(planes[ch]);
+            if (!p)
+                continue;
+            for (int i = start; i < end; ++i) {
+                const int v = p[i] < 0 ? -int(p[i]) : int(p[i]);
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak) * (1.0f / 32768.0f));
+    }
+    case AV_SAMPLE_FMT_S16: {
+        const auto *p = reinterpret_cast<const int16_t *>(planes[0]);
+        int peak = 0;
+        const int n = end * channels;
+        for (int i = start * channels; i < n; i += channels) {
+            for (int ch = 0; ch < chCount; ++ch) {
+                const int s = int(p[i + ch]);
+                const int v = s < 0 ? -s : s;
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak) * (1.0f / 32768.0f));
+    }
+    case AV_SAMPLE_FMT_S32P: {
+        int64_t peak = 0;
+        for (int ch = 0; ch < chCount; ++ch) {
+            const auto *p = reinterpret_cast<const int32_t *>(planes[ch]);
+            if (!p)
+                continue;
+            for (int i = start; i < end; ++i) {
+                const int64_t s = int64_t(p[i]);
+                const int64_t v = s < 0 ? -s : s;
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(double(peak) * (1.0 / 2147483648.0)));
+    }
+    case AV_SAMPLE_FMT_S32: {
+        const auto *p = reinterpret_cast<const int32_t *>(planes[0]);
+        int64_t peak = 0;
+        const int n = end * channels;
+        for (int i = start * channels; i < n; i += channels) {
+            for (int ch = 0; ch < chCount; ++ch) {
+                const int64_t s = int64_t(p[i + ch]);
+                const int64_t v = s < 0 ? -s : s;
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(double(peak) * (1.0 / 2147483648.0)));
+    }
+    case AV_SAMPLE_FMT_DBLP: {
+        double peak = 0.0;
+        for (int ch = 0; ch < chCount; ++ch) {
+            const auto *p = reinterpret_cast<const double *>(planes[ch]);
+            if (!p)
+                continue;
+            for (int i = start; i < end; ++i) {
+                const double v = std::abs(p[i]);
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak));
+    }
+    case AV_SAMPLE_FMT_DBL: {
+        const auto *p = reinterpret_cast<const double *>(planes[0]);
+        double peak = 0.0;
+        const int n = end * channels;
+        for (int i = start * channels; i < n; i += channels) {
+            for (int ch = 0; ch < chCount; ++ch) {
+                const double v = std::abs(p[i + ch]);
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak));
+    }
+    case AV_SAMPLE_FMT_U8P: {
+        int peak = 0;
+        for (int ch = 0; ch < chCount; ++ch) {
+            const uint8_t *p = planes[ch];
+            if (!p)
+                continue;
+            for (int i = start; i < end; ++i) {
+                const int d = int(p[i]) - 128;
+                const int v = d < 0 ? -d : d;
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak) * (1.0f / 128.0f));
+    }
+    case AV_SAMPLE_FMT_U8: {
+        const uint8_t *p = planes[0];
+        int peak = 0;
+        const int n = end * channels;
+        for (int i = start * channels; i < n; i += channels) {
+            for (int ch = 0; ch < chCount; ++ch) {
+                const int d = int(p[i + ch]) - 128;
+                const int v = d < 0 ? -d : d;
+                if (v > peak)
+                    peak = v;
+            }
+        }
+        return std::min(1.0f, float(peak) * (1.0f / 128.0f));
+    }
+    default:
+        return 0.0f;
+    }
 }
 } // namespace
 
@@ -89,9 +199,10 @@ bool Waveform::supports(const QString &location)
 }
 
 Waveform::Waveform()
+    : m_cacheDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/waveforms")
 {
     m_memory.setMaxCost(64);
-    QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/waveforms");
+    QDir().mkpath(m_cacheDir);
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
             m_cancel.store(true, std::memory_order_relaxed);
@@ -105,8 +216,7 @@ QString Waveform::cacheFile(const QString &path, const char *suffix) const
     const QFileInfo fi(path);
     const QByteArray key = path.toUtf8() + QByteArray::number(fi.lastModified().toSecsSinceEpoch()) +
                            QByteArray::number(fi.size());
-    return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/waveforms/" +
-           QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex() + suffix;
+    return m_cacheDir + "/" + QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex() + suffix;
 }
 
 QVector<float> Waveform::peaks(const QString &path)
@@ -126,8 +236,10 @@ QVector<float> Waveform::peaks(const QString &path)
             return out;
         }
     }
-    if (!m_queue.contains(path) && m_current != path) {
-        m_queue.enqueue(path);
+    if (m_current != path) {
+        // LIFO priority: active track always decodes ahead of skipped items.
+        m_queue.removeAll(path);
+        m_queue.prepend(path);
         if (!m_running)
             start();
     }
@@ -140,8 +252,9 @@ QVector<float> Waveform::detail(const QString &path)
         return m_detail;
     QFile f(cacheFile(path, ".hi"));
     if (!f.open(QIODevice::ReadOnly)) {
-        // Outlines cached before detail existed: decode again to get it.
-        if (m_memory.contains(path) || QFile::exists(cacheFile(path))) {
+        // Outlines cached before detail existed: decode once to get it, never loop infinitely.
+        if (!m_detailMigrated.contains(path) && (m_memory.contains(path) || QFile::exists(cacheFile(path)))) {
+            m_detailMigrated.insert(path);
             m_memory.remove(path);
             QFile::remove(cacheFile(path));
             peaks(path);
@@ -208,6 +321,11 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
     if (!pkt || !frame)
         return buckets;
 
+    if (fmt->duration > 0 && fmt->duration != AV_NOPTS_VALUE) {
+        const qint64 est = qBound(qint64(100), qint64((fmt->duration * 100) / AV_TIME_BASE + 16), qint64(4000000));
+        buckets.reserve(qsizetype(est));
+    }
+
     unsigned inBucket = 0;
     float current = 0.0f;
     auto consumeFrame = [&] {
@@ -215,13 +333,22 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
         const int rate = rawRate >= 100 ? rawRate : 48000;
         const int channels = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : ctx->ch_layout.nb_channels;
         const unsigned per = unsigned(qMax(1, rate / 100)); // 10 ms bucket
-        for (int i = 0; i < frame->nb_samples; ++i) {
-            current = qMax(current, sampleMagnitude(frame, i, channels));
-            if (++inBucket >= per) {
+        int pos = 0;
+        while (pos < frame->nb_samples) {
+            if (inBucket >= per) {
                 buckets.append(current);
                 current = 0.0f;
                 inBucket = 0;
             }
+            const int take = qMin(frame->nb_samples - pos, int(per - inBucket));
+            current = qMax(current, slicePeak(frame, pos, pos + take, channels));
+            pos += take;
+            inBucket += unsigned(take);
+        }
+        if (inBucket >= per) {
+            buckets.append(current);
+            current = 0.0f;
+            inBucket = 0;
         }
     };
 
@@ -293,15 +420,18 @@ void Waveform::finish(const QString &path, const QVector<float> &b)
         // Detailed outline: 10 ms buckets folded to kDetailRate per second, same scaling.
         const qsizetype per = qsizetype(100 / kDetailRate);
         QByteArray hi(int((b.size() + per - 1) / per), 0);
+        QVector<float> detailOut(hi.size());
         for (int i = 0; i < hi.size(); ++i) {
             float v = 0;
             for (qsizetype j = qsizetype(i) * per; j < qsizetype(i + 1) * per && j < b.size(); ++j)
                 v = qMax(v, b[j]);
-            hi[i] = char(quint8(std::lround(std::pow(qMin(1.0f, v / top), 0.75f) * 255)));
+            const quint8 q = quint8(std::lround(std::pow(qMin(1.0f, v / top), 0.75f) * 255));
+            hi[i] = char(q);
+            detailOut[i] = q / 255.0f;
         }
         DataFile::write(cacheFile(path, ".hi"), hi);
-        if (m_detailPath == path)
-            m_detailPath.clear();
+        m_detailPath = path;
+        m_detail = std::move(detailOut);
         m_memory.insert(path, new QVector<float>(out));
         emit ready(path);
     }

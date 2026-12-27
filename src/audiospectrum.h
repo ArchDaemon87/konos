@@ -31,14 +31,14 @@ public:
     // audio server connection is held open.
     void setActive(bool active);
     bool isActive() const { return m_active; }
-    // When false (paused), bars glide smoothly to zero without tearing down
-    // the PipeWire/PulseAudio monitor stream.
-    void setPlaying(bool playing) { m_playing = playing; }
+    // When false (paused), corks the monitor stream and lets bars glide smoothly to zero.
+    void setPlaying(bool playing);
     bool isPlaying() const { return m_playing; }
 
     // Advances bar and peak-hold physics by dt seconds (e.g. 1/60 s).
+    // Passing the active mode ("spectrum", "mirror", "wave") skips unused analysis.
     // Returns true while any bar or peak is still visible (> 0).
-    bool step(float dt);
+    bool step(float dt, const QString &mode = {});
 
     const QVector<float> &bars() const { return m_bars; }
     const QVector<float> &peaks() const { return m_peaks; }
@@ -50,6 +50,7 @@ public:
                                        int bandCount = kBandCount);
 
 private:
+    friend class KonosTests;
     void startCapture();
     void stopCapture();
     void pushSamples(const float *samples, int count);
@@ -67,6 +68,13 @@ private:
     mutable QMutex m_ringMutex;
     std::array<float, kFftSize> m_ring{};
     int m_ringPos = 0;
+    std::atomic<quint64> m_ringSeq{0};
+    quint64 m_lastBandSeq = 0;
+    quint64 m_lastWaveSeq = 0;
+    float m_bandElapsed = 0.0f;
+    float m_waveElapsed = 0.0f;
+    std::array<float, kBandCount> m_lastTargets{};
+    std::array<float, kWavePoints> m_lastWaveTarget{};
     QElapsedTimer m_clock;
     std::atomic<qint64> m_lastAudioMs{-1000};
     QTimer m_reconnectTimer;

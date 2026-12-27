@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <atomic>
+#include <memory>
 
 class QThread;
 
@@ -50,6 +51,8 @@ public:
     // pages hold their own albums to it, so the format lives here and nowhere else.
     static QString albumKey(const QString &album, const QString &albumArtist);
 
+    // Loads the saved index from SQLite without starting a filesystem scan.
+    void ensureLoaded();
     // Loads the saved index and checks the music folders for changes (once).
     void ensureScanned();
     void rescan();
@@ -101,7 +104,6 @@ signals:
 
 private:
     MusicIndex();
-    void ensureLoaded();
     void load();
     bool save(const QString &markFlag = {}) const;
     bool persistDelta(const QStringList &removedPaths, const QList<Track> &upsertedTracks) const;
@@ -113,9 +115,9 @@ private:
     QSet<QString> m_excluded;
     QSet<QString> m_pendingDeletes; // paths deleted while a scan is in flight
     QString m_pendingMigrationFlag;
-    bool m_loaded = false, m_scanning = false, m_rescanAgain = false;
+    bool m_loaded = false, m_scanned = false, m_scanning = false, m_rescanAgain = false;
     quint64 m_scanGen = 0;
-    std::atomic<bool> m_cancel{false};
+    std::shared_ptr<std::atomic<bool>> m_cancel;
     QPointer<QThread> m_walker;
     QTimer m_notify, m_save;
 };

@@ -71,7 +71,8 @@ public:
 
 private:
     void paintQueueRow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
-    void paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
+    void paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index,
+                      const QList<QPair<Column, QRectF>> &cols) const;
     QPixmap thumbnail(const QModelIndex &index) const;
 };
 
@@ -142,6 +143,7 @@ protected:
 private:
     void navigate(const Location &target, bool record = true);
     void reload();
+    void reloadOrDefer();
     void rebuildHeader();
     void updateGrid();
     void activate(const QModelIndex &index);

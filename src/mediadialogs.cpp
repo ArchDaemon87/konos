@@ -213,18 +213,21 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     body()->addWidget(m_soundBox);
 
     // Populate PulseAudio / PipeWire sources asynchronously so opening the dialog never blocks.
-    auto *pactl = new QProcess(this);
-    connect(pactl, &QProcess::finished, this, [this, pactl](int code, QProcess::ExitStatus status) {
-        if (code == 0 && status == QProcess::NormalExit) {
-            for (const Device &d : parseSoundInputs(pactl->readAllStandardOutput())) {
+    m_pactl = new QProcess(this);
+    connect(m_pactl, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (m_pactl && code == 0 && status == QProcess::NormalExit) {
+            for (const Device &d : parseSoundInputs(m_pactl->readAllStandardOutput())) {
                 m_cameraSound->addItem(d.name, d.id);
                 m_sound->addItem(d.name, d.id);
             }
         }
-        pactl->deleteLater();
+        if (m_pactl) {
+            m_pactl->deleteLater();
+            m_pactl = nullptr;
+        }
     });
-    connect(pactl, &QProcess::errorOccurred, pactl, &QObject::deleteLater);
-    pactl->start("pactl", {"-f", "json", "list", "sources"});
+    connect(m_pactl, &QProcess::errorOccurred, m_pactl, &QObject::deleteLater);
+    m_pactl->start("pactl", {"-f", "json", "list", "sources"});
 
     m_status = caption(QString());
     body()->addWidget(m_status);
@@ -242,6 +245,17 @@ CaptureDeviceOverlay::CaptureDeviceOverlay(QWidget *window, PlayFn play)
     connect(m_play, &QPushButton::clicked, this, &CaptureDeviceOverlay::go);
     m_kind->setCurrentIndex(m_camera->count() == 0 ? 1 : 0);
     updateKind();
+}
+
+CaptureDeviceOverlay::~CaptureDeviceOverlay()
+{
+    if (m_pactl) {
+        m_pactl->disconnect();
+        if (m_pactl->state() != QProcess::NotRunning) {
+            m_pactl->kill();
+            m_pactl->waitForFinished(300);
+        }
+    }
 }
 
 void CaptureDeviceOverlay::updateKind()
@@ -403,9 +417,9 @@ QStringList ConvertOverlay::ffmpegArgs(const Profile &p, const QString &src, con
                                        bool useVaapi)
 {
     const QUrl url(src);
-    const QString input = (url.isValid() && url.isLocalFile()) ? url.toLocalFile()
-                          : (url.isValid() && url.scheme().size() > 1) ? src
-                                                                       : ("file:" + src);
+    const QString input = (url.isValid() && url.isLocalFile()) ? ("file:" + url.toLocalFile())
+                          : Library::isUrl(src)                ? src
+                                                               : ("file:" + src);
     QStringList args = {"-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats"};
     const bool vaapi = useVaapi && p.video && !p.vaapiCodec.isEmpty();
     if (vaapi)
@@ -439,7 +453,9 @@ QStringList ConvertOverlay::ffmpegArgs(const Profile &p, const QString &src, con
     args << "-c:a" << p.audioCodec;
     if (!p.audioBitrate.isEmpty())
         args << "-b:a" << p.audioBitrate;
-    args << dest;
+    const QString output =
+        (!Library::isUrl(dest) && !QDir::isAbsolutePath(dest) && dest.contains(':')) ? ("file:" + dest) : dest;
+    args << output;
     return args;
 }
 
@@ -493,13 +509,18 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
     body()->addLayout(foot);
 
     connect(m_add, &QPushButton::clicked, this, [this] {
-        addFiles(FileDialogs::openFiles(this, tr("Files to convert"),
-                                        QStandardPaths::writableLocation(QStandardPaths::MoviesLocation), mediaFilter()));
+        const QPointer<ConvertOverlay> self(this);
+        const QStringList picked = FileDialogs::openFiles(
+            this, tr("Files to convert"), QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),
+            mediaFilter());
+        if (self)
+            addFiles(picked);
     });
     connect(m_remove, &QPushButton::clicked, this, [this] { qDeleteAll(m_list->selectedItems()); });
     connect(m_browse, &QPushButton::clicked, this, [this] {
+        const QPointer<ConvertOverlay> self(this);
         const QString dir = FileDialogs::existingDirectory(this, tr("Save converted files in"), m_folder->text());
-        if (!dir.isEmpty())
+        if (self && !dir.isEmpty())
             m_folder->setText(dir);
     });
     connect(m_profile, &QComboBox::currentIndexChanged, this,
@@ -535,6 +556,15 @@ ConvertOverlay::ConvertOverlay(const QStringList &files, QWidget *window)
         m_dest.clear();
         next();
     });
+    connect(&Durations::instance(), &Durations::ready, this, [this](const QString &path) {
+        if (!m_job->isRunning() || m_at < 0 || m_at >= m_list->count())
+            return;
+        if (QListWidgetItem *item = m_list->item(m_at); item && item->data(Qt::UserRole).toString() == path) {
+            const qint64 ms = Durations::instance().duration(path);
+            if (ms > 0)
+                m_job->setDurationMs(ms);
+        }
+    });
     addFiles(files);
 }
 
@@ -545,6 +575,16 @@ ConvertOverlay::~ConvertOverlay()
         if (!m_dest.isEmpty())
             QFile::remove(m_dest);
     }
+}
+
+void ConvertOverlay::dismiss()
+{
+    if (m_job && m_job->isRunning()) {
+        // Esc / backdrop click while converting cancels gracefully instead of silently destroying.
+        m_cancel->click();
+        return;
+    }
+    PanelOverlay::dismiss();
 }
 
 void ConvertOverlay::setEditingEnabled(bool on)
@@ -627,7 +667,7 @@ void ConvertOverlay::next()
     const QStringList primary = ffmpegArgs(p, file, m_dest, maxHeight, hasVaapi);
     const QStringList fallback = hasVaapi ? ffmpegArgs(p, file, m_dest, maxHeight, false) : QStringList();
     const qint64 knownDur = Durations::instance().duration(file);
-    const qint64 durMs = knownDur > 0 ? knownDur : (Library::isUrl(file) ? 0 : Durations::probeDurationMs(file));
+    const qint64 durMs = qMax<qint64>(0, knownDur);
     if (!m_job->start(primary, fallback, durMs)) {
         ++m_failed;
         item->setText(Library::displayName(file) + "  — " + tr("couldn't be opened"));
@@ -726,10 +766,11 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     body()->addLayout(foot);
 
     connect(choose, &QPushButton::clicked, this, [this] {
+        const QPointer<StreamOverlay> self(this);
         const QString f = FileDialogs::openFile(this, tr("File to stream"),
                                                 QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),
                                                 mediaFilter());
-        if (!f.isEmpty()) {
+        if (self && !f.isEmpty()) {
             m_source = f;
             m_method->setCurrentIndex(0); // casting is for what's playing
             updateState();
@@ -741,7 +782,8 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
         updateState();
     });
     connect(copy, &QPushButton::clicked, this, [this] {
-        const QStringList a = addresses(m_port->text().toInt());
+        const int activePort = httpJob()->isRunning() && httpJob()->port() > 0 ? httpJob()->port() : m_port->text().toInt();
+        const QStringList a = addresses(activePort);
         if (!a.isEmpty())
             QApplication::clipboard()->setText(a.first());
     });
@@ -774,8 +816,11 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     m_method->setCurrentIndex(cast || !m_player->renderer().isEmpty() ? 1 : 0);
     if (m_method->currentIndex() == 1)
         discover();
-    if (httpJob()->isRunning())
+    if (httpJob()->isRunning()) {
         m_source = httpJob()->location();
+        if (httpJob()->port() > 0)
+            m_port->setText(QString::number(httpJob()->port()));
+    }
     updateState();
 }
 
@@ -827,7 +872,8 @@ void StreamOverlay::updateState()
         m_stop->setVisible(streaming);
         m_copy->setVisible(streaming);
         if (streaming) {
-            const QStringList a = addresses(m_port->text().toInt());
+            const int activePort = httpJob()->port() > 0 ? httpJob()->port() : m_port->text().toInt();
+            const QStringList a = addresses(activePort);
             m_status->setText(a.isEmpty() ? tr("Streaming, but this computer has no network address.")
                                           : tr("Streaming %1 at:\n%2").arg(Library::displayName(httpJob()->location()),
                                                                            a.join('\n')));
@@ -867,6 +913,7 @@ void StreamOverlay::startHttp()
         m_status->setText(tr("Couldn't start the stream."));
         return;
     }
+    httpJob()->setPort(port);
     updateState();
 }
 
@@ -903,7 +950,8 @@ void StreamOverlay::discover()
     libvlc_event_manager_t *em = libvlc_renderer_discoverer_event_manager(m_discoverer);
     libvlc_event_attach(em, libvlc_RendererDiscovererItemAdded, onRendererAdded, this);
     libvlc_event_attach(em, libvlc_RendererDiscovererItemDeleted, onRendererDeleted, this);
-    libvlc_renderer_discoverer_start(m_discoverer);
+    if (libvlc_renderer_discoverer_start(m_discoverer) != 0)
+        m_status->setText(tr("Finding Chromecasts needs VLC's mDNS plugin (vlc-plugin-mdns)."));
 }
 
 // ---------------------------------------------------------------------------
@@ -977,14 +1025,14 @@ PluginsOverlay::PluginsOverlay(QWidget *window) : PanelOverlay(tr("Plugins"), {9
     m_table->setHeaderLabels({tr("Name"), tr("Capability"), tr("Score")});
     m_table->setRootIsDecorated(false);
     m_table->setUniformRowHeights(true);
-    m_table->setSortingEnabled(true);
+    m_table->setSortingEnabled(false);
     m_table->header()->setStretchLastSection(false);
     m_table->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_table->header()->setSectionResizeMode(1, QHeaderView::Fixed);
     m_table->header()->setSectionResizeMode(2, QHeaderView::Fixed);
     m_table->setColumnWidth(1, 220);
     m_table->setColumnWidth(2, 80);
-    QStringList caps;
+    QSet<QString> capSet;
     for (const VlcVars::Module &m : VlcVars::modules()) {
         auto *item = new QTreeWidgetItem(m_table);
         item->setText(0, m.longName.isEmpty() ? m.name : m.longName);
@@ -992,13 +1040,14 @@ PluginsOverlay::PluginsOverlay(QWidget *window) : PanelOverlay(tr("Plugins"), {9
         item->setData(2, Qt::DisplayRole, m.score); // sorts as a number
         item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
         item->setToolTip(0, QString("%1 (%2)").arg(m.longName, m.object));
-        if (!caps.contains(m.capability))
-            caps << m.capability;
+        capSet.insert(m.capability);
     }
+    QStringList caps = capSet.values();
     caps.sort();
     m_capability->addItem(tr("All capabilities"), QString());
     for (const QString &c : caps)
         m_capability->addItem(c, c);
+    m_table->setSortingEnabled(true);
     m_table->sortByColumn(1, Qt::AscendingOrder);
     body()->addWidget(m_table, 1);
 

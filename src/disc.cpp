@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QObject>
 #include <QStorageInfo>
+#include <QUrl>
 
 namespace Disc {
 
@@ -37,11 +38,42 @@ static bool hasPrefixedKey(const QHash<QString, QString> &props, const QString &
     return false;
 }
 
+static bool hasSubdir(const QDir &root, const QString &name)
+{
+    return root.exists(name) || root.exists(name.toLower());
+}
+
+static QList<Drive> &cachedDrives()
+{
+    static QList<Drive> cache;
+    return cache;
+}
+
+static QElapsedTimer &cachedDrivesAge()
+{
+    static QElapsedTimer age;
+    return age;
+}
+
+static QString decodeDiscPath(const QString &location)
+{
+    const QUrl url(location);
+    if (url.isValid() && !url.scheme().isEmpty() && !url.path().isEmpty())
+        return url.path();
+    const int sep = location.indexOf("://");
+    QString path = sep >= 0 ? location.mid(sep + 3) : location;
+    if (const int hash = path.indexOf('#'); hash >= 0)
+        path.truncate(hash);
+    return path;
+}
+
 QList<Drive> drives()
 {
     QList<Drive> out;
-    const QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
     const QStringList names = QDir("/sys/block").entryList({"sr*"}, QDir::Dirs | QDir::System | QDir::NoDotAndDotDot);
+    if (names.isEmpty())
+        return out;
+    const QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
     for (const QString &name : names) {
         Drive d;
         d.device = "/dev/" + name;
@@ -61,27 +93,30 @@ QList<Drive> drives()
 
         if (props.isEmpty()) {
             // No udev data (e.g. a container): guess from the mounted contents.
-            if (mounted && root.exists("BDMV"))
+            if (mounted && hasSubdir(root, QStringLiteral("BDMV")))
                 d.type = Type::BluRay;
-            else if (mounted && root.exists("VIDEO_TS"))
+            else if (mounted && hasSubdir(root, QStringLiteral("VIDEO_TS")))
                 d.type = Type::Dvd;
             else if (mounted)
                 d.type = Type::Data;
         } else if (props.value("ID_CDROM_MEDIA") != "1") {
             d.type = Type::Empty;
         } else if (hasPrefixedKey(props, "ID_CDROM_MEDIA_BD")) {
-            d.type = !mounted || root.exists("BDMV") ? Type::BluRay : Type::Data;
+            d.type = !mounted || hasSubdir(root, QStringLiteral("BDMV")) ? Type::BluRay : Type::Data;
         } else if (hasPrefixedKey(props, "ID_CDROM_MEDIA_DVD") || hasPrefixedKey(props, "ID_CDROM_MEDIA_HDDVD")) {
-            d.type = !mounted || root.exists("VIDEO_TS") ? Type::Dvd : Type::Data;
+            d.type = !mounted || hasSubdir(root, QStringLiteral("VIDEO_TS")) ? Type::Dvd : Type::Data;
         } else if (d.audioTracks > 0) {
             d.type = Type::AudioCd;
-        } else if (mounted && (root.exists("MPEGAV") || root.exists("MPEG2") || root.exists("VCD") || root.exists("SVCD"))) {
+        } else if (mounted && (hasSubdir(root, QStringLiteral("MPEGAV")) || hasSubdir(root, QStringLiteral("MPEG2")) ||
+                               hasSubdir(root, QStringLiteral("VCD")) || hasSubdir(root, QStringLiteral("SVCD")))) {
             d.type = Type::VideoCd;
         } else {
             d.type = Type::Data;
         }
         out << d;
     }
+    cachedDrives() = out;
+    cachedDrivesAge().start();
     return out;
 }
 
@@ -90,9 +125,14 @@ QStringList Drive::items() const
     switch (type) {
     case Type::Dvd:
         return {"dvd://" + device};
-    case Type::BluRay:
+    case Type::BluRay: {
         // libbluray reads a mounted disc more reliably than the raw device.
-        return {"bluray://" + (mountPoint.isEmpty() ? device : mountPoint)};
+        // Build via fromLocalFile() so QUrl keeps an empty authority (bluray:///path)
+        // while percent-encoding spaces, '#', '?' or '%' for VLC's MRL parser.
+        QUrl url = QUrl::fromLocalFile(mountPoint.isEmpty() ? device : mountPoint);
+        url.setScheme(QStringLiteral("bluray"));
+        return {QString::fromLatin1(url.toEncoded())};
+    }
     case Type::AudioCd: {
         // The cdda module turns a bare cdda:// into a sub-playlist the player
         // can't follow, so queue each track ("#n" becomes :cdda-track=n).
@@ -138,24 +178,19 @@ bool isDiscLocation(const QString &location)
 QString displayName(const QString &location)
 {
     const int sep = location.indexOf("://");
-    const QString scheme = location.left(sep);
-    QString path = location.mid(sep + 3);
+    const QString scheme = sep >= 0 ? location.left(sep) : QString();
+    const QString path = decodeDiscPath(location);
     QString track;
-    if (const int hash = path.indexOf('#'); hash >= 0) {
-        track = path.mid(hash + 1);
-        path.truncate(hash);
-    }
-    if (scheme == "cdda")
+    if (scheme == "cdda") {
+        if (const int hash = location.indexOf('#'); hash >= 0)
+            track = location.mid(hash + 1);
         return track.isEmpty() ? QObject::tr("Audio CD") : QObject::tr("Audio CD — Track %1").arg(track);
-
-    // Views ask for this on every repaint; don't rescan the drives each time.
-    static QList<Drive> cache;
-    static QElapsedTimer age;
-    if (!age.isValid() || age.elapsed() > 10000) {
-        cache = drives();
-        age.start();
     }
-    for (const Drive &d : std::as_const(cache)) {
+
+    // Views ask for this on every repaint; reuse the shared cache refreshed by drives().
+    if (!cachedDrivesAge().isValid() || cachedDrivesAge().elapsed() > 10000)
+        drives();
+    for (const Drive &d : std::as_const(cachedDrives())) {
         if ((d.device == path || (!d.mountPoint.isEmpty() && d.mountPoint == path)) && !d.label.isEmpty())
             return d.label;
     }
@@ -170,9 +205,7 @@ QString copyProtection(const QString &location)
 {
     if (!location.startsWith(QLatin1String("bluray://")))
         return {};
-    QString root = location.mid(int(qstrlen("bluray://")));
-    if (const int hash = root.indexOf('#'); hash >= 0)
-        root.truncate(hash);
+    QString root = decodeDiscPath(location);
     // A drive (/dev/sr0) is looked at where its disc is mounted.
     if (root.startsWith(QLatin1String("/dev/"))) {
         QString mounted;

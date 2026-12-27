@@ -307,24 +307,29 @@ QWidget *overwriteNote(const QString &text)
     h->addWidget(label, 1);
     return w;
 }
-} // namespace
+struct EmbedPlan {
+    QSet<QString> vlcCopies;
+    QSet<QString> folders;
+};
 
-bool confirmOverwrite(QWidget *parent, const QString &title, const QString &what, int songs)
+// Collect GUI-thread-only cache paths before handing off TagLib/image work to a worker thread.
+EmbedPlan collectEmbedPlan(const QStringList &tracks)
 {
-    QMessageBox box(QMessageBox::Warning, title,
-                    (songs == 1 ? QObject::tr("This writes %1 into the song file itself.")
-                                : QObject::tr("This writes %1 into all %2 song files themselves.").arg(what).arg(songs))
-                        .arg(what),
-                    QMessageBox::NoButton, parent);
-    box.setInformativeText(QObject::tr("It replaces what's there now and can't be undone."));
-    QPushButton *go = box.addButton(QObject::tr("Write to Files"), QMessageBox::AcceptRole);
-    box.addButton(QMessageBox::Cancel);
-    box.setDefaultButton(QMessageBox::Cancel);
-    box.exec();
-    return box.clickedButton() == go;
+    EmbedPlan plan;
+    const QString vlcCacheRoot =
+        QDir::cleanPath(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/vlc/art") + "/";
+    for (const QString &path : tracks) {
+        for (const QString &art : {library().meta(path).art,
+                                   musicIndex().track(path) ? musicIndex().track(path)->art : QString()})
+            if (!art.isEmpty() && QDir::cleanPath(art).startsWith(vlcCacheRoot))
+                plan.vlcCopies.insert(art);
+        plan.folders.insert(QFileInfo(path).absolutePath());
+    }
+    return plan;
 }
 
-QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy, bool triggerRescan)
+// Worker-thread safe: zero access to Library, MusicIndex, or Thumbnailer singletons.
+QString embedAlbumArtWorker(const QStringList &tracks, const QByteArray &image, bool folderCopy, const EmbedPlan &plan)
 {
     QImage picture;
     if (!picture.loadFromData(image))
@@ -356,10 +361,7 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
         picture.save(&buffer, "JPEG", 92);
     }
 
-    const QString vlcCacheRoot =
-        QDir::cleanPath(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/vlc/art") + "/";
     QStringList failed;
-    QSet<QString> copies, folders;
     for (const QString &path : tracks) {
         TagLib::FileRef file = openTagLibFile(path, false);
         TagLib::VariantMap cover;
@@ -369,28 +371,48 @@ QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool f
         cover.insert("description", TagLib::String());
         if (file.isNull() || !file.setComplexProperties("PICTURE", {cover}) || !file.save())
             failed << QFileInfo(path).fileName();
-        // What Konos shows is VLC's copy of the cover (in its cache), which
-        // VLC wouldn't read again: replace that too (strictly inside VLC's cache dir).
-        for (const QString &art : {library().meta(path).art,
-                                   musicIndex().track(path) ? musicIndex().track(path)->art : QString()})
-            if (!art.isEmpty() && QDir::cleanPath(art).startsWith(vlcCacheRoot))
-                copies.insert(art);
-        folders.insert(QFileInfo(path).absolutePath());
     }
-    for (const QString &art : copies)
+    for (const QString &art : plan.vlcCopies)
         DataFile::write(art, jpeg);
     if (folderCopy)
-        for (const QString &dir : folders)
+        for (const QString &dir : plan.folders)
             DataFile::write(dir + "/cover.jpg", jpeg); // replaces one there only once it's complete
+    if (failed.isEmpty())
+        return {};
+    return QObject::tr("Couldn't write the cover into %1. Check the files aren't read-only.").arg(failed.join(", "));
+}
+
+void finishEmbedOnGuiThread(const QStringList &tracks, const QSet<QString> &folders, bool triggerRescan)
+{
     for (const QString &p : tracks)
         Thumbnailer::instance().forget(p);
     for (const QString &dir : folders)
         Thumbnailer::instance().forget(dir);
     if (triggerRescan)
         musicIndex().rescan();
-    if (failed.isEmpty())
-        return {};
-    return QObject::tr("Couldn't write the cover into %1. Check the files aren't read-only.").arg(failed.join(", "));
+}
+} // namespace
+
+bool confirmOverwrite(QWidget *parent, const QString &title, const QString &what, int songs)
+{
+    QMessageBox box(QMessageBox::Warning, title,
+                    songs == 1 ? QObject::tr("This writes %1 into the song file itself.").arg(what)
+                               : QObject::tr("This writes %1 into all %2 song files themselves.").arg(what).arg(songs),
+                    QMessageBox::NoButton, parent);
+    box.setInformativeText(QObject::tr("It replaces what's there now and can't be undone."));
+    QPushButton *go = box.addButton(QObject::tr("Write to Files"), QMessageBox::AcceptRole);
+    box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    return box.clickedButton() == go;
+}
+
+QString embedAlbumArt(const QStringList &tracks, const QByteArray &image, bool folderCopy, bool triggerRescan)
+{
+    const EmbedPlan plan = collectEmbedPlan(tracks);
+    const QString err = embedAlbumArtWorker(tracks, image, folderCopy, plan);
+    finishEmbedOnGuiThread(tracks, plan.folders, triggerRescan);
+    return err;
 }
 
 // ---------------------------------------------------------------------------
@@ -492,9 +514,10 @@ ArtistPictureOverlay::ArtistPictureOverlay(const QString &artist, QWidget *windo
             use(item->data(Qt::UserRole).toString());
     });
     connect(fromFile, &QPushButton::clicked, this, [this] {
+        const QPointer<ArtistPictureOverlay> self(this);
         const QString file = FileDialogs::openFile(parentWidget(), tr("Choose a picture of %1").arg(m_artist), QDir::homePath(),
                                                    tr("Images (*.jpg *.jpeg *.png *.webp *.bmp)"));
-        if (!file.isEmpty())
+        if (self && !file.isEmpty())
             use(file);
     });
     QTimer::singleShot(0, this, &ArtistPictureOverlay::search);
@@ -519,14 +542,16 @@ void ArtistPictureOverlay::search()
 
 void ArtistPictureOverlay::use(const QString &urlOrFile)
 {
-    if (urlOrFile.isEmpty())
+    if (m_busy || urlOrFile.isEmpty())
         return;
+    m_busy = true;
     m_use->setEnabled(false);
     m_status->setText(tr("Saving…"));
     QPointer<ArtistPictureOverlay> self(this);
     ArtistImages::instance().choose(m_artist, urlOrFile, [self](const QString &error) {
         if (!self)
             return;
+        self->m_busy = false;
         if (error.isEmpty()) {
             self->dismiss();
             return;
@@ -895,12 +920,30 @@ void AlbumEditorOverlay::save()
                 else
                     props.replace(key, TagLib::StringList(tl(value.trimmed())));
             };
+            // Preserve full ISO dates (e.g. "2021-05-14") and track totals ("3/12") when the
+            // leading year / track number was not changed by the user.
+            auto existingFirst = [&props](const char *key) -> QString {
+                const auto it = props.find(key);
+                return (it != props.end() && !it->second.isEmpty()) ? QString::fromStdString(it->second.front().to8Bit(true)).trimmed()
+                                                                    : QString();
+            };
             put("TITLE", e.title);
             put("ARTIST", e.artist);
-            put("TRACKNUMBER", e.trackNo);
-            for (const SharedField &sf : shared)
-                if (sf.apply)
-                    put(sf.key, sf.value);
+            const QString curTrack = existingFirst("TRACKNUMBER");
+            const QString wantTrack = e.trackNo.trimmed();
+            if (wantTrack.isEmpty() || curTrack.section('/', 0, 0).toInt() != wantTrack.toInt() || wantTrack.contains('/'))
+                put("TRACKNUMBER", wantTrack);
+            for (const SharedField &sf : shared) {
+                if (!sf.apply)
+                    continue;
+                if (qstrcmp(sf.key, "DATE") == 0) {
+                    const QString curDate = existingFirst("DATE");
+                    const QString wantDate = sf.value.trimmed();
+                    if (!wantDate.isEmpty() && curDate.startsWith(wantDate) && curDate.size() > wantDate.size())
+                        continue; // keep full ISO release date when year is unchanged
+                }
+                put(sf.key, sf.value);
+            }
             if (!releaseId.isEmpty())
                 put("MUSICBRAINZ_ALBUMID", releaseId);
             file.setProperties(props);
@@ -930,17 +973,36 @@ void AlbumEditorOverlay::save()
             }
             self->m_status->setText(tr("Downloading the cover…"));
             ArtSources::download(self, "https://coverartarchive.org/release/" + releaseId + "/front",
-                                 [self, finish, tracks](const QByteArray &image, QString error) mutable {
-                if (!self)
+                                 [self, finish, tracks](const QByteArray &image, const QString &error) mutable {
+                if (!self) {
+                    musicIndex().rescan();
                     return;
-                if (error.isEmpty())
-                    error = embedAlbumArt(tracks, image, false, false);
+                }
                 if (!error.isEmpty()) {
+                    musicIndex().rescan(); // tags were already saved to disk
                     self->m_save->setEnabled(true);
                     self->m_status->setText(error);
                     return;
                 }
-                finish();
+                self->m_status->setText(tr("Embedding…"));
+                const EmbedPlan plan = collectEmbedPlan(tracks);
+                QThreadPool::globalInstance()->start([self, finish, tracks, image, plan]() mutable {
+                    const QString embedErr = embedAlbumArtWorker(tracks, image, false, plan);
+                    QMetaObject::invokeMethod(qApp, [self, finish, tracks, folders = plan.folders, embedErr]() mutable {
+                        finishEmbedOnGuiThread(tracks, folders, false);
+                        if (!self) {
+                            musicIndex().rescan();
+                            return;
+                        }
+                        if (!embedErr.isEmpty()) {
+                            musicIndex().rescan();
+                            self->m_save->setEnabled(true);
+                            self->m_status->setText(embedErr);
+                            return;
+                        }
+                        finish();
+                    }, Qt::QueuedConnection);
+                });
             });
         }, Qt::QueuedConnection);
     });
@@ -1019,10 +1081,11 @@ AlbumArtOverlay::AlbumArtOverlay(const QStringList &tracks, QWidget *window)
     });
     connect(cancel, &QPushButton::clicked, this, &AlbumArtOverlay::close);
     connect(fromFile, &QPushButton::clicked, this, [this] {
+        const QPointer<AlbumArtOverlay> self(this);
         const QString file = FileDialogs::openFile(parentWidget(), tr("Choose a cover for %1").arg(m_album),
                                                    QFileInfo(m_tracks.value(0)).absolutePath(),
                                                    tr("Images (*.jpg *.jpeg *.png *.webp *.bmp)"));
-        if (!file.isEmpty())
+        if (self && !file.isEmpty())
             apply(file);
     });
     if (!m_query->text().isEmpty())
@@ -1048,30 +1111,46 @@ void AlbumArtOverlay::search()
 
 void AlbumArtOverlay::apply(const QString &urlOrFile)
 {
-    if (urlOrFile.isEmpty() || !confirmOverwrite(window(), tr("Download Album Art"), tr("this cover"), int(m_tracks.size())))
+    if (m_busy || urlOrFile.isEmpty() ||
+        !confirmOverwrite(window(), tr("Download Album Art"), tr("this cover"), int(m_tracks.size())))
         return;
+    m_busy = true;
     m_use->setEnabled(false);
     QPointer<AlbumArtOverlay> self(this);
     auto embed = [self](const QByteArray &image) {
         if (!self)
             return;
-        const QString error = embedAlbumArt(self->m_tracks, image, self->m_folderCopy->isChecked());
-        if (error.isEmpty()) {
-            self->dismiss();
-            return;
-        }
-        self->m_status->setText(error);
-        self->m_use->setEnabled(self->m_results->currentItem());
+        const QStringList tracks = self->m_tracks;
+        const bool folderCopy = self->m_folderCopy->isChecked();
+        const EmbedPlan plan = collectEmbedPlan(tracks);
+        // Run image scale/JPEG encode + TagLib file rewrites off the GUI thread.
+        QThreadPool::globalInstance()->start([self, tracks, image, folderCopy, plan] {
+            const QString error = embedAlbumArtWorker(tracks, image, folderCopy, plan);
+            QMetaObject::invokeMethod(qApp, [self, tracks, folders = plan.folders, error] {
+                finishEmbedOnGuiThread(tracks, folders, true);
+                if (!self)
+                    return;
+                self->m_busy = false;
+                if (error.isEmpty()) {
+                    self->dismiss();
+                    return;
+                }
+                self->m_status->setText(error);
+                self->m_use->setEnabled(self->m_results->currentItem());
+            }, Qt::QueuedConnection);
+        });
     };
     if (!isLink(urlOrFile)) {
         QFile f(urlOrFile);
-        if (!f.open(QIODevice::ReadOnly)) {
+        constexpr qint64 kMaxArt = 16 << 20;
+        if (!f.open(QIODevice::ReadOnly) || f.size() > kMaxArt) {
+            m_busy = false;
             m_status->setText(tr("Couldn't read %1.").arg(QFileInfo(urlOrFile).fileName()));
             m_use->setEnabled(m_results->currentItem());
             return;
         }
         m_status->setText(tr("Embedding…"));
-        embed(f.readAll());
+        embed(f.read(kMaxArt));
         return;
     }
     m_status->setText(tr("Downloading the cover…"));
@@ -1079,6 +1158,7 @@ void AlbumArtOverlay::apply(const QString &urlOrFile)
         if (!self)
             return;
         if (!error.isEmpty()) {
+            self->m_busy = false;
             self->m_status->setText(error);
             self->m_use->setEnabled(self->m_results->currentItem());
             return;

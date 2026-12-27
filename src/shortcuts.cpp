@@ -251,7 +251,7 @@ protected:
             QWidget::keyPressEvent(e);
             return;
         }
-        const int key = e->key();
+        int key = e->key();
         if (key == Qt::Key_Control || key == Qt::Key_Shift || key == Qt::Key_Alt || key == Qt::Key_Meta ||
             key == Qt::Key_AltGr || key == Qt::Key_Super_L || key == Qt::Key_Super_R || key == Qt::Key_unknown)
             return; // wait for the real key
@@ -263,9 +263,17 @@ protected:
             emit captured({});
             return;
         }
-        // Shift+S stays "Shift+S" (not "Shift+s" or "S" alone).
+        // Normalize Shift+Backtab -> Shift+Tab and drop Shift on already-shifted
+        // punctuation (e.g. '?' on US keyboards) so it matches QKeySequence("?").
         Qt::KeyboardModifiers mods = e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier |
                                                        Qt::MetaModifier);
+        if (key == Qt::Key_Backtab)
+            key = Qt::Key_Tab;
+        const bool isLetter = key >= Qt::Key_A && key <= Qt::Key_Z;
+        const bool isDigit = key >= Qt::Key_0 && key <= Qt::Key_9;
+        if ((mods & Qt::ShiftModifier) && !isLetter && !isDigit && !e->text().isEmpty() && key >= Qt::Key_Exclam &&
+            key <= Qt::Key_AsciiTilde)
+            mods &= ~Qt::ShiftModifier;
         emit captured(QKeySequence(QKeyCombination(mods, Qt::Key(key))));
     }
     void paintEvent(QPaintEvent *) override

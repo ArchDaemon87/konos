@@ -295,26 +295,39 @@ SettingsOverlay::SettingsOverlay(Player *player, QWidget *parent)
     right->addWidget(m_stack, 1);
     h->addLayout(right, 1);
 
-    const QList<QWidget *(SettingsOverlay::*)()> builders = {
+    // Lazy page slots: each page is built on first visit (or on first search query)
+    // so opening Settings doesn't build all 13 pages or scan system fonts up front.
+    for (int i = 0; i < defs.size(); ++i) {
+        m_keywords << QStringList{defs[i].label, defs[i].title};
+        m_pageBuilt << false;
+        m_stack->addWidget(new QWidget);
+    }
+    connect(m_search, &QLineEdit::textChanged, this, &SettingsOverlay::filter);
+    setPage(General);
+}
+
+void SettingsOverlay::ensurePage(int page)
+{
+    if (page < 0 || page >= m_pageBuilt.size() || m_pageBuilt[page])
+        return;
+    m_pageBuilt[page] = true;
+    static const QList<QWidget *(SettingsOverlay::*)()> builders = {
         &SettingsOverlay::pageGeneral,  &SettingsOverlay::pageInterface,  &SettingsOverlay::pagePrivacy,
         &SettingsOverlay::pageControls, &SettingsOverlay::pagePlayback,   &SettingsOverlay::pageVideo,
         &SettingsOverlay::pageAudio,    &SettingsOverlay::pageSubtitles,  &SettingsOverlay::pageLibrary,
         &SettingsOverlay::pageNetwork,  &SettingsOverlay::pagePerformance, &SettingsOverlay::pageRecording,
         &SettingsOverlay::pageExtensions,
     };
-    for (int i = 0; i < builders.size(); ++i) {
-        QWidget *content = (this->*builders[i])();
-        // Collect row labels for search.
-        QStringList words = {defs[i].label, defs[i].title};
-        for (QWidget *row : content->findChildren<QWidget *>("SettingRow"))
-            words << row->property("searchText").toString();
-        for (QLabel *l : content->findChildren<QLabel *>())
-            words << l->text();
-        m_keywords << words;
-        m_stack->addWidget(wrap(content));
-    }
-    connect(m_search, &QLineEdit::textChanged, this, &SettingsOverlay::filter);
-    setPage(General);
+    QWidget *content = (this->*builders[page])();
+    QStringList &words = m_keywords[page];
+    for (QWidget *row : content->findChildren<QWidget *>("SettingRow"))
+        words << row->property("searchText").toString();
+    for (QLabel *l : content->findChildren<QLabel *>())
+        words << l->text();
+    QWidget *placeholder = m_stack->widget(page);
+    m_stack->insertWidget(page, wrap(content));
+    m_stack->removeWidget(placeholder);
+    delete placeholder;
 }
 
 QWidget *SettingsOverlay::wrap(QWidget *content)
@@ -340,6 +353,7 @@ void SettingsOverlay::open(Page page)
 
 void SettingsOverlay::setPage(int page)
 {
+    ensurePage(page);
     if (page == Library)
         musicIndex().ensureScanned();
     if (page == Extensions && !m_extensionsLoaded) {
@@ -374,6 +388,10 @@ void SettingsOverlay::setPage(int page)
 void SettingsOverlay::filter(const QString &text)
 {
     const QString t = text.trimmed();
+    if (!t.isEmpty()) {
+        for (int i = 0; i < m_pageBuilt.size(); ++i)
+            ensurePage(i);
+    }
     int first = -1;
     for (int i = 0; i < m_nav.size(); ++i) {
         bool match = t.isEmpty();
@@ -889,10 +907,31 @@ QWidget *SettingsOverlay::pageSubtitles()
 
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Appearance")));
-    auto *font = new Dropdown;
-    font->setFixedWidth(330);
-    font->addItems(QFontDatabase::families());
-    font->setCurrentText(fx().data().subFont);
+    // Populate QFontDatabase::families() lazily on first popup so opening
+    // Subtitles settings doesn't trigger a 50-300 ms fontconfig scan.
+    class LazyFontDropdown : public Dropdown {
+    public:
+        explicit LazyFontDropdown(const QString &initial) {
+            setFixedWidth(330);
+            if (!initial.isEmpty())
+                addItem(initial);
+        }
+        void showPopup() override {
+            if (!m_loaded) {
+                m_loaded = true;
+                const QString cur = currentText();
+                const QSignalBlocker b(this);
+                clear();
+                addItems(QFontDatabase::families());
+                if (!cur.isEmpty())
+                    setCurrentText(cur);
+            }
+            Dropdown::showPopup();
+        }
+    private:
+        bool m_loaded = false;
+    };
+    auto *font = new LazyFontDropdown(fx().data().subFont);
     connect(font, &QComboBox::currentTextChanged, this, [](const QString &f) {
         fx().d().subFont = f;
         fx().commit(Effects::SubtitleStyle);
@@ -907,6 +946,7 @@ QWidget *SettingsOverlay::pageSubtitles()
     size->setCurrentIndex(qMax(0, size->findData(fx().data().subSize)));
     connect(size, &QComboBox::currentIndexChanged, this, [size](int i) {
         fx().d().subSize = size->itemData(i).toInt();
+        fx().d().subSizePixels = 0; // relative preset overrides any exact pixel size
         fx().commit(Effects::SubtitleStyle);
     });
     v->addWidget(settingRow(tr("Text size"), size));

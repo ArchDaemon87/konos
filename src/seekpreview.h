@@ -37,6 +37,7 @@ private:
     Worker *m_worker = nullptr;
     QString m_cacheFor;
     QSize m_cacheSize;
+    qint64 m_wantedKey = -1;
     QCache<qint64, QImage> m_cache{12 * 1024}; // KB (~12 MB LRU, ~120+ preview frames)
     QTimer m_idle;
 };

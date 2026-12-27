@@ -147,6 +147,7 @@ QJsonArray byLikes(QJsonArray pictures)
 QNetworkRequest discogsRequest(const QUrl &url)
 {
     QNetworkRequest req = request(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     req.setRawHeader("Authorization", "Discogs token=" + discogsToken().toUtf8());
     return req;
 }
@@ -167,9 +168,13 @@ void deezerArtists(QObject *context, const QString &query, Done done)
             if (thumb.isEmpty() || thumb.contains("/artist//")) // Deezer's blank placeholder
                 continue;
             const int fans = o.value("nb_fan").toInt();
+            QString full = o.value("picture_xl").toString();
+            if (full.isEmpty())
+                full = o.value("picture_big").toString();
+            if (full.isEmpty())
+                full = thumb;
             out << Result{Deezer, o.value("name").toString(),
-                          fans > 0 ? QObject::tr("%1 fans").arg(QLocale().toString(fans)) : QString(), thumb,
-                          o.value("picture_xl").toString()};
+                          fans > 0 ? QObject::tr("%1 fans").arg(QLocale().toString(fans)) : QString(), thumb, full};
         }
         done(out, error);
     });
@@ -270,8 +275,13 @@ void deezerAlbums(QObject *context, const QString &query, const QString &album, 
             const QString thumb = o.value("cover_medium").toString();
             if (thumb.isEmpty() || thumb.contains("/cover//"))
                 continue;
+            QString full = o.value("cover_xl").toString();
+            if (full.isEmpty())
+                full = o.value("cover_big").toString();
+            if (full.isEmpty())
+                full = thumb;
             out << Result{Deezer, o.value("title").toString(), o.value("artist").toObject().value("name").toString(),
-                          thumb, o.value("cover_xl").toString()};
+                          thumb, full};
         }
         done(out, error);
     });
@@ -597,9 +607,11 @@ void musicBrainz(QObject *context, const QString &path, const QList<QPair<QStrin
     }();
     static qint64 nextRequest = 0;
     const qint64 now = clock.elapsed();
-    // When it's busy (503, its rate limit), wait longer and ask again.
-    const qint64 wait = qMax<qint64>(0, nextRequest - now) + attempt * 1500;
-    nextRequest = qMax(now, nextRequest) + 1100;
+    // When it's busy (503, its rate limit), wait longer and ask again, advancing
+    // nextRequest past the scheduled fire time so subsequent calls stay >= 1.1s apart.
+    const qint64 fireAt = qMax(now, nextRequest) + qint64(attempt) * 1500;
+    const qint64 wait = fireAt - now;
+    nextRequest = fireAt + 1100;
     QPointer<QObject> self(context);
     QTimer::singleShot(int(wait), context, [self, path, query, done, attempt] {
         if (!self)

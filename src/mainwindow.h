@@ -96,6 +96,9 @@ private:
     void toggleRecording();
     void setSleepTimer(int minutes);
     void showError(const QString &message);
+    void showNotice(const QString &message, const QString &action = {}, std::function<void()> cb = {}, int ms = 2200);
+    void updatePanelWidths();
+    void restoreResizeCursor();
     void updateScreensaverInhibit();
 
     QMenu *buildMainMenu();    // the title bar menu
@@ -151,6 +154,8 @@ private:
     QByteArray m_pipRestore;
     bool m_pipWasMaximized = false;
     bool m_pipWasFloating = false;
+    bool m_cursorOverridden = false;
+    Qt::CursorShape m_cursorShape = Qt::ArrowCursor;
     QTimer m_awayTimer;
     bool m_nearTop = false, m_nearBottom = false;
 

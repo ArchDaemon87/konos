@@ -25,12 +25,26 @@ QString decodeText(const QByteArray &data)
 QString cleanLine(QString t)
 {
     if (t.contains('{')) {
+        // Remove ASS vector drawing blocks ({\p1}...{\p0}) before general override tags.
+        static const QRegularExpression assDraw(
+            R"(\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|$))",
+            QRegularExpression::DotMatchesEverythingOption);
+        t.replace(assDraw, QString());
         static const QRegularExpression assTags(R"(\{[^}]*\})");
         t.replace(assTags, QString());
     }
     if (t.contains('<')) {
         static const QRegularExpression htmlTags(R"(<[^>]*>)");
         t.replace(htmlTags, QString());
+    }
+    if (t.contains('&')) {
+        t.replace(QLatin1String("&nbsp;"), QLatin1String(" "));
+        t.replace(QLatin1String("&lt;"), QLatin1String("<"));
+        t.replace(QLatin1String("&gt;"), QLatin1String(">"));
+        t.replace(QLatin1String("&quot;"), QLatin1String("\""));
+        t.replace(QLatin1String("&#39;"), QLatin1String("'"));
+        t.replace(QLatin1String("&apos;"), QLatin1String("'"));
+        t.replace(QLatin1String("&amp;"), QLatin1String("&"));
     }
     t.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ");
     t.replace('\n', ' ');
@@ -48,7 +62,9 @@ bool isAssScript(const QString &text)
 
 QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
 {
-    const QString text = decodeText(data);
+    QString text = decodeText(data);
+    text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+    text.replace(QChar('\r'), QChar('\n'));
     QList<SubtitleCue> out;
 
     if (isAssScript(text)) {
@@ -126,14 +142,30 @@ QList<SubtitleCue> parseSubtitleCues(const QByteArray &data)
             return secs * 1000 + frac.toInt();
         };
         const QStringList lines = text.split('\n');
+        auto isDigitsOnly = [](const QString &s) {
+            if (s.isEmpty())
+                return false;
+            for (const QChar ch : s)
+                if (!ch.isDigit())
+                    return false;
+            return true;
+        };
         for (int i = 0; i < lines.size(); ++i) {
             const auto m = cue.match(lines[i]);
             if (!m.hasMatch())
                 continue;
             QStringList body;
             int j = i + 1;
-            for (; j < lines.size() && !lines[j].trimmed().isEmpty(); ++j)
-                body << lines[j].trimmed();
+            for (; j < lines.size(); ++j) {
+                const QString trimmed = lines[j].trimmed();
+                if (trimmed.isEmpty() || cue.match(trimmed).hasMatch())
+                    break;
+                // Stop before a cue number immediately followed by a new timestamp line
+                // when an SRT file omits the blank separator line.
+                if (isDigitsOnly(trimmed) && j + 1 < lines.size() && cue.match(lines[j + 1]).hasMatch())
+                    break;
+                body << trimmed;
+            }
             const QString t = cleanLine(body.join(' '));
             const qint64 a = ms(m.captured(1)), b = ms(m.captured(2));
             if (!t.isEmpty() && b > a)

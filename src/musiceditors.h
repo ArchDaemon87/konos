@@ -51,6 +51,7 @@ private:
     QLabel *m_status;
     QPushButton *m_use;
     int m_generation = 0;
+    bool m_busy = false;
 };
 
 // Writing to an album's files can't be undone: asks first, naming what gets
@@ -114,4 +115,5 @@ private:
     QLabel *m_status;
     QPushButton *m_use;
     int m_generation = 0;
+    bool m_busy = false;
 };

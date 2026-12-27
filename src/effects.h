@@ -83,6 +83,8 @@ public:
     // Call after editing d() so the player picks up the change. live = false:
     // just save and refresh the UI (the next item opened picks it up).
     void commit(Group group, bool live = true);
+    void notifyChanged(Group group, bool live = true);
+    void flush();
     void resetGroup(Group group);
     void load();
     void save() const;

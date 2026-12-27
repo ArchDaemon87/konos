@@ -201,6 +201,11 @@ void LibraryView::openAlbumPanel(const QString &albumPath)
     m_albumPanel = panel;
     m_albumWidth = gridColumns() * m_delegate->tileSize.width(); // what updateGrid() compares
     const QModelIndex at = m_proxy->mapFromSource(spacer->index());
+    if (!at.isValid()) {
+        // Search filter hid the spacer row: avoid leaking unparented host.
+        closeAlbumPanel();
+        return;
+    }
     m_view->setIndexWidget(at, host);
     m_view->doItemsLayout();
     QMetaObject::invokeMethod(this, [this] {
@@ -423,22 +428,7 @@ void LibraryView::openPin(const Library::Pin &pin)
         navigate({Section::Playlists, {}, pin.target});
     } else if (pin.kind == "music") {
         QString view, group, album;
-        if (pin.target.contains(QLatin1Char('\x1f'))) {
-            const QStringList parts = pin.target.split(QLatin1Char('\x1f'));
-            view = parts.value(0);
-            group = parts.value(1);
-            album = parts.value(2);
-        } else {
-            // Legacy '\n'-delimited pins: recover albumKey ("album\nalbumArtist") where possible.
-            const QStringList parts = pin.target.split(QLatin1Char('\n'));
-            view = parts.value(0);
-            if (view == "albums" && parts.size() >= 3) {
-                group = parts.value(1) + '\n' + parts.value(2);
-            } else {
-                group = parts.value(1);
-                album = parts.size() > 3 ? parts.mid(2).join(QLatin1Char('\n')) : parts.value(2);
-            }
-        }
+        Library::parseMusicPinTarget(pin.target, &view, &group, &album);
         navigate({Section::Music, {}, {}, view, group.isEmpty() && album.isEmpty() ? QString() : "g:" + group,
                   album.isEmpty() ? QString() : "a:" + album});
     } else if (pin.kind == "channels") {
@@ -787,13 +777,31 @@ void LibraryView::showContextMenu(const QPoint &pos)
             menu.addAction(theme().icon("trash", accent), tr("Remove %1 from playlist").arg(sel.size()), this,
                            [pl = m_loc.playlist, orders] { library().removeFromPlaylist(pl, orders); });
         addEditMenu(menu, sel); // albums or artists: edit them all at once
-        QStringList removableAudio = localAudioFiles(files);
+        QStringList folderPaths;
         if (m_loc.section == Section::Music) {
             for (const QModelIndex &i : sel)
                 if (EntryKind(i.data(KindRole).toInt()) == EntryKind::Folder)
-                    removableAudio << audioFilesInFolderRecursive(i.data(PathRole).toString());
+                    folderPaths << i.data(PathRole).toString();
         }
-        addLibraryRemovalActions(menu, removableAudio, QString());
+        const QStringList directAudio = localAudioFiles(files);
+        if (!directAudio.isEmpty() || !folderPaths.isEmpty()) {
+            menu.addSeparator();
+            menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                           [this, directAudio, folderPaths] {
+                               QStringList all = directAudio;
+                               for (const QString &fp : folderPaths)
+                                   all << audioFilesInFolderRecursive(fp);
+                               removeFromLibrary(all, QString());
+                           });
+            QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                                          [this, directAudio, folderPaths] {
+                                              QStringList all = directAudio;
+                                              for (const QString &fp : folderPaths)
+                                                  all << audioFilesInFolderRecursive(fp);
+                                              deletePermanently(all, QString(), false, false);
+                                          });
+            del->setProperty("destructive", true);
+        }
         menu.exec(menuAt);
         return;
     }
@@ -924,8 +932,19 @@ void LibraryView::showContextMenu(const QPoint &pos)
         menu.addAction(theme().icon("info", accent), tr("Info…"), this, [this, path] { emit infoRequested(path); });
         menu.addAction(theme().icon("external", accent), tr("Open in file manager"), this,
                        [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
-        if (m_loc.section == Section::Music)
-            addLibraryRemovalActions(menu, audioFilesInFolderRecursive(path), index.data(Qt::DisplayRole).toString());
+        if (m_loc.section == Section::Music) {
+            const QString folderLabel = index.data(Qt::DisplayRole).toString();
+            menu.addSeparator();
+            menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                           [this, path, folderLabel] {
+                               removeFromLibrary(audioFilesInFolderRecursive(path), folderLabel);
+                           });
+            QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                                          [this, path, folderLabel] {
+                                              deletePermanently(audioFilesInFolderRecursive(path), folderLabel, false, false);
+                                          });
+            del->setProperty("destructive", true);
+        }
         menu.exec(menuAt);
         return;
     }

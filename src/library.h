@@ -104,6 +104,8 @@ public:
         int section = 0; // folders: Section (Videos or Music)
         bool operator==(const Pin &o) const { return kind == o.kind && target == o.target; }
     };
+    // Parses a music Pin::target (handles both '\x1f' and legacy '\n' delimiters).
+    static void parseMusicPinTarget(const QString &target, QString *view, QString *group, QString *album);
     QList<Pin> pins() const { return m_pins; }
     bool isPinned(const QString &kind, const QString &target) const;
     void pin(const Pin &pin);
@@ -178,6 +180,7 @@ private:
     bool m_positionsReset = false;
     bool m_metaReset = false;
     bool m_foldersReset = false;
+    quint64 m_pruneGen = 0;
     QTimer m_saveTimer;
 };
 
@@ -210,16 +213,21 @@ signals:
 
 private:
     Thumbnailer();
-    QString cacheFile(const QString &path) const;
+    void pumpLoads();
     void pump();
-    void loaded(const QString &path, const QImage &image, int result);
+    void loaded(const QString &path, const QString &source, const QImage &image, int result, bool forceRefresh);
     void insert(const QString &path, const QPixmap &pm);
 
+    QString m_cacheDir;
     QCache<QString, QPixmap> m_memory;
+    QHash<QString, QString> m_alias; // track/folder path -> canonical art source key in m_memory
+    QSet<QString> m_skipDiskCache;   // paths forgotten since last read: delete stale disk thumb on worker
+    QQueue<QString> m_loadQueue;
+    int m_loadRunning = 0;
     QQueue<QString> m_queue;
     QSet<QString> m_pending;
     QSet<QString> m_failed;
-    QSet<QString> m_loading; // being read on a worker thread
+    QSet<QString> m_loading; // queued or being read on a worker thread
     std::atomic<quint64> m_epoch{0}; // bumped by clearCache(): older loads are dropped
     QHash<QString, quint64> m_pathEpoch; // per-path epoch bumped by forget(path)
     int m_running = 0;

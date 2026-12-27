@@ -20,7 +20,7 @@ public:
     sqlite3 *raw() const { return m_db; }
 
     bool exec(const char *sql);
-    QString flag(const QString &key) const;
+    QString flag(const QString &key, bool *ok = nullptr) const;
     bool setFlag(const QString &key, const QString &value);
 
     // RAII transaction: automatically rolls back if destroyed without commit().
@@ -55,6 +55,8 @@ public:
         bool stepRow();
         // Executes a non-query statement (expects SQLITE_DONE).
         bool stepDone();
+        // False if prepare failed or the last step returned an error.
+        bool ok() const { return m_ok; }
 
         QString text(int col) const;
         int integer(int col) const;
@@ -62,6 +64,7 @@ public:
 
     private:
         sqlite3_stmt *m_stmt = nullptr;
+        bool m_ok = true;
     };
 
 private:

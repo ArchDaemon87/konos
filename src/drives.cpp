@@ -7,6 +7,8 @@
 #include <QSet>
 #include <QStorageInfo>
 #include <algorithm>
+#include <pwd.h>
+#include <unistd.h>
 
 namespace Drives {
 
@@ -53,6 +55,8 @@ bool isUserMountedDrive(const QString &rootPath, const QByteArray &device, const
 bool isVideoDiscMount(const QString &rootPath, const QByteArray &device,
                       const QList<Disc::Drive> &videoDiscs)
 {
+    if (videoDiscs.isEmpty())
+        return false;
     const QString dev = QString::fromUtf8(device);
     const QString canonRoot = QFileInfo(rootPath).canonicalFilePath();
     const QString normRoot = canonRoot.isEmpty() ? rootPath : canonRoot;
@@ -123,8 +127,18 @@ QList<Disc::Drive> insertedVideoDiscs()
 
 DriveMonitor &DriveMonitor::instance()
 {
-    static DriveMonitor m;
-    return m;
+    // Heap-allocated so QFileSystemWatcher/QSocketNotifier aren't torn down after ~QApplication().
+    static DriveMonitor *m = new DriveMonitor;
+    return *m;
+}
+
+DriveMonitor::~DriveMonitor()
+{
+    if (m_mountNotifier) {
+        m_mountNotifier->setEnabled(false);
+        delete m_mountNotifier;
+        m_mountNotifier = nullptr;
+    }
 }
 
 DriveMonitor::DriveMonitor()
@@ -138,6 +152,14 @@ DriveMonitor::DriveMonitor()
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &DriveMonitor::scheduleRefresh);
     armMountWatches();
 
+    // Watch /proc/self/mountinfo via POLLPRI/POLLERR (QSocketNotifier::Exception)
+    // so manual/fstab/NFS/CIFS mounts onto existing directories are noticed too.
+    m_mountinfo.setFileName(QStringLiteral("/proc/self/mountinfo"));
+    if (m_mountinfo.open(QIODevice::ReadOnly)) {
+        m_mountNotifier = new QSocketNotifier(m_mountinfo.handle(), QSocketNotifier::Exception, this);
+        connect(m_mountNotifier, &QSocketNotifier::activated, this, &DriveMonitor::scheduleRefresh);
+    }
+
     // UDisks2 announces mount, unmount, and optical disc insert/eject events on
     // the system bus, so the sidebar reacts immediately without polling.
     QDBusConnection bus = QDBusConnection::systemBus();
@@ -147,7 +169,24 @@ DriveMonitor::DriveMonitor()
         bus.connect("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager",
                     "InterfacesRemoved", this, SLOT(scheduleRefresh()));
         bus.connect("org.freedesktop.UDisks2", QString(), "org.freedesktop.DBus.Properties", "PropertiesChanged", this,
-                    SLOT(scheduleRefresh()));
+                    SLOT(onPropertiesChanged(QString, QVariantMap, QStringList)));
+    }
+}
+
+void DriveMonitor::onPropertiesChanged(const QString &iface, const QVariantMap &changed, const QStringList &invalidated)
+{
+    // Ignore unrelated UDisks2 SMART temperature/health or Job updates.
+    auto touches = [&](const char *prop) {
+        const QString k = QLatin1String(prop);
+        return changed.contains(k) || invalidated.contains(k);
+    };
+    if (iface == QLatin1String("org.freedesktop.UDisks2.Filesystem")) {
+        if (touches("MountPoints"))
+            scheduleRefresh();
+    } else if (iface == QLatin1String("org.freedesktop.UDisks2.Drive")) {
+        if (touches("MediaAvailable") || touches("Optical") || touches("OpticalNumTracks") ||
+            touches("OpticalNumAudioTracks") || touches("OpticalNumDataTracks"))
+            scheduleRefresh();
     }
 }
 
@@ -158,7 +197,13 @@ void DriveMonitor::scheduleRefresh()
 
 void DriveMonitor::armMountWatches()
 {
-    const QString user = qEnvironmentVariable("USER");
+    QString user = qEnvironmentVariable("USER");
+    if (user.isEmpty())
+        user = qEnvironmentVariable("LOGNAME");
+    if (user.isEmpty()) {
+        if (const passwd *pw = getpwuid(getuid()); pw && pw->pw_name)
+            user = QString::fromLocal8Bit(pw->pw_name);
+    }
     QStringList dirs{"/mnt", "/media", "/run/media"};
     if (!user.isEmpty())
         dirs << ("/run/media/" + user) << ("/media/" + user);

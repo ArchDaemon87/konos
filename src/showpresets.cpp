@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QLocale>
 #include <QMessageBox>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -298,8 +299,10 @@ QString ShowPresets::attachedFile(const QString &location, bool subtitles) const
     const QString folder = folderOf(location);
     if (folder.isEmpty() || !m_folderTracks.contains(folder))
         return {};
+    const QUrl u(location);
+    const QString path = u.isLocalFile() ? u.toLocalFile() : location;
     const FolderTracks &t = m_folderTracks[folder];
-    const QString file = (subtitles ? t.subFiles : t.audioFiles).value(QFileInfo(location).fileName());
+    const QString file = (subtitles ? t.subFiles : t.audioFiles).value(QFileInfo(path).fileName());
     return QFileInfo::exists(file) ? file : QString();
 }
 
@@ -396,25 +399,35 @@ PresetPicker::PresetPicker(QWidget *parent) : Dropdown(parent)
     connect(this, &QComboBox::activated, this, [this](int i) {
         if (m_rebuilding)
             return;
+        const QPointer<PresetPicker> self(this);
         ShowPresets &sp = ShowPresets::instance();
         const QString data = itemData(i).toString();
+        bool changed = false;
         if (data == "::new") {
             bool ok = false;
             const QString name = QInputDialog::getText(window(), tr("Save Preset"),
                                                        tr("Name (for example, the show's title):"),
                                                        QLineEdit::Normal, QString(), &ok);
-            if (ok && !name.trimmed().isEmpty())
+            if (ok && !name.trimmed().isEmpty()) {
                 sp.saveAs(name);
+                changed = true;
+            }
         } else if (data == "::update") {
             sp.update();
+            changed = true;
         } else if (data == "::delete") {
             if (QMessageBox::question(window(), tr("Delete Preset"), tr("Delete the preset “%1”?").arg(sp.active())) ==
-                QMessageBox::Yes)
+                QMessageBox::Yes) {
                 sp.remove(sp.active());
+                changed = true;
+            }
         } else {
             sp.choose(data);
+            changed = true;
         }
-        rebuild();
+        // Only rebuild manually when cancelled (no ShowPresets::changed emitted).
+        if (self && !changed)
+            rebuild();
     });
 }
 

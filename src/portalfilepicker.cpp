@@ -202,11 +202,12 @@ void PortalFilePicker::pick(const Request &request, Callback callback)
     QDBusMessage msg = QDBusMessage::createMethodCall(kPortalService, kPortalPath, kFileChooserInterface, method);
     msg << QString() << request.title << options;
 
+    const quint64 callId = m_counter;
     QDBusPendingCall call = m_bus.asyncCall(msg, 15000);
     auto *watcher = new QDBusPendingCallWatcher(call, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, callId] {
         watcher->deleteLater();
-        if (!m_active)
+        if (!m_active || callId != m_counter)
             return;
         QDBusPendingReply<QDBusObjectPath> reply = *watcher;
         if (reply.isError()) {

@@ -86,7 +86,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
                                   if (m_queue.isEmpty())
                                       return false;
                                   return m_index + 1 < m_queue.size() ||
-                                         prefs().integer("playback/repeat") == 2 || m_player->isDisc();
+                                         prefs().integer("playback/repeat") == 2 ||
+                                         (prefs().flag("playback/shuffle") && m_queue.size() > 1) || m_player->isDisc();
                               },
                               [this] { return !m_queue.isEmpty(); }, this);
     connect(m_mpris, &MprisServer::nextRequested, this, [this] { next(true); });
@@ -146,7 +147,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         m_sleepMinutes = 0;
         if (m_quick)
             m_quick->setSleepMinutes(0);
-        m_toast->show(tr("Sleep timer: playback paused"));
+        showNotice(tr("Sleep timer: playback paused"));
     });
 
     // Engine-wide options need a fresh libVLC instance.
@@ -185,6 +186,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     });
     m_player->setVisualizer(prefs().string("audio/visualizer"));
     ShowPresets::instance().setPlayer(m_player);
+    connect(&Profiles::instance(), &Profiles::changed, this, [this] {
+        // Discard cached SettingsOverlay when hidden so reopening reflects the new profile.
+        if (m_settings && !m_settings->isVisible()) {
+            m_settings->deleteLater();
+            m_settings = nullptr;
+        }
+    });
 
     m_infoTimer.setSingleShot(true);
     connect(&m_infoTimer, &QTimer::timeout, this, &MainWindow::placeVideoOverlays);
@@ -250,7 +258,23 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
 MainWindow::~MainWindow()
 {
+    restoreResizeCursor();
     qApp->removeEventFilter(this);
+}
+
+void MainWindow::restoreResizeCursor()
+{
+    if (m_cursorOverridden) {
+        QApplication::restoreOverrideCursor();
+        m_cursorOverridden = false;
+        m_cursorShape = Qt::ArrowCursor;
+    }
+}
+
+void MainWindow::showNotice(const QString &message, const QString &action, std::function<void()> cb, int ms)
+{
+    Toast *target = (m_view == View::Player) ? m_toast : m_updateToast;
+    target->show(message, action, std::move(cb), ms);
 }
 
 void MainWindow::applyTheme()
@@ -300,7 +324,11 @@ void MainWindow::connectPlayer()
             library().setMeta(m_current, {m_player->title(), m_player->artist(), m_player->artworkPath()});
     });
     connect(m_player, &Player::mediaChanged, this, &MainWindow::updateTitle);
-    connect(m_player, &Player::videoSizeChanged, this, [this] { updateScreensaverInhibit(); });
+    connect(m_player, &Player::videoSizeChanged, this, [this] {
+        updateScreensaverInhibit();
+        if (m_view == View::Player)
+            updateLayout();
+    });
     connect(m_player, &Player::recordingChanged, this, [this](bool on) {
         m_title->setRecording(on);
         m_actRecord->setText(on ? tr("Stop Recording") : tr("Record"));
@@ -334,7 +362,11 @@ void MainWindow::showPlayer()
     // is the point — and the panel opens on Artists, its first view. A panel you
     // closed stays closed (m_sidePanelDismissed); one you left open keeps what
     // it was showing. Video takes the window as before.
-    if (!m_player->hasVideo() || m_player->visualizerActive()) {
+    const bool isAudio = m_player->visualizerActive() ||
+                         (!m_player->hasVideo() &&
+                          (m_current.isEmpty() || Library::isAudioFile(m_current) ||
+                           m_current.startsWith(QLatin1String("cdda://"))));
+    if (isAudio) {
         m_sidebar = true;
         if (!m_sidePanelDismissed && (!m_sidePanel || m_side->section() == Section::Home)) {
             m_sidePanel = true;
@@ -347,10 +379,36 @@ void MainWindow::showPlayer()
 void MainWindow::setView(View view)
 {
     m_view = view;
+    if (view == View::Player)
+        Thumbnailer::trimScaledCache();
     if (m_fullscreen && view == View::Library)
         setFullscreen(false);
+    if (m_pip && view == View::Library)
+        setPip(false);
     updateLayout();
     updateTitle();
+}
+
+void MainWindow::updatePanelWidths()
+{
+    const bool player = m_view == View::Player;
+    const bool overlay = m_fullscreen || m_pip;
+    const bool chromeHidden = overlay || m_hideUi;
+    const int navW = m_navHolder->isVisible() ? qMax(m_navHolder->width(), m_navHolder->sizeHint().width())
+                     : m_rail->isVisible()    ? qMax(m_rail->width(), m_rail->sizeHint().width())
+                                              : 0;
+    const int panelW = qBound(300, (width() - navW - m_content->minimumSizeHint().width()) / 2, 392);
+    if (m_side->width() != panelW)
+        m_side->setFixedWidth(panelW);
+    if (m_panel->width() != panelW)
+        m_panel->setFixedWidth(panelW);
+    if (!m_pip) {
+        const bool rightOpen = (player ? m_panelOpen : m_libraryQueue) && !chromeHidden;
+        const int panels = (m_side->isVisible() ? 1 : 0) + (rightOpen ? 1 : 0);
+        const int least = qMax(760, navW + panels * 300 + m_content->minimumSizeHint().width());
+        if (minimumWidth() != least)
+            setMinimumWidth(least);
+    }
 }
 
 void MainWindow::updateLayout()
@@ -367,7 +425,9 @@ void MainWindow::updateLayout()
     // Music (including with the audio visualizer on) keeps the sidebar —
     // browsing while it plays is the point — and the panel you had open stays
     // open beside it. Real video wants the room, so it keeps the icon rail.
-    const bool realVideo = m_player->hasVideo() && !m_player->visualizerActive();
+    const bool realVideo = (m_player->hasVideo() || Library::isVideoFile(m_current) ||
+                            (Disc::isDiscLocation(m_current) && !m_current.startsWith(QLatin1String("cdda://")))) &&
+                           !m_player->visualizerActive();
     const bool music = player && !realVideo;
     if (player && realVideo && m_side->section() == Section::Music)
         m_side->showVideos("videos");
@@ -375,27 +435,7 @@ void MainWindow::updateLayout()
     m_navHolder->setVisible(!chromeHidden && (!player || (music && m_sidebar)));
     m_rail->setVisible(player && !music && m_sidebar && !chromeHidden);
     m_side->setVisible(player && m_sidebar && m_sidePanel && !chromeHidden);
-    // The two panels are 392 wide when there is room. When the window is
-    // narrower than nav + both panels + the content's own minimum, they give way
-    // — down to 300 — instead of the right-hand one being pushed off the edge,
-    // where its tabs were cut in half.
-    const int navW = m_navHolder->isVisible() ? m_navHolder->width()
-                     : m_rail->isVisible()    ? m_rail->width()
-                                              : 0;
-    const int panelW = qBound(300, (width() - navW - m_content->minimumSizeHint().width()) / 2, 392);
-    if (m_side->width() != panelW)
-        m_side->setFixedWidth(panelW);
-    if (m_panel->width() != panelW)
-        m_panel->setFixedWidth(panelW);
-    // And the window cannot be made narrower than the layout needs, or the same
-    // clipping comes back the moment you drag the edge. (PiP keeps its own small minimum.)
-    if (!m_pip) {
-        const bool rightOpen = (player ? m_panelOpen : m_libraryQueue) && !chromeHidden;
-        const int panels = (m_side->isVisible() ? 1 : 0) + (rightOpen ? 1 : 0);
-        const int least = qMax(760, navW + panels * 300 + m_content->minimumSizeHint().width());
-        if (minimumWidth() != least)
-            setMinimumWidth(least);
-    }
+    updatePanelWidths();
     m_rail->setCurrent(m_side->section(), m_sidePanel);
     // The bar says where its clicks will take you: in the library that is the
     // library's place, beside the player it is the panel's.
@@ -571,18 +611,17 @@ void MainWindow::setFullscreen(bool on)
 {
     if (on == m_fullscreen)
         return;
+    if (on && m_pip)
+        setPip(false);
     m_fullscreen = on;
     m_nearTop = false;
     m_nearBottom = false;
     m_awayTimer.stop();
     if (on) {
         m_wasMaximized = isMaximized();
-        if (!m_pip)
-            m_normalGeometry = saveGeometry();
+        m_normalGeometry = saveGeometry();
         if (m_view != View::Player)
             m_view = View::Player;
-        if (m_pip)
-            setPip(false);
         // Title and controls float over the video in fullscreen.
         m_rootLayout->removeWidget(m_controls);
         m_controls->setParent(m_videoArea);
@@ -721,8 +760,8 @@ void MainWindow::setPip(bool on)
         m_pip = false;
         hyprlandPip(false, {});
         setTitleOverlay(false);
-        updateLayout();
         setMinimumSize(760, 480);
+        updateLayout();
         restoreGeometry(m_pipRestore);
         if (m_pipWasMaximized)
             showMaximized();
@@ -763,9 +802,12 @@ void MainWindow::hyprlandPip(bool on, QSize size)
             if (v.toObject().value("id").toInt() == me.value("monitor").toInt())
                 mon = v.toObject();
         const double scale = qMax(0.1, mon.value("scale").toDouble(1.0));
+        const bool rotated = (mon.value("transform").toInt() % 2) != 0;
+        const int monW = rotated ? mon.value("height").toInt() : mon.value("width").toInt();
+        const int monH = rotated ? mon.value("width").toInt() : mon.value("height").toInt();
         const QJsonArray reserved = mon.value("reserved").toArray();
-        const int right = mon.value("x").toInt() + int(mon.value("width").toInt() / scale) - reserved.at(2).toInt();
-        const int bottom = mon.value("y").toInt() + int(mon.value("height").toInt() / scale) - reserved.at(3).toInt();
+        const int right = mon.value("x").toInt() + int(monW / scale) - reserved.at(2).toInt();
+        const int bottom = mon.value("y").toInt() + int(monH / scale) - reserved.at(3).toInt();
         const int x = right - size.width() - 24, y = bottom - size.height() - 24;
         if (!m_pipWasFloating)
             cmds.append({lua("float", "action = \"enable\""), "setfloating " + win});
@@ -815,6 +857,7 @@ void MainWindow::setHideUi(bool on)
 void MainWindow::resizeEvent(QResizeEvent *e)
 {
     QMainWindow::resizeEvent(e);
+    updatePanelWidths();
     placeOverlayControls();
     m_title->setMaximized(isMaximized());
 }
@@ -841,10 +884,14 @@ void MainWindow::playItems(const QStringList &items, int index)
         m_forcedStart = -1; // nothing opened: don't force the next thing either
         return;
     }
-    // Map the index through expansion (only shifts when folders/playlists were expanded).
+    // Map the index through expansion (preserve direct index when no folders/playlists expanded).
     int mapped = 0;
-    if (index > 0 && index < items.size())
-        mapped = int(expanded.indexOf(items.at(index)));
+    if (index >= 0 && index < items.size()) {
+        if (expanded.size() == items.size() && expanded.at(index) == items.at(index))
+            mapped = index;
+        else
+            mapped = int(expanded.indexOf(items.at(index)));
+    }
     savePosition();
     m_queue = expanded;
     m_shuffleHistory.clear();
@@ -862,9 +909,11 @@ void MainWindow::enqueue(const QStringList &items)
     if (start) { // nothing was playing: this starts it, so show it (as Replace Queue does)
         playIndex(int(m_queue.size() - expanded.size()));
         showPlayer();
-    } else
-        m_toast->show(expanded.size() == 1 ? tr("Added 1 item to the queue") : tr("Added %1 items to the queue").arg(expanded.size()), {}, {}, 1800);
-    updateQueueViews();
+    } else {
+        showNotice(expanded.size() == 1 ? tr("Added 1 item to the queue") : tr("Added %1 items to the queue").arg(expanded.size()),
+                   {}, {}, 1800);
+        updateQueueViews();
+    }
 }
 
 void MainWindow::playFrom(const QString &path, qint64 startMs)
@@ -940,7 +989,8 @@ void MainWindow::next(bool userInitiated)
         do {
             n = std::uniform_int_distribution<int>(0, int(m_queue.size()) - 1)(rng);
         } while (n == m_index);
-        m_shuffleHistory << m_index;
+        if (m_index >= 0)
+            m_shuffleHistory << m_index;
         playIndex(n);
         return;
     }
@@ -981,11 +1031,15 @@ void MainWindow::onEndReached()
         m_sleepMinutes = 0;
         if (m_quick)
             m_quick->setSleepMinutes(0);
-        m_toast->show(tr("Sleep timer: playback stopped"));
+        showNotice(tr("Sleep timer: playback stopped"));
         return;
     }
     const int repeat = prefs().integer("playback/repeat");
-    QTimer::singleShot(0, this, [this, repeat] {
+    const QString endedLoc = m_current;
+    const int endedIdx = m_index;
+    QTimer::singleShot(0, this, [this, repeat, endedLoc, endedIdx] {
+        if (m_current != endedLoc || m_index != endedIdx || m_player->state() != Player::Ended)
+            return;
         if (repeat == 1)
             playIndex(m_index);
         else if (prefs().flag("playback/autoNext"))
@@ -1131,11 +1185,11 @@ void MainWindow::controlAction(const QString &id)
         // "Favorite" pins the item to the sidebar (and unpins it).
         if (library().isPinned("file", m_current)) {
             library().unpin("file", m_current);
-            m_toast->show(tr("Unpinned from the sidebar"), {}, {}, 1500);
+            showNotice(tr("Unpinned from the sidebar"), {}, {}, 1500);
         } else {
             library().pin({"file", m_current, Library::displayName(m_current),
                            int(Library::isAudioFile(m_current) ? Section::Music : Section::Videos)});
-            m_toast->show(tr("Pinned to the sidebar"), {}, {}, 1500);
+            showNotice(tr("Pinned to the sidebar"), {}, {}, 1500);
         }
     } else if (id == "foldername" && !m_current.isEmpty() && !Library::isUrl(m_current)) {
         const bool music = Library::isAudioFile(m_current);
@@ -1174,7 +1228,7 @@ void MainWindow::openClipboard()
     QStringList files, other;
     if (mime && mime->hasUrls()) {
         for (const QUrl &u : mime->urls())
-            (u.isLocalFile() ? files : other) << (u.isLocalFile() ? u.toLocalFile() : u.toString());
+            (u.isLocalFile() ? files : other) << u.toString();
     } else if (mime && mime->hasText()) {
         for (QString line : mime->text().split('\n', Qt::SkipEmptyParts)) {
             line = line.trimmed();
@@ -1182,9 +1236,9 @@ void MainWindow::openClipboard()
                 continue;
             const QUrl u(line);
             if (u.isLocalFile() && QFileInfo::exists(u.toLocalFile()))
-                files << u.toLocalFile();
+                files << u.toString();
             else if (line.startsWith('/') && QFileInfo::exists(line))
-                files << line;
+                files << QUrl::fromLocalFile(line).toString();
             else
                 other << line;
         }
@@ -1194,7 +1248,7 @@ void MainWindow::openClipboard()
         return;
     }
     if (files.isEmpty() && other.isEmpty()) {
-        m_toast->show(tr("There's no address or file on the clipboard."), {}, {}, 2500);
+        showNotice(tr("There's no address or file on the clipboard."), {}, {}, 2500);
         return;
     }
     openNetworkWithUrls(files + other);
@@ -1235,7 +1289,7 @@ bool MainWindow::writePlaylist(const QString &path)
 void MainWindow::savePlaylistFile()
 {
     if (m_queue.isEmpty()) {
-        m_toast->show(tr("The queue is empty: there's nothing to save."), {}, {}, 2500);
+        showNotice(tr("The queue is empty: there's nothing to save."), {}, {}, 2500);
         return;
     }
     const QString name = m_current.isEmpty() ? tr("Playlist") : QFileInfo(Library::displayName(m_current)).completeBaseName();
@@ -1247,8 +1301,8 @@ void MainWindow::savePlaylistFile()
     if (QFileInfo(path).suffix().isEmpty())
         path += ".m3u8";
     if (writePlaylist(path))
-        m_toast->show((m_queue.size() == 1 ? tr("Saved 1 item to %1").arg(QFileInfo(path).fileName())
-                              : tr("Saved %1 items to %2").arg(m_queue.size()).arg(QFileInfo(path).fileName())));
+        showNotice((m_queue.size() == 1 ? tr("Saved 1 item to %1").arg(QFileInfo(path).fileName())
+                                        : tr("Saved %1 items to %2").arg(m_queue.size()).arg(QFileInfo(path).fileName())));
     else
         showError(tr("Couldn't save the playlist to %1.").arg(path));
 }
@@ -1312,7 +1366,7 @@ void MainWindow::playDisc(const Disc::Drive &drive)
         m_nav->setVideoView("videos");
         m_rail->setCurrent(Section::Videos, m_sidePanel);
     }
-    m_toast->show(tr("Opening %1…").arg(drive.name()), {}, {}, 2500);
+    showNotice(tr("Opening %1…").arg(drive.name()), {}, {}, 2500);
     playItems(items, 0);
 }
 
@@ -1400,7 +1454,7 @@ void MainWindow::takeSnapshot()
     if (const int w = prefs().integer("snapshot/width"); w > 0 && !img.isNull() && img.width() != w)
         img = img.scaledToWidth(w, Qt::SmoothTransformation);
     if (img.isNull()) {
-        m_toast->show(tr("Nothing to snapshot"));
+        showNotice(tr("Nothing to snapshot"));
         return;
     }
     const QString dir = prefs().string("snapshot/dir");
@@ -1426,7 +1480,7 @@ void MainWindow::takeSnapshot()
 void MainWindow::toggleRecording()
 {
     if (!m_player->hasMedia()) {
-        m_toast->show(tr("Open something to record first"));
+        showNotice(tr("Open something to record first"));
         return;
     }
     m_player->setRecording(!m_player->isRecording());
@@ -1439,11 +1493,11 @@ void MainWindow::setSleepTimer(int minutes)
     m_sleepMinutes = minutes;
     if (minutes > 0) {
         m_sleepTimer.start(minutes * 60 * 1000);
-        m_toast->show(minutes == 1 ? tr("Sleep timer: pausing in 1 minute") : tr("Sleep timer: pausing in %1 minutes").arg(minutes));
+        showNotice(minutes == 1 ? tr("Sleep timer: pausing in 1 minute") : tr("Sleep timer: pausing in %1 minutes").arg(minutes));
     } else if (minutes < 0) {
-        m_toast->show(tr("Sleep timer: will pause at the end of this item"));
+        showNotice(tr("Sleep timer: will pause at the end of this item"));
     } else {
-        m_toast->show(tr("Sleep timer off"), {}, {}, 1500);
+        showNotice(tr("Sleep timer off"), {}, {}, 1500);
     }
 }
 
@@ -1452,7 +1506,7 @@ void MainWindow::showError(const QString &message)
     if (prefs().flag("startup/confirmDialogs"))
         QMessageBox::warning(this, QStringLiteral("Konos"), message);
     else
-        m_toast->show(message, {}, {}, 5000);
+        showNotice(message, {}, {}, 5000);
 }
 
 void MainWindow::updateScreensaverInhibit()
@@ -1535,7 +1589,7 @@ QMenu *MainWindow::buildMainMenu()
     for (const QString &name : profiles.names()) {
         QAction *act = profile->addAction(name, this, [this, name] {
             Profiles::instance().switchTo(name);
-            m_toast->show(tr("Profile: %1").arg(name), {}, {}, 1800);
+            showNotice(tr("Profile: %1").arg(name), {}, {}, 1800);
         });
         act->setCheckable(true);
         act->setChecked(name == profiles.current());
@@ -1643,7 +1697,10 @@ QMenu *MainWindow::buildContextMenu()
     video->addAction(m_actFullscreen);
     QMenu *aspect = video->addMenu(theme().icon("aspect", a), tr("Aspect Ratio"));
     for (const QString &r : VideoWidget::aspectRatios()) {
-        QAction *act = aspect->addAction(r, this, [this, r] { m_video->setAspectRatio(r); });
+        QAction *act = aspect->addAction(r, this, [this, r] {
+            prefs().set("video/aspect", r);
+            m_video->setAspectRatio(r);
+        });
         act->setCheckable(true);
         act->setChecked(m_video->aspectRatio() == r);
     }
@@ -1728,7 +1785,7 @@ QMenu *MainWindow::buildContextMenu()
         for (const QString &name : library().playlistNames())
             addTo->addAction(name, this, [this, name] {
                 library().addToPlaylist(name, {m_current});
-                m_toast->show(tr("Added to “%1”").arg(name), {}, {}, 1800);
+                showNotice(tr("Added to “%1”").arg(name), {}, {}, 1800);
             });
         if (!library().playlistNames().isEmpty())
             addTo->addSeparator();
@@ -1772,13 +1829,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         QTimer::singleShot(0, this, [this] { m_toast->setKeyHint({}); });
     }
     // Edge resizing for the frameless window.
-    static bool overridden = false;
-    static Qt::CursorShape currentShape = Qt::ArrowCursor;
-    if (overridden && (isMaximized() || isFullScreen())) {
-        QApplication::restoreOverrideCursor();
-        overridden = false;
-        currentShape = Qt::ArrowCursor;
-    }
+    if (m_cursorOverridden && (isMaximized() || isFullScreen() || event->type() == QEvent::WindowDeactivate))
+        restoreResizeCursor();
     if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove) && !isMaximized() &&
         !isFullScreen() && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *me = static_cast<QMouseEvent *>(event);
@@ -1793,6 +1845,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         if (p.y() >= height() - kResizeBorder)
             edges |= Qt::BottomEdge;
         if (event->type() == QEvent::MouseButtonPress && me->button() == Qt::LeftButton && edges && windowHandle()) {
+            restoreResizeCursor();
             windowHandle()->startSystemResize(edges);
             return true;
         }
@@ -1806,26 +1859,20 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                 shape = Qt::SizeHorCursor;
             else if (edges & (Qt::TopEdge | Qt::BottomEdge))
                 shape = Qt::SizeVerCursor;
-            if (edges && !overridden) {
+            if (edges && !m_cursorOverridden) {
                 QApplication::setOverrideCursor(shape);
-                overridden = true;
-                currentShape = shape;
-            } else if (edges && overridden && shape != currentShape) {
+                m_cursorOverridden = true;
+                m_cursorShape = shape;
+            } else if (edges && m_cursorOverridden && shape != m_cursorShape) {
                 QApplication::changeOverrideCursor(shape);
-                currentShape = shape;
-            } else if (!edges && overridden) {
-                QApplication::restoreOverrideCursor();
-                overridden = false;
-                currentShape = Qt::ArrowCursor;
+                m_cursorShape = shape;
+            } else if (!edges && m_cursorOverridden) {
+                restoreResizeCursor();
             }
         }
     }
     if (event->type() == QEvent::Leave && obj == this) {
-        if (overridden) {
-            QApplication::restoreOverrideCursor();
-            overridden = false;
-            currentShape = Qt::ArrowCursor;
-        }
+        restoreResizeCursor();
         if (m_fullscreen || m_pip) {
             m_nearTop = false;
             m_nearBottom = false;
@@ -1843,8 +1890,15 @@ void MainWindow::changeEvent(QEvent *e)
 {
     if (e->type() == QEvent::WindowStateChange) {
         m_title->setMaximized(isMaximized());
-        if (isMinimized() && prefs().flag("ui/pauseOnMinimize") && m_player->isPlaying())
-            m_player->pause();
+        if (isMinimized()) {
+            if (prefs().flag("ui/pauseOnMinimize") && m_player->isPlaying())
+                m_player->pause();
+            Thumbnailer::trimScaledCache();
+        }
+        if (m_video)
+            m_video->updateAnimTimer();
+        if (m_timeline)
+            m_timeline->updateTick();
         if (!isFullScreen() && m_fullscreen)
             setFullscreen(false); // left fullscreen through the compositor
         else if (isFullScreen() && !m_fullscreen)

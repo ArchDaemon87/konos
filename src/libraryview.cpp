@@ -38,7 +38,7 @@
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
-#include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -57,6 +57,8 @@ protected:
     {
         // An open album's songs sort as their row's last album, just after it.
         const bool pa = a.data(AnchorRole).isValid(), pb = b.data(AnchorRole).isValid();
+        if (pa && pb)
+            return false;
         if (pa || pb) {
             const QModelIndex A = pa ? sourceModel()->index(a.data(AnchorRole).toInt(), 0) : a;
             const QModelIndex B = pb ? sourceModel()->index(b.data(AnchorRole).toInt(), 0) : b;
@@ -550,6 +552,8 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     m_filterTimer->setSingleShot(true);
     m_filterTimer->setInterval(120);
     connect(m_filterTimer, &QTimer::timeout, this, [this] {
+        if (m_albumSpacer)
+            closeAlbumPanel();
         m_proxy->setFilterFixedString(m_search->text());
         m_count->setText(itemCount(m_proxy->rowCount()));
     });
@@ -571,36 +575,65 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
             m_filterTimer->start();
         } else {
             m_filterTimer->stop();
+            if (m_albumSpacer)
+                closeAlbumPanel();
             m_proxy->setFilterFixedString(t);
             m_count->setText(itemCount(m_proxy->rowCount()));
         }
     });
 
-    auto repaint = [this] { m_view->viewport()->update(); };
-    connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, repaint);
-    connect(&NetFeeds::instance(), &NetFeeds::imageReady, this, repaint);
+    auto repaint = [this] {
+        if (isVisible())
+            m_view->viewport()->update();
+    };
+    auto repaintPath = [this](const QString &path) {
+        if (!isVisible())
+            return;
+        const auto items = m_itemsByPath.value(path);
+        if (items.isEmpty()) {
+            // Group / album tiles key by groupKey or albumKey rather than cover track path.
+            if (m_loc.section == Section::Music &&
+                (m_loc.group.isEmpty() || (m_loc.music == "artists" && m_loc.album.isEmpty())))
+                m_view->viewport()->update();
+            return;
+        }
+        for (QStandardItem *it : items) {
+            const QModelIndex pidx = m_proxy->mapFromSource(it->index());
+            if (pidx.isValid())
+                m_view->viewport()->update(m_view->visualRect(pidx));
+        }
+    };
+    connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, repaintPath);
+    connect(&NetFeeds::instance(), &NetFeeds::imageReady, this, [this] {
+        if (isVisible() && m_loc.section == Section::Network)
+            m_view->viewport()->update();
+    });
     connect(&NetFeeds::instance(), &NetFeeds::ready, this, [this](const QString &key) {
         if (m_loc.section == Section::Network && key == networkFeedKey()) {
+            if (!isVisible()) {
+                m_dirtyReload = true;
+                return;
+            }
             const int scroll = m_view->verticalScrollBar()->value();
             reload();
             m_view->verticalScrollBar()->setValue(scroll);
         }
     });
-    connect(&Durations::instance(), &Durations::ready, this, [this] {
+    connect(&Durations::instance(), &Durations::ready, this, [this, repaintPath](const QString &path) {
         if (!m_delegate->columns.isEmpty())
-            m_view->viewport()->update();
+            repaintPath(path);
     });
     connect(&library(), &Library::positionsChanged, this, repaint);
     connect(&theme(), &Theme::changed, this, repaint);
     connect(&library(), &Library::recentChanged, this, [this] {
         if (m_loc.section == Section::Recent || m_loc.section == Section::Home)
-            reload();
+            reloadOrDefer();
     });
     connect(&ArtistImages::instance(), &ArtistImages::ready, this, [this](const QString &name, const QString &file) {
         if (m_loc.music != "artists" || !m_loc.group.isEmpty() || !artistImages())
             return;
         if (file.isEmpty()) { // a chosen picture was dropped: back to the album cover
-            reload();
+            reloadOrDefer();
             return;
         }
         for (int i = 0; i < m_model->rowCount(); ++i) {
@@ -608,7 +641,8 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
             if (EntryKind(it->data(KindRole).toInt()) == EntryKind::Group && it->data(ArtistRole).toString() == name)
                 it->setData(file, ThumbRole);
         }
-        m_view->viewport()->update(); // same file name when a picture is replaced
+        if (isVisible())
+            m_view->viewport()->update(); // same file name when a picture is replaced
     });
     connect(&musicIndex(), &MusicIndex::changed, this, [this] {
         if (m_loc.section != Section::Music || m_loc.music.isEmpty() || m_loc.music == "folders")
@@ -626,18 +660,18 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     });
     connect(&library(), &Library::playlistsChanged, this, [this] {
         if (m_loc.section == Section::Playlists)
-            reload();
+            reloadOrDefer();
     });
     connect(&library(), &Library::streamsChanged, this, [this] {
         if (m_loc.section == Section::Network && !m_loc.path.startsWith("radio"))
-            reload();
+            reloadOrDefer();
     });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         if (key == "ui/thumbSize")
             updateGrid();
         if (key.startsWith("library/") || (key == "network/directories" && m_loc.section == Section::Network) ||
             ((key == "music/artistMode" || key == "music/artistArt") && m_loc.music == "artists"))
-            reload();
+            reloadOrDefer();
         if (key == "music/artistArt")
             m_artistArt->setCurrent(prefs().get(key).toString() == "artist" ? 0 : 1);
         if (key == "music/albumYearDesc" && m_loc.music == "artists" && !m_loc.group.isEmpty() && m_loc.album.isEmpty()) {
@@ -648,10 +682,18 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
 
     connect(&DriveMonitor::instance(), &DriveMonitor::changed, this, [this] {
         if (m_loc.section == Section::Videos && m_loc.videos == "drives" && m_loc.path.isEmpty())
-            reload();
+            reloadOrDefer();
     });
 
-    navigate({Section::Home, {}, {}}, false);
+    if (m_mode == QueueTab) {
+        m_loc = {Section::Queue, {}, {}};
+        m_dirtyReload = true;
+    } else if (m_mode == Compact) {
+        m_loc = {Section::Home, {}, {}};
+        m_dirtyReload = true;
+    } else {
+        navigate({Section::Home, {}, {}}, false);
+    }
 }
 
 void LibraryView::showVideos(const QString &view)
@@ -822,15 +864,25 @@ QStandardItem *LibraryView::addEntry(const LibraryEntry &e, int order)
     return item;
 }
 
+void LibraryView::reloadOrDefer()
+{
+    if (isVisible())
+        reload();
+    else
+        m_dirtyReload = true;
+}
+
 void LibraryView::reload()
 {
     m_dirtyReload = false;
     closeAlbumPanel(false); // opened again below, if the album is still here
-    // Detach the proxy during bulk population so appendRow() doesn't trigger
-    // per-item filter/sort work.
+    // Detach the proxy and silence per-row model signals during bulk population
+    // so appendRow() + setData() doesn't fire 30k+ signals or sort twice.
+    m_proxy->sort(-1);
     m_proxy->setSourceModel(nullptr);
     m_nowPlayingItems.clear();
     m_itemsByPath.clear();
+    QSignalBlocker modelBlocker(m_model);
     m_model->clear();
     {
         EntryDelegate::MusicQueue mq;
@@ -861,6 +913,7 @@ void LibraryView::reload()
     m_wantArtistArt = m_loc.section == Section::Music && m_loc.music == "artists" && m_loc.group.isEmpty();
     m_artistArt->setVisible(m_wantArtistArt);
     if (home) {
+        modelBlocker.unblock();
         m_proxy->setSourceModel(m_model);
         m_home->reload(); // Home is a page of rows, not a list: it has no count to give
         m_empty->hide();
@@ -1013,6 +1066,7 @@ void LibraryView::reload()
 
     // Home and Recent mix songs and videos: title each run so they don't blur
     // into one long list, and keep music above videos whatever the sort.
+    modelBlocker.unblock();
     const bool grouped = m_loc.section == Section::Home || m_loc.section == Section::Recent;
     m_delegate->groupMedia = grouped;
     static_cast<EntryProxy *>(m_proxy)->groupMedia = grouped;
@@ -1480,7 +1534,7 @@ void LibraryView::fitCrumbs()
         }
         room = budget;
         for (int i = 0; i < texts.size() - 1; ++i)
-            room -= widthOf(texts.at(i));
+            room -= texts.at(i)->fontMetrics().horizontalAdvance(texts.at(i)->text());
     }
     if (widthOf(current) > room)
         elide(current, qMax(40, room));
@@ -1664,6 +1718,13 @@ bool LibraryView::eventFilter(QObject *obj, QEvent *event)
         if (auto *label = qobject_cast<QLabel *>(obj); label && m_crumbTargets.contains(label)) {
             const Location target = m_crumbTargets.value(label);
             QMetaObject::invokeMethod(this, [this, target] { navigate(target); }, Qt::QueuedConnection);
+            return true;
+        }
+    }
+    if (obj == m_view && event->type() == QEvent::ShortcutOverride) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_Escape && m_albumSpacer) {
+            ke->accept();
             return true;
         }
     }
@@ -1853,8 +1914,10 @@ int LibraryView::gridColumns() const
 
 void LibraryView::applySort()
 {
+    if (m_albumSpacer)
+        closeAlbumPanel();
     static_cast<EntryProxy *>(m_proxy)->key = m_sortKey;
-    m_proxy->invalidate();
+    m_proxy->sort(-1);
     m_proxy->sort(0, m_sortDesc ? Qt::DescendingOrder : Qt::AscendingOrder);
     if (m_detailsHeader) {
         static const QHash<int, Column> columnFor = {
@@ -2025,7 +2088,7 @@ void LibraryView::addFilesHere()
     m_count->setText(tr("Copying %1…").arg(files.size() == 1 ? QFileInfo(files.first()).fileName()
                                                              : tr("%1 files").arg(files.size())));
     QPointer<LibraryView> self(this);
-    QThread *worker = QThread::create([files, dir, self] {
+    QThreadPool::globalInstance()->start([files, dir, self] {
         int copied = 0, skipped = 0;
         for (const QString &f : files) {
             const QString target = dir + "/" + QFileInfo(f).fileName();
@@ -2042,10 +2105,8 @@ void LibraryView::addFilesHere()
             if (skipped)
                 text += tr(" · %1 skipped (already there or unreadable)").arg(skipped);
             self->m_count->setText(text);
-        });
+        }, Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-    worker->start();
 }
 
 // ⋯ → Resync: thumbnails, tags and online lists fetched again.

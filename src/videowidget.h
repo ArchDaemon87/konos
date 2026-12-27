@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions>
 #include <QOpenGLWidget>
@@ -38,6 +39,7 @@ public:
     QImage snapshot() const;
     // Maps a widget position to video frame pixels; null if outside the picture.
     std::optional<QPointF> framePoint(const QPoint &pos) const;
+    void updateAnimTimer();
 
 signals:
     void clicked(const QPoint &pos);
@@ -55,6 +57,7 @@ protected:
     void paintGL() override;
     void showEvent(QShowEvent *) override;
     void hideEvent(QHideEvent *) override;
+    void changeEvent(QEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
@@ -69,17 +72,18 @@ private:
     void paintMusicToggles(class QPainter &p, qreal topY, bool overlayCorner);
     void toggleVisualizer();
     void showVisualizerMenu(const QPoint &globalPos);
-    void stepVinyl();
-    void updateVinylTimer();
-    void stepSpectrum();
-    void updateSpectrumTimer();
+    bool stepVinyl(qint64 now);
+    bool stepSpectrum(qint64 now);
+    void stepAnimation();
+    bool isRendered() const;
+    void releaseVideoVram();
     int frameIntervalMs() const;
     void syncRefreshRate();
     void loadArtwork();
     void ensureVinylCache(int radiusPx, qreal dpr) const;
     void paintVinyl(class QPainter &p, const QRectF &art) const;
     void paintSpectrum(class QPainter &p) const;
-    void paintSubtitles(class QPainter &p) const;
+    void paintSubtitles(class QPainter &p, const QString &text) const;
     bool paintVideo();
     void releaseGL();
     void paintAudio(class QPainter &p);
@@ -130,33 +134,46 @@ private:
         QColor base, mid, top, peak;
     };
     mutable SpectrumColors m_specColors;
+    struct ToggleCache {
+        bool valid = false;
+        QString visLabel, vinylLabel;
+        int visW = 0, vinylW = 0;
+    };
+    mutable ToggleCache m_toggleCache;
+    bool m_visPrefOn = false;
+    bool m_vinylPrefOn = true;
     QString m_artPath;
     QPoint m_pressPos;
 
     // Where the title, artist, album, and music toggles were last painted.
     QRectF m_titleRect, m_artistRect, m_albumRect, m_visRect, m_vinylRect;
     Link m_hoverLink = NoLink;
-    // The record that slides out from behind the sleeve while music plays.
-    class QTimer *m_vinylTimer = nullptr;
+    // Unified refresh-synced animation timer for the spinning record and visualizer.
+    class QTimer *m_animTimer = nullptr;
+    QElapsedTimer m_animClock;
     qreal m_vinylOut = 0.0;   // 0: behind the cover, 1: half out
     qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
     qint64 m_vinylStep = 0;   // when the last step ran
 
     // Native monitor-synced vector FFT spectrum analyzer.
     class AudioSpectrum *m_spectrum = nullptr;
-    class QTimer *m_spectrumTimer = nullptr;
     qint64 m_spectrumStep = 0;
     bool m_spectrumVisible = false;
+    QString m_lastSubText;
     QMetaObject::Connection m_screenConn;
 
     QOpenGLShaderProgram *m_program = nullptr;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
+    GLfloat m_lastVerts[16]{};
+    bool m_vertsValid = false;
     QMetaObject::Connection m_glDestroyConn;
     int m_locScaleY = -1, m_locScaleC = -1, m_locCoef = -1, m_locHdr = -1;
     int m_locAdj1 = -1, m_locAdj2 = -1, m_locTexelY = -1, m_locPixMode = -1, m_locTexSizeY = -1;
     GLuint m_textures[3] = {0, 0, 0};
     GLuint m_pbos[3] = {0, 0, 0};
     bool m_pboSupported = false;
+    bool m_norm16Supported = true;
+    bool m_norm16FallbackQueued = false;
     QSize m_planeSizes[3];
     GLint m_planeFormats[3] = {0, 0, 0};
     quint64 m_uploaded = 0; // serial of the frame currently in the textures

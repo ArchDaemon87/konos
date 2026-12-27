@@ -1,6 +1,7 @@
 #include "datafile.h"
 #include "subtitlecues.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -22,12 +23,25 @@ namespace {
 QString cleanSubtitleText(QString t)
 {
     if (t.contains('{')) {
+        static const QRegularExpression assDraw(
+            R"(\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|$))",
+            QRegularExpression::DotMatchesEverythingOption);
+        t.replace(assDraw, QString());
         static const QRegularExpression assTags(R"(\{[^}]*\})");
         t.replace(assTags, QString());
     }
     if (t.contains('<')) {
         static const QRegularExpression htmlTags(R"(<[^>]*>)");
         t.replace(htmlTags, QString());
+    }
+    if (t.contains('&')) {
+        t.replace(QLatin1String("&nbsp;"), QLatin1String(" "));
+        t.replace(QLatin1String("&lt;"), QLatin1String("<"));
+        t.replace(QLatin1String("&gt;"), QLatin1String(">"));
+        t.replace(QLatin1String("&quot;"), QLatin1String("\""));
+        t.replace(QLatin1String("&#39;"), QLatin1String("'"));
+        t.replace(QLatin1String("&apos;"), QLatin1String("'"));
+        t.replace(QLatin1String("&amp;"), QLatin1String("&"));
     }
     t.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ");
     t.replace('\n', ' ');
@@ -74,13 +88,46 @@ SubtitleCues &SubtitleCues::instance()
     return *s;
 }
 
+SubtitleCues::SubtitleCues()
+{
+    if (QCoreApplication *app = QCoreApplication::instance())
+        connect(app, &QCoreApplication::aboutToQuit, this, [this] { m_cancel.store(true, std::memory_order_relaxed); });
+}
+
 QString SubtitleCues::embeddedKey(const QString &video, int index)
 {
     return QString("embedded:%1:%2").arg(index).arg(video);
 }
 
+void SubtitleCues::invalidate(const QString &key)
+{
+    m_cues.remove(key);
+    m_cueOrder.removeAll(key);
+    m_fileStamps.remove(key);
+    m_failures.remove(key);
+}
+
+void SubtitleCues::insertCues(const QString &key, const QList<Cue> &cues)
+{
+    constexpr int kMaxCachedTracks = 32;
+    m_cues.insert(key, cues);
+    m_cueOrder.removeAll(key);
+    m_cueOrder.append(key);
+    while (m_cueOrder.size() > kMaxCachedTracks) {
+        const QString oldest = m_cueOrder.takeFirst();
+        m_cues.remove(oldest);
+        m_fileStamps.remove(oldest);
+    }
+}
+
 SubtitleCues::State SubtitleCues::state(const QString &key)
 {
+    if (!key.startsWith("embedded:") && (m_cues.contains(key) || m_failures.contains(key))) {
+        const QFileInfo fi(key);
+        const FileStamp cur{fi.lastModified().toMSecsSinceEpoch(), fi.size()};
+        if (m_fileStamps.value(key) != cur)
+            invalidate(key);
+    }
     if (m_cues.contains(key))
         return Ready;
     if (m_failures.contains(key))
@@ -105,6 +152,8 @@ QList<SubtitleCues::Cue> SubtitleCues::parse(const QByteArray &data)
 
 void SubtitleCues::loadFile(const QString &key)
 {
+    const QFileInfo fi(key);
+    m_fileStamps.insert(key, {fi.lastModified().toMSecsSinceEpoch(), fi.size()});
     QFile f(key);
     if (!f.open(QIODevice::ReadOnly) || f.size() > 20 * 1024 * 1024) {
         m_failures.insert(key, tr("Couldn't read the subtitle file."));
@@ -114,27 +163,39 @@ void SubtitleCues::loadFile(const QString &key)
     if (cues.isEmpty())
         m_failures.insert(key, tr("No timed lines found in this subtitle file."));
     else
-        m_cues.insert(key, cues);
+        insertCues(key, cues);
 }
 
 QString SubtitleCues::plainFile(const QString &key)
 {
     if (!m_cues.contains(key))
         return {};
-    const QString base = key.startsWith("embedded:") ? QFileInfo(key.section(':', 2)).completeBaseName()
-                                                     : QFileInfo(key).completeBaseName();
+    const bool embedded = key.startsWith("embedded:");
+    QString sourcePath = key;
+    if (embedded) {
+        const QString rawVideo = key.section(':', 2);
+        const QUrl u(rawVideo);
+        sourcePath = u.isLocalFile() ? u.toLocalFile() : rawVideo;
+    }
+    const QFileInfo fi(sourcePath);
+    const QString base = fi.completeBaseName();
+    QByteArray hashInput = key.toUtf8();
+    if (fi.exists())
+        hashInput += QByteArray::number(fi.lastModified().toMSecsSinceEpoch()) + ":" + QByteArray::number(fi.size());
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/subtitles/plain/" +
-                        QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex();
+                        QCryptographicHash::hash(hashInput, QCryptographicHash::Md5).toHex();
     const QString path = dir + "/" + base + ".plain.srt";
     if (QFile::exists(path))
         return path;
     return DataFile::write(path, serializeSrt(m_cues.value(key))) ? path : QString();
 }
 
-QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video, int index)
+QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video, int index,
+                                                          const std::atomic<bool> *cancel)
 {
     if (video.isEmpty() || index < 0)
         return {};
+    auto cancelled = [cancel] { return cancel && cancel->load(std::memory_order_relaxed); };
     AVFormatContext *fmt = nullptr;
     AVCodecContext *ctx = nullptr;
     AVPacket *pkt = nullptr;
@@ -144,10 +205,20 @@ QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video,
         avformat_close_input(&fmt);
     });
 
+    fmt = avformat_alloc_context();
+    if (!fmt)
+        return {};
+    if (cancel) {
+        fmt->interrupt_callback.opaque = const_cast<std::atomic<bool> *>(cancel);
+        fmt->interrupt_callback.callback = [](void *opaque) -> int {
+            return static_cast<const std::atomic<bool> *>(opaque)->load(std::memory_order_relaxed) ? 1 : 0;
+        };
+    }
+
     const QByteArray encoded = QFile::encodeName(video);
     if (avformat_open_input(&fmt, encoded.constData(), nullptr, nullptr) != 0)
         return {};
-    if (avformat_find_stream_info(fmt, nullptr) < 0)
+    if (cancelled() || avformat_find_stream_info(fmt, nullptr) < 0)
         return {};
 
     int subStream = -1;
@@ -189,7 +260,7 @@ QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video,
 
     const int64_t containerStartUs = fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time : 0;
     QList<Cue> cues;
-    while (av_read_frame(fmt, pkt) >= 0) {
+    while (!cancelled() && av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index != subStream) {
             av_packet_unref(pkt);
             continue;
@@ -249,6 +320,8 @@ QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video,
         av_packet_unref(pkt);
     }
 
+    if (cancelled())
+        return {};
     std::stable_sort(cues.begin(), cues.end(), [](const Cue &a, const Cue &b) { return a.start < b.start; });
     return cues;
 }
@@ -272,7 +345,7 @@ void SubtitleCues::extract(const QString &key)
     if (QFile f(cached); f.open(QIODevice::ReadOnly)) {
         const QList<Cue> cues = parse(f.readAll());
         if (!cues.isEmpty()) {
-            m_cues.insert(key, cues);
+            insertCues(key, cues);
             return;
         }
     }
@@ -282,17 +355,21 @@ void SubtitleCues::extract(const QString &key)
     }
     m_loading.insert(key);
     QThreadPool::globalInstance()->start([this, key, video, index, cached] {
-        const QList<Cue> cues = extractEmbeddedCues(video, index);
+        const QList<Cue> cues = extractEmbeddedCues(video, index, &m_cancel);
+        if (m_cancel.load(std::memory_order_relaxed))
+            return;
         if (!cues.isEmpty()) {
             QDir().mkpath(QFileInfo(cached).absolutePath());
             DataFile::write(cached, serializeSrt(cues));
         }
         QMetaObject::invokeMethod(this, [this, key, cues] {
+            if (m_cancel.load(std::memory_order_relaxed))
+                return;
             m_loading.remove(key);
             if (cues.isEmpty())
                 m_failures.insert(key, tr("No timing available for this track (it may be picture-based)."));
             else
-                m_cues.insert(key, cues);
+                insertCues(key, cues);
             emit ready(key);
         }, Qt::QueuedConnection);
     });

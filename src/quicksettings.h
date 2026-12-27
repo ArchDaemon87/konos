@@ -37,6 +37,7 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
+    void ensureTab(int tab);
     QWidget *buildPlayback();
     QWidget *buildVideo();
     QWidget *buildAudio();
@@ -71,7 +72,9 @@ private:
     SliderBar *m_subDelay = nullptr, *m_subSpeed = nullptr, *m_subDuration = nullptr;
     QLineEdit *m_subDelayBox = nullptr, *m_subSpeedBox = nullptr, *m_subDurationBox = nullptr;
     Dropdown *m_preset = nullptr;
+    bool m_tabBuilt[4] = {false, false, false, false};
     bool m_refreshing = false;
+    bool m_suppressShowRefresh = false;
     QElapsedTimer m_closedAt;
     bool contains(QObject *obj) const;
 };

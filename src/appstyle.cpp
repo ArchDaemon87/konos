@@ -67,7 +67,17 @@ void AppStyle::drawControl(ControlElement element, const QStyleOption *option, Q
     p->setRenderHint(QPainter::Antialiasing);
 
     if (mi->menuItemType == QStyleOptionMenuItem::Separator) {
-        p->fillRect(QRect(r.left() + 14, r.center().y(), r.width() - 28, 1), c.border);
+        if (!mi->text.isEmpty()) {
+            QFont sf = mi->font;
+            sf.setPixelSize(12);
+            sf.setWeight(QFont::DemiBold);
+            p->setFont(sf);
+            p->setPen(c.textMuted);
+            p->drawText(QRect(r.left() + 18, r.top() + 4, r.width() - 36, r.height() - 4),
+                        Qt::AlignVCenter | Qt::AlignLeft, mi->text);
+        } else {
+            p->fillRect(QRect(r.left() + 14, r.center().y(), r.width() - 28, 1), c.border);
+        }
         p->restore();
         return;
     }
@@ -121,16 +131,17 @@ void AppStyle::drawControl(ControlElement element, const QStyleOption *option, Q
     QRect textRect(textLeft, r.top(), r.right() - 40 - textLeft, r.height());
     p->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, text);
 
+    const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 2.0;
     int rightEdge = r.right() - 18;
     if (mi->menuItemType == QStyleOptionMenuItem::SubMenu) {
-        const QPixmap chev = theme().pixmap("chevron-right", c.textDim, 18);
+        const QPixmap chev = theme().pixmap("chevron-right", c.textDim, 18, dpr);
         p->drawPixmap(rightEdge - 18, r.center().y() - 8, chev);
     } else if (!shortcut.isEmpty()) {
         p->setPen(c.textMuted);
         p->drawText(QRect(r.left(), r.top(), rightEdge - r.left(), r.height()),
                     Qt::AlignVCenter | Qt::AlignRight, shortcut);
     } else if (mi->checked) {
-        const QPixmap check = theme().pixmap("check", theme().accent(), 18);
+        const QPixmap check = theme().pixmap("check", theme().accent(), 18, dpr);
         p->drawPixmap(rightEdge - 18, r.center().y() - 8, check);
     }
     p->restore();
@@ -142,7 +153,7 @@ QSize AppStyle::sizeFromContents(ContentsType type, const QStyleOption *option, 
     if (type == CT_MenuItem) {
         if (const auto *mi = qstyleoption_cast<const QStyleOptionMenuItem *>(option)) {
             if (mi->menuItemType == QStyleOptionMenuItem::Separator)
-                return QSize(size.width(), 13);
+                return QSize(size.width(), mi->text.isEmpty() ? 13 : 28);
             QFont f = mi->font;
             f.setPixelSize(15);
             const QFontMetrics fm(f);

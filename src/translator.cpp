@@ -120,11 +120,13 @@ void Translator::reload() {
 
     // omarchy-language replaces the file, which drops it from the watch, and a
     // first pick creates it, and maybe its directory; watch the nearest
-    // existing directory too and re-arm every time.
+    // existing directory too and re-arm every time (but never watch / or $HOME).
     QString directory = QFileInfo(m_languageFile).absolutePath();
     while (!QFileInfo::exists(directory) && directory != "/")
         directory = QFileInfo(directory).absolutePath();
-    m_watcher.addPath(directory);
+    const QString home = QDir::homePath();
+    if (!directory.isEmpty() && directory != "/" && directory != home)
+        m_watcher.addPath(directory);
     if (QFileInfo::exists(m_languageFile))
         m_watcher.addPath(m_languageFile);
 
@@ -136,6 +138,8 @@ void Translator::reload() {
     // English first (it carries the plural forms of counted strings), then
     // the base language and the regional file over it (pt, then pt-BR), so a
     // missing string falls back toward English one step at a time.
+    // Skip pure identity entries in English so isEmpty() stays true for English
+    // sessions and Qt short-circuits translate() with zero lock/hash overhead.
     QHash<QString, Entry> strings;
     QStringList codes{"en", language.section('-', 0, 0), language};
     codes.removeDuplicates();
@@ -144,9 +148,17 @@ void Translator::reload() {
         if (!catalog.open(QIODevice::ReadOnly))
             continue;
         const QJsonObject object = QJsonDocument::fromJson(catalog.readAll()).object();
-        for (auto it = object.begin(); it != object.end(); ++it)
-            if ((it.value().isString() && !it.value().toString().isEmpty()) || it.value().isObject())
+        const bool isEnglish = (code == QLatin1String("en"));
+        for (auto it = object.begin(); it != object.end(); ++it) {
+            if (it.value().isString()) {
+                const QString val = it.value().toString();
+                if (val.isEmpty() || (isEnglish && val == it.key()))
+                    continue;
                 strings.insert(it.key(), {it.value(), code});
+            } else if (it.value().isObject()) {
+                strings.insert(it.key(), {it.value(), code});
+            }
+        }
     }
 
     {

@@ -1,12 +1,15 @@
 #include "filedialogs.h"
 #include "portalfilepicker.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QObject>
+#include <QPointer>
 #include <QWidget>
+#include <memory>
 
 namespace {
 
@@ -16,32 +19,44 @@ FilePicker &activePicker()
 {
     if (g_overridePicker)
         return *g_overridePicker;
-    static PortalFilePicker portal;
-    return portal;
+    // Parent to QCoreApplication so D-Bus watcher tears down before Qt exit, not at atexit().
+    static QPointer<PortalFilePicker> portal;
+    if (!portal)
+        portal = new PortalFilePicker(QCoreApplication::instance());
+    return *portal;
 }
 
 QStringList runPicker(QWidget *parent, const FilePicker::Request &request)
 {
-    QEventLoop loop;
-    QStringList chosen;
-    QString error;
-    bool done = false;
+    struct State {
+        QEventLoop loop;
+        QStringList chosen;
+        QString error;
+        bool done = false;
+        bool alive = true;
+    };
+    auto st = std::make_shared<State>();
+    const QPointer<QWidget> guardedParent(parent);
 
-    activePicker().pick(request, [&](const QStringList &paths, const QString &err) {
-        chosen = paths;
-        error = err;
-        done = true;
-        loop.quit();
+    activePicker().pick(request, [st](const QStringList &paths, const QString &err) {
+        if (!st->alive)
+            return;
+        st->chosen = paths;
+        st->error = err;
+        st->done = true;
+        st->loop.quit();
     });
-    if (!done)
-        loop.exec();
+    if (!st->done)
+        st->loop.exec();
+    st->alive = false;
 
-    if (!error.isEmpty()) {
-        qWarning("File dialog failed: %s", qPrintable(error));
-        if (parent)
-            QMessageBox::warning(parent, request.title.isEmpty() ? QObject::tr("File dialog") : request.title, error);
+    if (!st->error.isEmpty()) {
+        qWarning("File dialog failed: %s", qPrintable(st->error));
+        if (guardedParent)
+            QMessageBox::warning(guardedParent, request.title.isEmpty() ? QObject::tr("File dialog") : request.title,
+                                 st->error);
     }
-    return chosen;
+    return st->chosen;
 }
 
 } // namespace

@@ -267,10 +267,10 @@ QuickSettings::QuickSettings(Player *player, VideoWidget *video, QWidget *parent
     v->addWidget(tabRow);
 
     m_stack = new QStackedWidget(m_panel);
-    m_stack->addWidget(scrollPage(buildPlayback()));
-    m_stack->addWidget(scrollPage(buildVideo()));
-    m_stack->addWidget(scrollPage(buildAudio()));
-    m_stack->addWidget(scrollPage(buildSubtitles()));
+    // Lazy tab slots: each tab is built on first open so opening Playback doesn't
+    // scan system fonts (Subtitles) or paint 38 EQ curve thumbnails (Audio).
+    for (int i = 0; i < 4; ++i)
+        m_stack->addWidget(new QWidget);
     v->addWidget(m_stack, 1);
     v->addWidget(buildFooter());
 
@@ -293,8 +293,14 @@ QuickSettings::QuickSettings(Player *player, VideoWidget *video, QWidget *parent
             refreshValues();
     });
     connect(player, &Player::rateChanged, this, [this] {
-        if (isVisible())
-            refreshValues();
+        if (!isVisible() || m_refreshing)
+            return;
+        m_refreshing = true;
+        if (m_speed)
+            m_speed->setValue(m_player->rate());
+        if (m_speedBox)
+            m_speedBox->setText(QString("%1×").arg(m_player->rate(), 0, 'f', 2));
+        m_refreshing = false;
     });
     connect(&fx(), &Effects::changed, this, [this](Effects::Group g) {
         if (g == Effects::Equalizer && isVisible() && !m_refreshing && m_eqPreset) {
@@ -321,11 +327,33 @@ void QuickSettings::paintEvent(QPaintEvent *)
     }
 }
 
+void QuickSettings::ensureTab(int tab)
+{
+    if (tab < 0 || tab >= 4 || m_tabBuilt[tab])
+        return;
+    m_tabBuilt[tab] = true;
+    QWidget *content = nullptr;
+    switch (tab) {
+    case PlaybackTab: content = buildPlayback(); break;
+    case VideoTab: content = buildVideo(); break;
+    case AudioTab: content = buildAudio(); break;
+    case SubtitlesTab: content = buildSubtitles(); break;
+    }
+    QWidget *placeholder = m_stack->widget(tab);
+    m_stack->insertWidget(tab, scrollPage(content));
+    m_stack->removeWidget(placeholder);
+    delete placeholder;
+}
+
 void QuickSettings::showEvent(QShowEvent *e)
 {
     QWidget::showEvent(e);
-    refreshTracks();
-    refreshDevices();
+    if (m_suppressShowRefresh) {
+        m_suppressShowRefresh = false;
+    } else {
+        refreshTracks();
+        refreshDevices();
+    }
     refreshValues();
     if (m_eqPreset) {
         const QSignalBlocker b(m_eqPreset);
@@ -335,6 +363,7 @@ void QuickSettings::showEvent(QShowEvent *e)
 
 void QuickSettings::setTab(int tab)
 {
+    ensureTab(tab);
     const bool menu = tab == AudioTab || tab == SubtitlesTab; // a menu of its own, not a settings tab
     for (int i = 0; i < m_tabs.size(); ++i) {
         m_tabs[i]->setChecked(i == tab);
@@ -350,6 +379,12 @@ void QuickSettings::setTab(int tab)
     m_advanced->setText(tab == AudioTab ? tr("Open Audio Settings")
                         : tab == SubtitlesTab ? tr("Open Subtitle Settings") : tr("Open Advanced Settings"));
     m_stack->setCurrentIndex(tab);
+    if (isVisible()) {
+        refreshTracks();
+        if (tab == AudioTab)
+            refreshDevices();
+        refreshValues();
+    }
 }
 
 void QuickSettings::openAt(QWidget *anchor, Tab tab)
@@ -360,6 +395,10 @@ void QuickSettings::openAt(QWidget *anchor, Tab tab)
         return;
     }
     setTab(tab);
+    if (tab != PlaybackTab)
+        refreshTracks();
+    if (tab == AudioTab)
+        refreshDevices();
     QWidget *host = parentWidget();
     int h = 790;
     if (tab == AudioTab || tab == SubtitlesTab) {
@@ -373,9 +412,10 @@ void QuickSettings::openAt(QWidget *anchor, Tab tab)
     resize(468, qMax(300, h));
     const QPoint anchorTopRight = anchor->mapTo(host, QPoint(anchor->width(), 0));
     int x = anchorTopRight.x() - width() + 70;
-    x = qBound(0, x, host->width() - width());
+    x = qBound(0, x, qMax(0, host->width() - width()));
     const int y = qMax(0, anchorTopRight.y() - height() + 4);
     move(x, y);
+    m_suppressShowRefresh = !isVisible();
     show();
     raise();
     qApp->installEventFilter(this);
@@ -601,6 +641,12 @@ QWidget *QuickSettings::buildVideo()
     res->setCurrentIndex(qMax(0, res->findData(prefs().integer("video/streamResolution"))));
     b->addWidget(settingRow(tr("Stream Resolution"), res, tr("For online streams that come in several qualities (from the next one opened)")));
     connect(res, &QComboBox::currentIndexChanged, this, [res](int i) { prefs().set("video/streamResolution", res->itemData(i).toInt()); });
+    connect(&prefs(), &Prefs::changed, res, [res](const QString &key) {
+        if (key == QLatin1String("video/streamResolution")) {
+            const QSignalBlocker b(res);
+            res->setCurrentIndex(qMax(0, res->findData(prefs().integer(key))));
+        }
+    });
     m_hdr = new ToggleSwitch;
     b->addWidget(settingRow(tr("HDR to SDR"), m_hdr, tr("Turn on if an HDR video looks washed out and grey")));
     connect(m_hdr, &ToggleSwitch::toggled, this, [this](bool on) { m_video->setHdrToneMapping(on); });
@@ -924,10 +970,34 @@ QWidget *QuickSettings::buildSubtitles()
     // Each control writes its field and saves; the look itself needs the item
     // reopened (VLC reads it once), except the position, which applies live.
     auto styleChanged = [] { fx().commit(Effects::SubtitleStyle); };
-    auto *font = new Dropdown;
-    font->setFixedWidth(200);
-    font->addItems(QFontDatabase::families());
-    font->setCurrentText(fx().data().subFont);
+    class LazyFontDropdown : public Dropdown {
+    public:
+        explicit LazyFontDropdown(const QString &initial) {
+            setFixedWidth(200);
+            if (!initial.isEmpty())
+                addItem(initial);
+        }
+        void setFontName(const QString &name) {
+            if (!m_loaded && findText(name) < 0 && !name.isEmpty())
+                addItem(name);
+            setCurrentText(name);
+        }
+        void showPopup() override {
+            if (!m_loaded) {
+                m_loaded = true;
+                const QString cur = currentText();
+                const QSignalBlocker b(this);
+                clear();
+                addItems(QFontDatabase::families());
+                if (!cur.isEmpty())
+                    setCurrentText(cur);
+            }
+            Dropdown::showPopup();
+        }
+    private:
+        bool m_loaded = false;
+    };
+    auto *font = new LazyFontDropdown(fx().data().subFont);
     b->addWidget(settingRow(tr("Font"), font));
     connect(font, &QComboBox::currentTextChanged, this, [styleChanged](const QString &f) {
         fx().d().subFont = f;
@@ -1095,7 +1165,7 @@ QWidget *QuickSettings::buildSubtitles()
             return;
         const EffectsData &e = fx().data();
         const QSignalBlocker b1(font), b2(thickness), b3(ownStyle), b4(textColor), b5(outline);
-        font->setCurrentText(e.subFont);
+        font->setFontName(e.subFont);
         thickness->setCurrentIndex(qMax(0, thickness->findData(e.subOutlineThickness)));
         ownStyle->setChecked(e.subEmbeddedStyle);
         textColor->setColor(e.subColor);
@@ -1160,6 +1230,8 @@ void QuickSettings::refreshTracks()
 {
     m_refreshing = true;
     auto fill = [](Dropdown *d, const QList<Player::Track> &tracks, int current, const QString &none) {
+        if (!d)
+            return;
         d->clear();
         if (tracks.isEmpty())
             d->addItem(none, -1);
@@ -1169,23 +1241,30 @@ void QuickSettings::refreshTracks()
         d->setCurrentIndex(idx < 0 ? 0 : idx);
         d->setEnabled(!tracks.isEmpty());
     };
-    fill(m_videoTrack, m_player->videoTracks(), m_player->videoTrack(), tr("No video"));
-    QList<QPair<QString, QVariant>> audio;
-    for (const auto &t : m_player->audioTracks())
-        audio.append({t.id < 0 ? tr("None") : t.name, t.id});
-    m_audioList->setItems(audio, m_player->audioTrack());
-    // Subtitles: "None" sits with the file's own tracks; files are listed apart.
-    const int sub = m_player->subtitleTrack();
-    QList<QPair<QString, QVariant>> inside{{tr("None"), -1}}, files;
-    for (const auto &t : m_player->subtitleTrackList())
-        (t.external ? files : inside).append({t.name, t.id});
-    m_subEmbedded->setItems(inside, sub);
-    m_subExternal->setItems(files, sub);
+    if (m_videoTrack)
+        fill(m_videoTrack, m_player->videoTracks(), m_player->videoTrack(), tr("No video"));
+    if (m_audioList) {
+        QList<QPair<QString, QVariant>> audio;
+        for (const auto &t : m_player->audioTracks())
+            audio.append({t.id < 0 ? tr("None") : t.name, t.id});
+        m_audioList->setItems(audio, m_player->audioTrack());
+    }
+    if (m_subEmbedded && m_subExternal) {
+        // Subtitles: "None" sits with the file's own tracks; files are listed apart.
+        const int sub = m_player->subtitleTrack();
+        QList<QPair<QString, QVariant>> inside{{tr("None"), -1}}, files;
+        for (const auto &t : m_player->subtitleTrackList())
+            (t.external ? files : inside).append({t.name, t.id});
+        m_subEmbedded->setItems(inside, sub);
+        m_subExternal->setItems(files, sub);
+    }
     m_refreshing = false;
 }
 
 void QuickSettings::refreshDevices()
 {
+    if (!m_deviceList)
+        return;
     const QString current = m_player->audioDevice();
     QList<QPair<QString, QVariant>> items;
     for (const auto &d : m_player->audioDevices())
@@ -1196,20 +1275,33 @@ void QuickSettings::refreshDevices()
 void QuickSettings::refreshValues()
 {
     m_refreshing = true;
-    m_speed->setValue(m_player->rate());
-    m_speedBox->setText(QString("%1×").arg(m_player->rate(), 0, 'f', 2));
-    m_aspect->setCurrentText(m_video->aspectRatio());
-    m_deinterlace->setCurrentIndex(qMax(0, m_deinterlace->findData(m_player->deinterlace())));
-    m_stereo->setCurrentIndex(qMax(0, m_stereo->findData(m_player->stereoMode())));
-    m_audioDelay->setValue(double(m_player->audioDelay()));
-    m_audioDelayBox->setText(QString("%1 s").arg(m_player->audioDelay() / 1000.0, 0, 'f', 3));
-    m_subDelay->setValue(double(m_player->subtitleDelay()));
-    m_subDelayBox->setText(QString("%1 s").arg(m_player->subtitleDelay() / 1000.0, 0, 'f', 3));
-    m_subSpeed->setValue(m_player->subtitleSpeed());
-    m_subSpeedBox->setText(QString("%1 fps").arg(m_player->subtitleSpeed(), 0, 'f', 3));
-    m_subDuration->setValue(m_player->subtitleDurationFactor());
-    m_subDurationBox->setText(QString::number(m_player->subtitleDurationFactor(), 'f', 3));
-    {
+    if (m_speed && m_speedBox) {
+        m_speed->setValue(m_player->rate());
+        m_speedBox->setText(QString("%1×").arg(m_player->rate(), 0, 'f', 2));
+    }
+    if (m_aspect)
+        m_aspect->setCurrentText(m_video->aspectRatio());
+    if (m_deinterlace)
+        m_deinterlace->setCurrentIndex(qMax(0, m_deinterlace->findData(m_player->deinterlace())));
+    if (m_stereo)
+        m_stereo->setCurrentIndex(qMax(0, m_stereo->findData(m_player->stereoMode())));
+    if (m_audioDelay && m_audioDelayBox) {
+        m_audioDelay->setValue(double(m_player->audioDelay()));
+        m_audioDelayBox->setText(QString("%1 s").arg(m_player->audioDelay() / 1000.0, 0, 'f', 3));
+    }
+    if (m_subDelay && m_subDelayBox) {
+        m_subDelay->setValue(double(m_player->subtitleDelay()));
+        m_subDelayBox->setText(QString("%1 s").arg(m_player->subtitleDelay() / 1000.0, 0, 'f', 3));
+    }
+    if (m_subSpeed && m_subSpeedBox) {
+        m_subSpeed->setValue(m_player->subtitleSpeed());
+        m_subSpeedBox->setText(QString("%1 fps").arg(m_player->subtitleSpeed(), 0, 'f', 3));
+    }
+    if (m_subDuration && m_subDurationBox) {
+        m_subDuration->setValue(m_player->subtitleDurationFactor());
+        m_subDurationBox->setText(QString::number(m_player->subtitleDurationFactor(), 'f', 3));
+    }
+    if (m_rotate && m_flipH && m_flipV && m_hdr && m_zoom) {
         const QSignalBlocker b1(m_rotate), b2(m_flipH), b3(m_flipV), b4(m_hdr);
         m_rotate->setCurrentIndex(m_video->rotation());
         m_flipH->setChecked(m_video->flipH());

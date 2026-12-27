@@ -1,5 +1,6 @@
 #include "datafile.h"
 #include "subtitleoverlay.h"
+#include "subtitlecues.h"
 #include "filedialogs.h"
 #include "library.h"
 #include "netfeeds.h"
@@ -168,7 +169,7 @@ SubtitleOverlay::SubtitleOverlay(Player *player, QWidget *parent)
     head->addStretch();
     auto *closeButton = new IconButton("close");
     closeButton->setToolTip(tr("Close (Esc)"));
-    connect(closeButton, &IconButton::clicked, this, &SubtitleOverlay::close);
+    connect(closeButton, &IconButton::clicked, this, &SubtitleOverlay::dismiss);
     head->addWidget(closeButton);
     v->addLayout(head);
 
@@ -379,6 +380,9 @@ void SubtitleOverlay::rebuild()
 {
     ++m_generation;
     m_downloading = -1;
+    OpenSubtitles::instance().cancelQueued();
+    if (m_linkReply)
+        m_linkReply->abort();
     for (Row &r : m_items)
         delete r.view;
     m_items.clear();
@@ -434,6 +438,7 @@ void SubtitleOverlay::searchAll()
     for (int i = 0; i < m_items.size(); ++i) {
         Row &row = m_items[i];
         row.results.clear();
+        row.subtitle.clear();
         row.chosen = -1;
         row.state = Row::Searching;
         updateRow(i);
@@ -669,13 +674,16 @@ bool SubtitleOverlay::save(Row &row, const QByteArray &data, const QString &file
         QDir().mkpath(dir);
     }
     const QString target = dir + "/" + name;
-    if (QFileInfo(row.subtitle).absoluteFilePath() != QFileInfo(target).absoluteFilePath()) {
+    const bool sameSource = Source(m_source->currentIndex()) == FromComputer && !row.subtitle.isEmpty() &&
+                            QFileInfo(row.subtitle).absoluteFilePath() == QFileInfo(target).absoluteFilePath();
+    if (!sameSource) {
         if (!DataFile::write(target, data)) {
             row.state = Row::Failed;
             row.note = tr("Couldn't save %1").arg(target);
             return false;
         }
     }
+    SubtitleCues::instance().invalidate(target);
     row.subtitle = target;
     row.state = Row::Done;
     // Playing now: load it straight away.
@@ -741,6 +749,7 @@ void SubtitleOverlay::fetchLink()
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(30000);
     m_downloading = 0;
+    m_items[0].subtitle.clear();
     m_items[0].state = Row::Working;
     updateRow(0);
     updateFooter();
@@ -766,9 +775,12 @@ void SubtitleOverlay::fetchLink()
         m_downloading = -1;
         Row &r = m_items[0];
         const QByteArray data = reply->property("tooBig").toBool() ? QByteArray() : reply->readAll();
-        // A subtitle is text; refuse pages and archives.
+        // A subtitle is text; refuse HTML pages and binary archives, while allowing UTF-16 and SAMI (.smi).
         const QByteArray head = data.left(512);
-        const bool binary = head.contains('\0') || head.startsWith("PK") || head.trimmed().startsWith("<");
+        const bool utf16Bom = head.startsWith("\xFF\xFE") || head.startsWith("\xFE\xFF");
+        const QByteArray trimmedLower = head.trimmed().toLower();
+        const bool htmlPage = trimmedLower.startsWith("<!doctype") || trimmedLower.startsWith("<html");
+        const bool binary = (!utf16Bom && head.contains('\0')) || head.startsWith("PK") || htmlPage;
         if (reply->property("tooBig").toBool() || reply->error() != QNetworkReply::NoError || data.isEmpty() ||
             data.size() > 20 * 1024 * 1024 || binary) {
             r.state = Row::Failed;

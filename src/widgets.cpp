@@ -156,7 +156,7 @@ void IconButton::paintEvent(QPaintEvent *)
     if (m_chevron != 0) {
         const QColor col = m_hover ? c.text : c.textMuted;
         const QString chevName = m_chevron > 0 ? QStringLiteral("chevron-down")
-                                               : (rtl ? QStringLiteral("chevron-right") : QStringLiteral("chevron-right"));
+                                               : (rtl ? QStringLiteral("chevron-left") : QStringLiteral("chevron-right"));
         const QPixmap chev = theme().pixmap(chevName, col, mark, devicePixelRatioF());
         p.drawPixmap(QPointF(markX, (height() - mark) / 2.0), chev);
     }
@@ -260,6 +260,7 @@ void SliderBar::setRange(double min, double max)
     m_min = min;
     m_max = max > min ? max : min + 1;
     m_value = qBound(m_min, m_value, m_max);
+    m_lastPaintPx = -1;
     update();
 }
 
@@ -269,6 +270,16 @@ void SliderBar::setValue(double value)
     if (qFuzzyCompare(value + 1.0, m_value + 1.0))
         return;
     m_value = value;
+    if (!isVisible() || (window() && window()->isMinimized()))
+        return;
+    const QRectF t = trackRect();
+    const qreal dpr = devicePixelRatioF();
+    const double span = m_orientation == Qt::Horizontal ? t.width() : t.height();
+    const int spanPx = qRound(span * dpr);
+    const double ratio = (m_value - m_min) / (m_max - m_min);
+    const int px = qRound(ratio * span * dpr);
+    if (!m_dragging && m_hoverX < 0 && m_lastPaintPx >= 0 && spanPx == m_lastPaintSpan && px == m_lastPaintPx)
+        return;
     update();
 }
 
@@ -323,6 +334,7 @@ void SliderBar::userSet(double v)
     if (qFuzzyCompare(v + 1.0, m_value + 1.0))
         return;
     m_value = v;
+    m_lastPaintPx = -1;
     update();
     emit valueChanged(v);
 }
@@ -335,55 +347,66 @@ void SliderBar::paintEvent(QPaintEvent *)
     const QRectF t = trackRect();
     const bool horizontal = m_orientation == Qt::Horizontal;
     const double ratio = (m_value - m_min) / (m_max - m_min);
+    const qreal dpr = devicePixelRatioF();
+    const double span = horizontal ? t.width() : t.height();
+    m_lastPaintSpan = qRound(span * dpr);
+    m_lastPaintPx = qRound(ratio * span * dpr);
     const QColor accent = !isEnabled() ? QColor(0x80, 0x80, 0x80) : theme().accent();
     const QColor fill = !isEnabled() ? c.surface : theme().accentFill();
 
     if (horizontal && !m_wave.isEmpty()) {
         // Waveform: thin bars, played part in the accent colour, with a slim
-        // accent line for the position. Pre-bin peaks per width and batch into paths.
+        // accent line for the position. Cache a single QPainterPath per size
+        // and clip-fill played/unplayed/hover regions (zero per-frame path build).
         const qreal pitch = 3.5, barW = 2;
         const int bars = qMax(1, int((t.width() + pitch - barW) / pitch));
-        if (m_binnedWidth != bars) {
-            m_binnedWidth = bars;
-            m_binned.resize(bars);
-            const qsizetype n = m_wave.size();
-            for (int i = 0; i < bars; ++i) {
-                const qsizetype from = qint64(i) * n / bars;
-                const qsizetype to = qMax<qsizetype>(from + 1, qint64(i + 1) * n / bars);
-                float v = 0;
-                for (qsizetype j = from; j < to && j < n; ++j)
-                    v = qMax(v, m_wave[j]);
-                m_binned[i] = v;
+        if (m_binnedWidth != bars || m_wavePathRect != t) {
+            if (m_binnedWidth != bars) {
+                m_binnedWidth = bars;
+                m_binned.resize(bars);
+                const qsizetype n = m_wave.size();
+                for (int i = 0; i < bars; ++i) {
+                    const qsizetype from = qint64(i) * n / bars;
+                    const qsizetype to = qMax<qsizetype>(from + 1, qint64(i + 1) * n / bars);
+                    float v = 0;
+                    for (qsizetype j = from; j < to && j < n; ++j)
+                        v = qMax(v, m_wave[j]);
+                    m_binned[i] = v;
+                }
             }
+            m_wavePath = QPainterPath();
+            const qreal x0 = t.left() + (t.width() - ((bars - 1) * pitch + barW)) / 2;
+            const qreal full = t.height() - 2;
+            const qreal cy = t.center().y();
+            for (int i = 0; i < bars; ++i) {
+                const qreal h = qMax<qreal>(2, m_binned[i] * full);
+                m_wavePath.addRoundedRect(QRectF(x0 + i * pitch, cy - h / 2, barW, h), 1, 1);
+            }
+            m_wavePathRect = t;
         }
-        const qreal x0 = t.left() + (t.width() - ((bars - 1) * pitch + barW)) / 2;
         const qreal posX = t.left() + ratio * t.width();
-        const qreal full = t.height() - 2;
-        const qreal cy = t.center().y();
         const QColor rest = c.textMuted;
         const QColor hoverRest = c.textDim;
         const QColor hoverPlayed = accent.lighter(130);
-        QPainterPath playedPath, hoverPlayedPath, restPath, hoverRestPath;
-        for (int i = 0; i < bars; ++i) {
-            const qreal h = qMax<qreal>(2, m_binned[i] * full);
-            const qreal x = x0 + i * pitch;
-            const QRectF r(x, cy - h / 2, barW, h);
-            const bool played = x + barW / 2 <= posX;
-            const bool hovered = m_hoverX >= 0 && ((x >= posX && x <= m_hoverX) || (x <= posX && x >= m_hoverX));
-            if (played)
-                (hovered ? hoverPlayedPath : playedPath).addRoundedRect(r, 1, 1);
-            else
-                (hovered ? hoverRestPath : restPath).addRoundedRect(r, 1, 1);
-        }
         p.setPen(Qt::NoPen);
-        if (!restPath.isEmpty())
-            p.fillPath(restPath, rest);
-        if (!hoverRestPath.isEmpty())
-            p.fillPath(hoverRestPath, hoverRest);
-        if (!playedPath.isEmpty())
-            p.fillPath(playedPath, accent);
-        if (!hoverPlayedPath.isEmpty())
-            p.fillPath(hoverPlayedPath, hoverPlayed);
+        // Unplayed region
+        p.save();
+        p.setClipRect(QRectF(posX, 0, width() - posX, height()));
+        p.fillPath(m_wavePath, rest);
+        if (m_hoverX > posX) {
+            p.setClipRect(QRectF(posX, 0, m_hoverX - posX, height()));
+            p.fillPath(m_wavePath, hoverRest);
+        }
+        p.restore();
+        // Played region
+        p.save();
+        p.setClipRect(QRectF(0, 0, posX, height()));
+        p.fillPath(m_wavePath, accent);
+        if (m_hoverX >= 0 && m_hoverX < posX) {
+            p.setClipRect(QRectF(m_hoverX, 0, posX - m_hoverX, height()));
+            p.fillPath(m_wavePath, hoverPlayed);
+        }
+        p.restore();
         p.setBrush(accent);
         p.drawRoundedRect(QRectF(qBound(t.left(), posX - 1.5, t.right() - 3), t.top() - 2, 3, t.height() + 4), 1.5, 1.5);
         return;

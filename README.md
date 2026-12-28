@@ -12,9 +12,9 @@
 
 <br>
 
-![Konos Media Player](docs/screenshot.png)
+![Konos Media Player — Home Dashboard](docs/media/home-dashboard.jpg)
 
-[Install](#installation-arch-linux--omarchy) · [Features](#features-konos-10-stable) · [Konos vs. VLC](#what-sets-konos-apart-from-vlc) · [Konos 2.0 Beta](#konos-20-beta-dev20) · [Dependencies](#dependencies) · [Building](#building-and-testing) · [Shortcuts](#keyboard-shortcuts)
+[Screenshots](#screenshots) · [Install](#installation-arch-linux--omarchy) · [Features](#features-konos-10-stable) · [Konos vs. VLC](#what-sets-konos-apart-from-vlc) · [Konos 2.0 Beta](#konos-20-beta-dev20) · [Dependencies](#dependencies) · [Building](#building-and-testing) · [Shortcuts](#keyboard-shortcuts)
 
 </div>
 
@@ -53,6 +53,38 @@ The visual design was inspired by [Juxtopposed](https://www.youtube.com/@juxtopp
 
 ---
 
+## Screenshots
+
+### Music Visualizer & Spinning Vinyl
+![Music playback with spinning vinyl and 60 FPS FFT visualizer](docs/media/music-visualizer.gif)
+
+### Queue & Video Playback
+![Queue management and native video playback](docs/media/queue-video-playback.gif)
+
+### Library & Playback
+
+| | |
+| :---: | :---: |
+| ![Videos Local Library with custom folder box art](docs/media/videos-box-art.jpg)<br><sub>**Videos → Local Library** with custom folder box art</sub> | ![Music Artists grid with floating Mini Player and Queue](docs/media/music-artists.jpg)<br><sub>**Music → Artists** with artist images, Queue, and floating Mini Player</sub> |
+| ![Inline expandable album tracklist](docs/media/music-album-tracks.jpg)<br><sub>**Inline Album Tracklist** inside an artist's discography</sub> | ![Video player with seek-bar hover thumbnail preview](docs/media/video-seek-preview.jpg)<br><sub>**Seek-Bar Hover Preview** with compact Home sidebar and Queue</sub> |
+| ![Video and disc playback](docs/media/video-playback.jpg)<br><sub>**Video & Disc Playback** with compact Series sidebar</sub> | ![Home Dashboard](docs/media/home-dashboard.jpg)<br><sub>**Home Dashboard** with Favorite Artists, Albums, Videos, Continue Watching & Listen Again</sub> |
+
+<details>
+<summary><strong>Quick Controls, Context Menu &amp; Mini Player</strong></summary>
+<br>
+
+| Audio Drawer | Subtitles Drawer | Playback Drawer |
+| :---: | :---: | :---: |
+| <img src="docs/media/quick-audio.png" alt="Audio Quick Settings" width="260"> | <img src="docs/media/quick-subtitles.png" alt="Subtitles Quick Settings" width="260"> | <img src="docs/media/quick-playback.png" alt="Playback Quick Settings" width="260"> |
+
+| Right-Click Menu | Floating Mini Player |
+| :---: | :---: |
+| <img src="docs/media/context-menu.png" alt="Playback Context Menu" width="380"> | <img src="docs/media/mini-player.png" alt="Floating Mini Player" width="320"> |
+
+</details>
+
+---
+
 ## What Sets Konos Apart from VLC
 
 | Capability | Classic VLC 3 | Konos 1.0 (Stable) | Konos 2.0 (Beta · `dev/2.0`) |
@@ -85,8 +117,8 @@ The visual design was inspired by [Juxtopposed](https://www.youtube.com/@juxtopp
 - **Library & tag management:** built-in metadata tag editor (via TagLib), custom album cover & artist image pickers, online artwork lookup, and distinct **Remove from Library** (non-destructive) vs. **Delete Permanently** (highlighted in red, with empty-folder cleanup) actions for songs, albums, and entire artists.
 
 ### Library, Discovery & Organization
-- **Home dashboard:** Favorites, Continue Watching (with resume position), Recently Played (separating music and videos), Listen Again, and Frequently Visited Folders.
-- **Collapsible Videos sidebar:** quick access to your **Videos** folder, live hot-plugged **Mounted Drives** (USBs and external storage), and inserted optical **Disks**.
+- **Home dashboard:** Favorite Artists, Favorite Albums, Favorite Videos, Continue Watching (with resume position), Listen Again, and Frequently Visited Folders.
+- **Collapsible Videos sidebar:** quick access to your **Local Library** (with automatic & custom folder box art and non-destructive item removal), live hot-plugged **Mounted Drives** (USBs and external storage), and inserted optical **Disks**.
 - **Right-hand player panel:** **Queue** (reorderable, shuffle, repeat, save playlist), **Bookmarks**, and **Chapters**, plus a floating **Mini Player** when browsing the library.
 - **Profiles:** switchable workspaces (**Movies**, **Shows**, **Music**, **Work**) with isolated playback, audio/video effects, and interface preferences.
 
@@ -130,7 +162,7 @@ Konos 2.0 completes the transition from a VLC overhaul into a **100% independent
 - **Zero VLC footprint:** drops `libvlc`, `libvlccore`, `vlcvars`, `libpulse`, and all ~18 VLC plugin packages from both build and runtime.
 - **Hardware decoding stays on with subtitles:** styled ASS/SSA, PGS, and VobSub tracks composite directly over VA-API frames in OpenGL.
 - **Instant DSP & visualizer response:** live `libavfilter` DSP updates without restarting playback, plus a direct PCM tap driving the 60 FPS FFT visualizer with zero audio-server loopback lag.
-- **Clean, verified core:** compiles with `-Wall -Wextra` at zero warnings and ships with **81 passing headless unit tests**.
+- **Clean, verified core:** compiles with `-Wall -Wextra` at zero warnings and ships with **84 passing headless unit tests**.
 
 ### Trying the 2.0 Beta
 

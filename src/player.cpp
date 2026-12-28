@@ -2,6 +2,7 @@
 #include "audiospectrum.h"
 #include "library.h"
 #include "disc.h"
+#include "nativeaudio.h"
 #include "prefs.h"
 #include "subtitlecues.h"
 #include "version.h"
@@ -162,11 +163,62 @@ Player::Player(QObject *parent) : QObject(parent)
     m_overlayCheckTimer.setSingleShot(true);
     connect(&m_overlayCheckTimer, &QTimer::timeout, this, &Player::checkOverlayDecoding);
 
+    // Phase 1 native audio engine (FFmpeg 9 + PipeWire).
+    m_nativeAudio = new NativeAudioPlayer(this);
+    m_nativeAudio->setVolume(m_volume);
+    m_nativeAudio->setMuted(m_muted);
+    m_nativeAudio->setRate(m_rate);
+    connect(m_nativeAudio, &NativeAudioPlayer::stateChanged, this, [this](NativeAudioPlayer::State s) {
+        if (!m_useNativeAudio)
+            return;
+        setState(static_cast<Player::State>(int(s)));
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::timeChanged, this, [this](qint64 ms) {
+        if (!m_useNativeAudio)
+            return;
+        m_lastTime = ms;
+        emit timeChanged(ms);
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::seeked, this, [this](qint64 ms) {
+        if (!m_useNativeAudio)
+            return;
+        m_lastTime = ms;
+        emit seeked(ms);
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::lengthChanged, this, [this](qint64 ms) {
+        if (!m_useNativeAudio)
+            return;
+        m_length = ms;
+        emit lengthChanged(ms);
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::endReached, this, [this] {
+        if (!m_useNativeAudio)
+            return;
+        emit endReached();
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::metaChanged, this, [this] {
+        if (!m_useNativeAudio)
+            return;
+        m_title = m_nativeAudio->title();
+        m_artist = m_nativeAudio->artist();
+        m_album = m_nativeAudio->album();
+        m_artwork = m_nativeAudio->artworkPath();
+        emit metaChanged();
+    });
+    connect(m_nativeAudio, &NativeAudioPlayer::errorOccurred, this, [this](const QString &msg) {
+        if (!m_useNativeAudio)
+            return;
+        m_error = msg;
+        emit errorOccurred(msg);
+    });
+
     createInstance();
 }
 
 Player::~Player()
 {
+    if (m_nativeAudio)
+        m_nativeAudio->stop();
     destroyInstance();
 }
 
@@ -656,10 +708,99 @@ bool Player::hasVideo() const
 // ---------------------------------------------------------------------------
 // Transport
 
+bool Player::canUseNativeAudio(const QString &location) const
+{
+    if (location.isEmpty() || m_recording || m_renderer)
+        return false;
+    if (Disc::isDiscLocation(location))
+        return false;
+    // Legacy VLC-only audio filter chains (compressor/spatializer/widen/normalize)
+    // move to native libavfilter in Phase 4; 10-band EQ, tempo, ReplayGain, and
+    // stereo routing already run natively in Phase 1.
+    if (!audioChain().isEmpty())
+        return false;
+    const QUrl url(location);
+    const bool isUrl = url.isValid() && url.scheme().size() > 1;
+    if (isUrl && !url.isLocalFile()) {
+        const QString scheme = url.scheme().toLower();
+        return (scheme == QLatin1String("http") || scheme == QLatin1String("https")) &&
+               Library::isAudioFile(url.path());
+    }
+    const QString localPath = (isUrl && url.isLocalFile()) ? url.toLocalFile() : location;
+    return Library::isAudioFile(localPath) && QFileInfo::exists(localPath);
+}
+
+void Player::setPcmTap(PipeWireOut::PcmTap tap)
+{
+    if (m_nativeAudio)
+        m_nativeAudio->setPcmTap(std::move(tap));
+}
+
 void Player::open(const QString &location, qint64 startMs, bool startPaused)
 {
     if (!m_mp)
         return;
+
+    if (canUseNativeAudio(location)) {
+        const bool newItem = location != m_location;
+        m_restartTimer.stop();
+        m_overlayCheckTimer.stop();
+        if (!m_useNativeAudio) {
+            const bool hadVideo = hasVideo();
+            m_eventGen.fetch_add(1, std::memory_order_release);
+            libvlc_media_player_stop(m_mp);
+            m_eventGen.fetch_add(1, std::memory_order_release);
+            if (hadVideo) {
+                {
+                    QMutexLocker lock(&m_frameMutex);
+                    m_width = m_height = m_displayWidth = m_displayHeight = 0;
+                    m_frontFrame.reset();
+                    m_frontSerial = 0;
+                }
+                emit videoSizeChanged(QSize());
+            }
+        }
+        m_useNativeAudio = true;
+        if (newItem) {
+            m_slaves.clear();
+            m_subDelay = 0;
+            m_subSpeed = 1.0f;
+            m_subDuration = 0.0f;
+            m_audioDelay = 0;
+            m_pendingAudioTrack = m_pendingSubTrack = -2;
+            m_pendingTitle = m_pendingChapter = -1;
+            m_forceSoftware = false;
+        }
+        m_deferredPlay = false;
+        m_sessionRestored = false;
+        m_nativeSubTrack = -1;
+        m_nativeSubKey.clear();
+        m_location = location;
+        m_title.clear();
+        m_artist.clear();
+        m_album.clear();
+        m_artwork.clear();
+        m_length = 0;
+        m_lastTime = startMs;
+        setInMenu(false);
+
+        const bool prevVisualActive = m_visualActive;
+        m_visualActive = !m_visualizer.isEmpty();
+        m_nativeAudio->setVolume(m_volume);
+        m_nativeAudio->setMuted(m_muted);
+        m_nativeAudio->setRate(m_rate);
+        emit mediaChanged();
+        if (prevVisualActive != m_visualActive)
+            emit visualizerChanged();
+        m_nativeAudio->open(location, startMs, startPaused);
+        return;
+    }
+
+    if (m_useNativeAudio) {
+        m_useNativeAudio = false;
+        m_nativeAudio->stop();
+    }
+
     QString mrl = location;
     int cdTrack = 0;
     if (location.startsWith("cdda://") && location.contains('#')) {
@@ -965,7 +1106,15 @@ void Player::setRenderer(libvlc_renderer_item_t *item)
 
 void Player::restart()
 {
-    if (m_location.isEmpty() || !m_mp)
+    if (m_location.isEmpty())
+        return;
+    if (m_useNativeAudio) {
+        const qint64 at = time();
+        const bool paused = m_state == Paused;
+        open(m_location, at, paused);
+        return;
+    }
+    if (!m_mp)
         return;
     const bool disc = isDisc();
     const bool videoDisc = disc && !m_location.startsWith(QLatin1String("cdda://"));
@@ -983,6 +1132,10 @@ void Player::restart()
 
 void Player::play()
 {
+    if (m_useNativeAudio) {
+        m_nativeAudio->play();
+        return;
+    }
     if (!m_mp)
         return;
     if (m_deferredPlay) {
@@ -1001,6 +1154,10 @@ void Player::play()
 
 void Player::pause()
 {
+    if (m_useNativeAudio) {
+        m_nativeAudio->pause();
+        return;
+    }
     if (m_deferredPlay)
         return;
     if (m_mp && libvlc_media_player_can_pause(m_mp))
@@ -1017,13 +1174,19 @@ void Player::togglePause()
 
 void Player::stop()
 {
-    if (!m_mp)
-        return;
     m_restartTimer.stop();
     m_overlayCheckTimer.stop();
     m_deferredPlay = false;
     m_nativeSubTrack = -1;
     m_nativeSubKey.clear();
+    if (m_useNativeAudio) {
+        m_nativeAudio->stop();
+        setInMenu(false);
+        setState(Stopped);
+        return;
+    }
+    if (!m_mp)
+        return;
     m_eventGen.fetch_add(1, std::memory_order_release);
     libvlc_media_player_stop(m_mp);
     m_eventGen.fetch_add(1, std::memory_order_release);
@@ -1033,6 +1196,8 @@ void Player::stop()
 
 qint64 Player::time() const
 {
+    if (m_useNativeAudio)
+        return m_nativeAudio->time();
     if (!m_mp)
         return 0;
     if (m_deferredPlay)
@@ -1043,6 +1208,8 @@ qint64 Player::time() const
 
 float Player::position() const
 {
+    if (m_useNativeAudio)
+        return m_length > 0 ? float(m_nativeAudio->time()) / float(m_length) : 0.0f;
     if (m_deferredPlay)
         return m_length > 0 ? float(m_lastTime) / float(m_length) : 0.0f;
     return m_mp ? libvlc_media_player_get_position(m_mp) : 0.0f;
@@ -1050,6 +1217,8 @@ float Player::position() const
 
 bool Player::isSeekable() const
 {
+    if (m_useNativeAudio)
+        return m_nativeAudio->isSeekable() || (m_state == Paused && m_length > 0);
     if (m_deferredPlay)
         return m_length > 0;
     return m_mp && libvlc_media_player_is_seekable(m_mp);
@@ -1057,6 +1226,18 @@ bool Player::isSeekable() const
 
 void Player::seek(qint64 ms)
 {
+    if (m_useNativeAudio) {
+        if (m_state == Ended || m_state == Stopped) {
+            if (!m_location.isEmpty())
+                open(m_location, qMax<qint64>(0, ms));
+            return;
+        }
+        const qint64 maxMs = m_length > 250 ? m_length - 250 : m_length > 0 ? m_length - 1 : qMax<qint64>(0, ms);
+        ms = qBound<qint64>(0, ms, maxMs);
+        m_lastTime = ms;
+        m_nativeAudio->seek(ms);
+        return;
+    }
     if (!m_mp)
         return;
     if (m_deferredPlay) {
@@ -1089,6 +1270,8 @@ void Player::setVolume(int volume)
 {
     volume = qBound(0, volume, 125);
     m_volume = volume;
+    if (m_nativeAudio)
+        m_nativeAudio->setVolume(volume);
     if (m_mp)
         libvlc_audio_set_volume(m_mp, volume);
     prefs().set("audio/volume", volume);
@@ -1100,6 +1283,8 @@ void Player::setVolume(int volume)
 void Player::setMuted(bool muted)
 {
     m_muted = muted;
+    if (m_nativeAudio)
+        m_nativeAudio->setMuted(muted);
     if (m_mp)
         libvlc_audio_set_mute(m_mp, muted);
     prefs().set("audio/muted", muted);
@@ -1109,6 +1294,8 @@ void Player::setMuted(bool muted)
 void Player::setRate(float rate)
 {
     m_rate = qBound(0.25f, rate, 4.0f);
+    if (m_nativeAudio)
+        m_nativeAudio->setRate(m_rate);
     if (m_mp)
         libvlc_media_player_set_rate(m_mp, m_rate);
     emit rateChanged(m_rate);
@@ -1173,6 +1360,22 @@ QList<Player::SubtitleTrack> Player::subtitleTrackList() const
 QList<Player::TrackInfo> Player::trackInfo() const
 {
     QList<TrackInfo> out;
+    if (m_useNativeAudio) {
+        const NativeAudioPlayer::TrackMeta tm = m_nativeAudio->trackMeta();
+        if (!tm.codec.isEmpty() || tm.channels > 0 || tm.sampleRate > 0) {
+            TrackInfo info;
+            info.type = TrackInfo::Audio;
+            info.id = 0;
+            info.codec = tm.codec;
+            info.language = tm.language;
+            info.description = tm.description;
+            info.channels = tm.channels;
+            info.sampleRate = tm.sampleRate;
+            info.bitrate = tm.bitrate;
+            out.append(info);
+        }
+        return out;
+    }
     if (!m_mp)
         return out;
     libvlc_media_t *media = libvlc_media_player_get_media(m_mp);
@@ -1268,6 +1471,12 @@ void Player::setVisualizer(const QString &mode)
 QList<Player::AudioDevice> Player::audioDevices() const
 {
     QList<AudioDevice> out;
+    if (m_useNativeAudio) {
+        out.append({QString(), tr("Automatic")});
+        for (const auto &[id, name] : PipeWireOut::listDevices())
+            out.append({id, name});
+        return out;
+    }
     if (!m_mp)
         return out;
     libvlc_audio_output_device_t *list = libvlc_audio_output_device_enum(m_mp);
@@ -1281,6 +1490,8 @@ QList<Player::AudioDevice> Player::audioDevices() const
 
 QString Player::audioDevice() const
 {
+    if (m_useNativeAudio)
+        return m_nativeAudio->audioDevice();
     if (!m_mp)
         return {};
     char *id = libvlc_audio_output_device_get(m_mp);
@@ -1292,6 +1503,8 @@ QString Player::audioDevice() const
 void Player::setAudioDevice(const QString &id)
 {
     prefs().set("audio/device", id);
+    if (m_nativeAudio)
+        m_nativeAudio->setAudioDevice(id);
     if (m_mp)
         libvlc_audio_output_device_set(m_mp, nullptr, id.toUtf8().constData());
 }
@@ -1575,11 +1788,15 @@ void Player::setSubtitleDurationFactor(float factor)
 
 int Player::stereoMode() const
 {
+    if (m_useNativeAudio)
+        return m_nativeAudio->stereoMode();
     return m_mp ? libvlc_audio_get_channel(m_mp) : 0;
 }
 
 void Player::setStereoMode(int mode)
 {
+    if (m_nativeAudio)
+        m_nativeAudio->setStereoMode(mode);
     if (m_mp)
         libvlc_audio_set_channel(m_mp, mode);
 }
@@ -1742,6 +1959,15 @@ void Player::applySubtitleFilter(void *o)
 
 void Player::applyEffects(Effects::Group group)
 {
+    if (m_useNativeAudio) {
+        if (group == Effects::Equalizer) {
+            m_nativeAudio->markFiltersDirty();
+        } else if (group == Effects::AudioFilters && !audioChain().isEmpty() && hasMedia() &&
+                   m_state != Stopped && m_state != Ended) {
+            restart(); // switch to libVLC for compressor/spatializer until Phase 4
+        }
+        return;
+    }
     if (!m_mp)
         return;
     switch (group) {

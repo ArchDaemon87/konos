@@ -510,10 +510,33 @@ void AudioSpectrum::setActive(bool active)
         return;
     m_active = active;
     m_reconnectTimer.stop();
-    if (active)
+    if (active && !m_directFeed)
         startCapture();
     else
         stopCapture();
+}
+
+void AudioSpectrum::setDirectFeed(bool direct)
+{
+    if (m_directFeed == direct)
+        return;
+    m_directFeed = direct;
+    m_reconnectTimer.stop();
+    if (m_directFeed) {
+        stopCapture();
+    } else if (m_active) {
+        m_sampleRate.store(kSampleRate, std::memory_order_relaxed);
+        startCapture();
+    }
+}
+
+void AudioSpectrum::pushDirectSamples(const float *samples, int count, int sampleRate)
+{
+    if (!m_directFeed || !m_active || !m_playing)
+        return;
+    if (sampleRate >= 8000 && sampleRate <= 384000)
+        m_sampleRate.store(sampleRate, std::memory_order_relaxed);
+    pushSamples(samples, count);
 }
 
 void AudioSpectrum::setPlaying(bool playing)
@@ -698,7 +721,7 @@ bool AudioSpectrum::step(float dt, const QString &mode)
             m_lastBandSeq = seq;
             m_lastTargets.fill(0.0f);
             std::array<float, kBandCount> raw{};
-            computeBandsInto(linear.data(), kFftSize, kSampleRate, raw.data(), kBandCount);
+            computeBandsInto(linear.data(), kFftSize, m_sampleRate.load(std::memory_order_relaxed), raw.data(), kBandCount);
             float frameMax = 0.0f;
             for (float v : raw)
                 frameMax = qMax(frameMax, v);

@@ -72,6 +72,9 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
             update();
     });
     connect(this, &QOpenGLWidget::frameSwapped, this, &VideoWidget::onFrameSwapped);
+    m_player->setPcmTap([spec = m_spectrum](const float *mono, int frames, int rate) {
+        spec->pushDirectSamples(mono, frames, rate);
+    });
     connect(player, &Player::videoSizeChanged, this, [this](const QSize &sz) {
         if (!sz.isEmpty() && !m_player->visualizerActive()) {
             // Release music-only pixmaps while watching video.
@@ -180,6 +183,7 @@ void VideoWidget::updateAnimTimer()
     // Visualizer capture & animation demand.
     const bool keepCapture = rendered && m_player->visualizerActive() && activePlayback;
     const bool wantSpecAnim = keepCapture && m_player->isPlaying();
+    m_spectrum->setDirectFeed(m_player->isUsingNativeAudio());
     m_spectrum->setActive(keepCapture);
     m_spectrum->setPlaying(wantSpecAnim);
     if (!keepCapture &&
@@ -289,6 +293,8 @@ void VideoWidget::loadArtwork()
 
 VideoWidget::~VideoWidget()
 {
+    if (m_player)
+        m_player->setPcmTap({});
     // Disconnect before ~QOpenGLWidget destroys its context: otherwise the
     // aboutToBeDestroyed lambda fires after VideoWidget's members (including
     // m_vbo) have already been destroyed, crashing in QOpenGLBuffer::destroy().

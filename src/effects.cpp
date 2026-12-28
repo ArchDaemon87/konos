@@ -2,7 +2,37 @@
 
 #include <QCoreApplication>
 #include <QSettings>
-#include <vlc/vlc.h>
+
+namespace {
+struct EqPreset {
+    const char *name;
+    float preamp;
+    float bands[Effects::kEqBandCount]; // 60, 170, 310, 600, 1k, 3k, 6k, 12k, 14k, 16k Hz
+};
+
+// Standard 10-band ISO equalizer presets (matching the classic media-player set).
+constexpr EqPreset kEqPresets[] = {
+    {"Flat",                12.0f, { 0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f}},
+    {"Classical",           12.0f, {-1.1f, -1.1f, -1.1f, -1.1f, -1.1f, -1.1f, -7.0f, -7.0f, -7.0f, -9.6f}},
+    {"Club",                 6.0f, {-1.1f, -1.1f,  8.0f,  5.6f,  5.6f,  5.6f,  3.2f, -1.1f, -1.1f, -1.1f}},
+    {"Dance",                5.0f, { 9.6f,  7.2f,  2.4f, -1.1f, -1.1f, -5.6f, -7.2f, -7.2f, -1.1f, -1.1f}},
+    {"Full bass",            5.0f, {-8.0f,  9.6f,  9.6f,  5.6f,  1.6f, -4.0f, -8.0f, -10.3f, -11.2f, -11.2f}},
+    {"Full bass and treble", 4.0f, { 7.2f,  5.6f, -1.1f, -7.2f, -4.8f,  1.6f,  8.0f, 11.2f, 12.0f, 12.0f}},
+    {"Full treble",          3.0f, {-9.6f, -9.6f, -9.6f, -4.0f,  2.4f, 11.2f, 16.0f, 16.0f, 16.0f, 16.7f}},
+    {"Headphones",           4.0f, { 4.8f, 11.2f,  5.6f, -3.2f, -2.4f,  1.6f,  4.8f,  9.6f, 12.8f, 14.4f}},
+    {"Large Hall",           5.0f, {10.3f, 10.3f,  5.6f,  5.6f, -1.1f, -4.8f, -4.8f, -4.8f, -1.1f, -1.1f}},
+    {"Live",                 7.0f, {-4.8f, -1.1f,  4.0f,  5.6f,  5.6f,  5.6f,  4.0f,  2.4f,  2.4f,  2.4f}},
+    {"Party",                6.0f, { 7.2f,  7.2f, -1.1f, -1.1f, -1.1f, -1.1f, -1.1f, -1.1f,  7.2f,  7.2f}},
+    {"Pop",                  6.0f, {-1.6f,  4.8f,  7.2f,  8.0f,  5.6f, -1.1f, -2.4f, -2.4f, -1.6f, -1.6f}},
+    {"Reggae",               8.0f, {-1.1f, -1.1f, -1.1f, -5.6f, -1.1f,  6.4f,  6.4f, -1.1f, -1.1f, -1.1f}},
+    {"Rock",                 5.0f, { 8.0f,  4.8f, -5.6f, -8.0f, -3.2f,  4.0f,  8.8f, 11.2f, 11.2f, 11.2f}},
+    {"Ska",                  6.0f, {-2.4f, -4.8f, -4.0f, -1.1f,  4.0f,  5.6f,  8.8f,  9.6f, 11.2f,  9.6f}},
+    {"Soft",                 5.0f, { 4.8f,  1.6f, -1.1f, -2.4f, -1.1f,  4.0f,  8.0f,  9.6f, 11.2f, 12.0f}},
+    {"Soft rock",            7.0f, { 4.0f,  4.0f,  2.4f, -1.1f, -4.0f, -5.6f, -3.2f, -1.1f,  2.4f,  8.8f}},
+    {"Techno",               5.0f, { 8.0f,  5.6f, -1.1f, -5.6f, -4.8f, -1.1f,  8.0f,  9.6f,  9.6f,  8.8f}},
+};
+constexpr int kEqPresetCount = int(sizeof(kEqPresets) / sizeof(kEqPresets[0]));
+} // namespace
 
 bool EffectsData::videoAdjustDefault() const
 {
@@ -106,19 +136,18 @@ void Effects::resetGroup(Group group)
 QStringList Effects::eqPresetNames()
 {
     QStringList names;
-    const unsigned count = libvlc_audio_equalizer_get_preset_count();
-    for (unsigned i = 0; i < count; ++i)
-        names << QString::fromUtf8(libvlc_audio_equalizer_get_preset_name(i));
+    names.reserve(kEqPresetCount);
+    for (int i = 0; i < kEqPresetCount; ++i)
+        names << QString::fromLatin1(kEqPresets[i].name);
     return names;
 }
 
 QVector<float> Effects::eqPresetBands(int index)
 {
-    QVector<float> bands(10, 0.0f);
-    if (libvlc_equalizer_t *eq = libvlc_audio_equalizer_new_from_preset(unsigned(index))) {
-        for (int i = 0; i < bands.size(); ++i)
-            bands[i] = libvlc_audio_equalizer_get_amp_at_index(eq, unsigned(i));
-        libvlc_audio_equalizer_release(eq);
+    QVector<float> bands(kEqBandCount, 0.0f);
+    if (index >= 0 && index < kEqPresetCount) {
+        for (int i = 0; i < kEqBandCount; ++i)
+            bands[i] = kEqPresets[index].bands[i];
     }
     return bands;
 }
@@ -126,14 +155,10 @@ QVector<float> Effects::eqPresetBands(int index)
 void Effects::applyEqPreset(int index)
 {
     m_data.eqPreset = index;
-    if (index >= 0) {
-        libvlc_equalizer_t *eq = libvlc_audio_equalizer_new_from_preset(unsigned(index));
-        if (eq) {
-            m_data.eqPreamp = libvlc_audio_equalizer_get_preamp(eq);
-            for (int i = 0; i < m_data.eqBands.size(); ++i)
-                m_data.eqBands[i] = libvlc_audio_equalizer_get_amp_at_index(eq, unsigned(i));
-            libvlc_audio_equalizer_release(eq);
-        }
+    if (index >= 0 && index < kEqPresetCount) {
+        m_data.eqPreamp = kEqPresets[index].preamp;
+        for (int i = 0; i < kEqBandCount && i < m_data.eqBands.size(); ++i)
+            m_data.eqBands[i] = kEqPresets[index].bands[i];
     }
     commit(Equalizer);
 }

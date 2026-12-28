@@ -31,8 +31,10 @@
 #include "mainwindow.h"
 #include "mediadialogs.h"
 #include "musicindex.h"
+#include "nativeaudio.h"
 #include "netfeeds.h"
 #include "opensubtitles.h"
+#include "pipewireout.h"
 #include "player.h"
 #include "portalfilepicker.h"
 #include "prefs.h"
@@ -272,6 +274,9 @@ private slots:
     void effectsResetFlushAndPersistence();
     void shortcutsKeyTextAndPersistence();
     void queueTabUsesCompactMusicListView();
+    void effectsBuiltInEqPresetsWithoutVlc();
+    void pipeWireOutRingBufferClockAndPcmTap();
+    void nativeAudioEnginePlaysAndFeedsSpectrum();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -1929,6 +1934,136 @@ void KonosTests::queueTabUsesCompactMusicListView()
     QCOMPARE(list->viewMode(), QListView::ListMode);
     QVERIFY(list->model() != nullptr);
     QCOMPARE(list->model()->rowCount(), 2);
+}
+
+void KonosTests::effectsBuiltInEqPresetsWithoutVlc()
+{
+    const QStringList names = Effects::eqPresetNames();
+    QCOMPARE(names.size(), 18);
+    QCOMPARE(names.first(), QString("Flat"));
+    QVERIFY(names.contains("Rock"));
+    QVERIFY(names.contains("Techno"));
+
+    const QVector<float> rock = Effects::eqPresetBands(names.indexOf("Rock"));
+    QCOMPARE(rock.size(), Effects::kEqBandCount);
+    QVERIFY(rock.first() > 0.0f);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    fx().applyEqPreset(names.indexOf("Club"));
+    QCOMPARE(fx().data().eqPreset, names.indexOf("Club"));
+    QCOMPARE(fx().data().eqPreamp, 6.0f);
+    QCOMPARE(fx().data().eqBands, Effects::eqPresetBands(names.indexOf("Club")));
+    fx().resetGroup(Effects::Equalizer);
+    fx().flush();
+}
+
+void KonosTests::pipeWireOutRingBufferClockAndPcmTap()
+{
+    QCOMPARE(PipeWireOut::volumePercentToGain(0), 0.0f);
+    QCOMPARE(PipeWireOut::volumePercentToGain(100), 1.0f);
+    QVERIFY(PipeWireOut::volumePercentToGain(50) < 0.25f);
+    QVERIFY(PipeWireOut::volumePercentToGain(125) > 1.5f);
+
+    PipeWireOut out;
+    QVERIFY(out.open({48000, 2}, {}, /*dummyMode=*/true));
+    QVERIFY(out.isOpen());
+    QVERIFY(out.isDummy());
+
+    std::atomic<int> tappedFrames{0};
+    float tappedPeak = 0.0f;
+    out.setPcmTap([&](const float *mono, int frames, int sampleRate) {
+        QCOMPARE(sampleRate, 48000);
+        tappedFrames.fetch_add(frames);
+        for (int i = 0; i < frames; ++i)
+            tappedPeak = qMax(tappedPeak, std::abs(mono[i]));
+    });
+
+    // Write 1024 stereo frames (left = 0.5, right = 0.5 -> mono = 0.5).
+    std::vector<float> buf(1024 * 2, 0.5f);
+    QCOMPARE(out.writeFrames(buf.data(), 1024), 1024);
+    QCOMPARE(out.bufferedFrames(), 1024);
+
+    // Drain 512 frames -> verify PCM tap and sample clock.
+    QCOMPARE(out.drainDummy(512), 512);
+    QCOMPARE(out.bufferedFrames(), 512);
+    QCOMPARE(out.playedFrames(), qint64(512));
+    QCOMPARE(tappedFrames.load(), 512);
+    QVERIFY(std::abs(tappedPeak - 0.5f) < 0.01f);
+
+    // Flush resets buffered frames and sets new clock base.
+    out.flush(48000);
+    QCOMPARE(out.bufferedFrames(), 0);
+    QCOMPARE(out.playedFrames(), qint64(48000));
+    QCOMPARE(out.playedTimeMs(), qint64(1000));
+
+    // EOF drain detection.
+    QCOMPARE(out.writeFrames(buf.data(), 256), 256);
+    out.setFinished(true);
+    QVERIFY(!out.isDrained());
+    out.drainDummy(512);
+    QVERIFY(out.isDrained());
+    out.close();
+    QVERIFY(!out.isOpen());
+}
+
+void KonosTests::nativeAudioEnginePlaysAndFeedsSpectrum()
+{
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg not installed");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString flacPath = dir.filePath("tone.flac");
+    QProcess p;
+    p.start(ffmpeg, {"-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+                     "-ac", "2", "-metadata", "title=Phase 1 Tone", "-metadata", "artist=Konos Engine",
+                     "-metadata", "album=Engine Suite", flacPath});
+    QVERIFY(p.waitForFinished(15000));
+    QCOMPARE(p.exitCode(), 0);
+
+    const QString cfgDir = dir.filePath("cfg");
+    QVERIFY(QDir().mkpath(cfgDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+    fx().resetGroup(Effects::AudioFilters);
+
+    Player player;
+    QVERIFY(player.isValid());
+
+    AudioSpectrum spec;
+    spec.setDirectFeed(true);
+    spec.setActive(true);
+    spec.setPlaying(true);
+    std::atomic<int> directSamples{0};
+    player.setPcmTap([&](const float *mono, int frames, int rate) {
+        directSamples.fetch_add(frames);
+        spec.pushDirectSamples(mono, frames, rate);
+    });
+
+    QSignalSpy endSpy(&player, &Player::endReached);
+    player.open(flacPath, 0, false);
+    QVERIFY(player.isUsingNativeAudio());
+    QTRY_VERIFY_WITH_TIMEOUT(endSpy.count() >= 1, 5000);
+    QCOMPARE(player.state(), Player::Ended);
+    QCOMPARE(player.title(), QString("Phase 1 Tone"));
+    QCOMPARE(player.artist(), QString("Konos Engine"));
+    QCOMPARE(player.album(), QString("Engine Suite"));
+    QVERIFY(player.length() >= 300 && player.length() <= 600);
+    QVERIFY(directSamples.load() > 4000);
+
+    // Direct PCM feed should have populated AudioSpectrum bars without PulseAudio!
+    QVERIFY(spec.step(1.0f / 60.0f, QStringLiteral("spectrum")));
+    float peak = 0.0f;
+    for (float b : spec.bars())
+        peak = qMax(peak, b);
+    QVERIFY(peak > 0.05f);
+    player.setPcmTap({});
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

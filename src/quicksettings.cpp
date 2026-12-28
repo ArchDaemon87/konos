@@ -27,7 +27,6 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <cmath>
-#include <vlc/vlc.h>
 
 namespace {
 
@@ -730,11 +729,11 @@ QWidget *QuickSettings::buildAudio()
     b->addWidget(sectionHeading(tr("Defaults")));
     m_stereo = new Dropdown;
     m_stereo->setFixedWidth(200);
-    m_stereo->addItem(tr("Stereo"), libvlc_AudioChannel_Stereo);
-    m_stereo->addItem(tr("Reverse Stereo"), libvlc_AudioChannel_RStereo);
-    m_stereo->addItem(tr("Left"), libvlc_AudioChannel_Left);
-    m_stereo->addItem(tr("Right"), libvlc_AudioChannel_Right);
-    m_stereo->addItem(tr("Dolby Surround"), libvlc_AudioChannel_Dolbys);
+    m_stereo->addItem(tr("Stereo"), Player::StereoNormal);
+    m_stereo->addItem(tr("Reverse Stereo"), Player::StereoReverse);
+    m_stereo->addItem(tr("Left"), Player::StereoLeft);
+    m_stereo->addItem(tr("Right"), Player::StereoRight);
+    m_stereo->addItem(tr("Dolby Surround"), Player::StereoDolby);
     b->addWidget(settingRow(tr("Stereo Mode"), m_stereo));
     auto *audioDefault = new DefaultTrackPicker(false, m_player);
     audioDefault->setFixedWidth(200);

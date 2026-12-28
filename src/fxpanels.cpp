@@ -10,7 +10,6 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
-#include <vlc/vlc.h>
 
 namespace {
 
@@ -164,7 +163,7 @@ QWidget *equalizerVertical(QWidget *parent)
     auto *grid = new QGridLayout;
     grid->setHorizontalSpacing(8);
     grid->setVerticalSpacing(14);
-    const int bands = int(libvlc_audio_equalizer_get_band_count());
+    const int bands = Effects::kEqBandCount;
     for (int i = -1; i < bands; ++i) {
         const int col = i + 1;
         auto *slider = new SliderBar(Qt::Vertical);
@@ -211,7 +210,7 @@ QWidget *equalizerHorizontal(QWidget *parent)
     auto *panel = new CollapsiblePanel(parent);
     panel->setTexts(QObject::tr("Collapse Settings"), QObject::tr("Equalizer Bands"));
     auto *binder = new Binder(panel, Effects::Equalizer);
-    const int bands = int(libvlc_audio_equalizer_get_band_count());
+    const int bands = Effects::kEqBandCount;
     for (int i = -1; i < bands; ++i) {
         auto *row = new QWidget;
         auto *v = new QVBoxLayout(row);

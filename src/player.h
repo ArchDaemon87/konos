@@ -1,6 +1,7 @@
 #pragma once
 
 #include "effects.h"
+#include "pipewireout.h"
 #include "subtitleparse.h"
 
 #include <QHash>
@@ -138,7 +139,18 @@ public:
     void setVisualizer(const QString &mode);
     QString visualizer() const { return m_visualizer; }
     bool visualizerActive() const { return m_visualActive; }
+    // True while Konos's native FFmpeg + PipeWire audio engine is driving playback.
+    bool isUsingNativeAudio() const { return m_useNativeAudio; }
+    // Direct in-process mono PCM tap for the 60 FPS visualizer when native audio is active.
+    void setPcmTap(PipeWireOut::PcmTap tap);
 
+    enum StereoMode {
+        StereoNormal = 1,
+        StereoReverse = 2,
+        StereoLeft = 3,
+        StereoRight = 4,
+        StereoDolby = 5,
+    };
     int stereoMode() const;
     void setStereoMode(int mode);
 
@@ -249,6 +261,7 @@ private:
     QString audioChain() const;
     bool needsSoftwareDecoding() const;
     bool isAudioOnlyMedia(const QString &location) const;
+    bool canUseNativeAudio(const QString &location) const;
     bool tryActivateNativeSubtitle(int id);
     void checkOverlayDecoding();
 
@@ -263,6 +276,8 @@ private:
     libvlc_instance_t *m_vlc = nullptr;
     libvlc_media_player_t *m_mp = nullptr;
     libvlc_media_t *m_media = nullptr;
+    class NativeAudioPlayer *m_nativeAudio = nullptr;
+    bool m_useNativeAudio = false;
     QString m_error;
 
     State m_state = Idle;

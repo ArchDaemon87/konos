@@ -72,6 +72,7 @@ struct EffectsData {
 class Effects : public QObject {
     Q_OBJECT
 public:
+    static constexpr int kEqBandCount = 10;
     enum Group { Equalizer, AudioFilters, VideoAdjust, Crop, SubtitleStyle };
     Q_ENUM(Group)
 

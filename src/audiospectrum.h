@@ -34,6 +34,11 @@ public:
     // When false (paused), corks the monitor stream and lets bars glide smoothly to zero.
     void setPlaying(bool playing);
     bool isPlaying() const { return m_playing; }
+    // When true, PCM arrives directly in-process via pushDirectSamples() from
+    // Konos's native audio engine (no PulseAudio monitor stream is opened).
+    void setDirectFeed(bool direct);
+    bool isDirectFeed() const { return m_directFeed; }
+    void pushDirectSamples(const float *samples, int count, int sampleRate = kSampleRate);
 
     // Advances bar and peak-hold physics by dt seconds (e.g. 1/60 s).
     // Passing the active mode ("spectrum", "mirror", "wave") skips unused analysis.
@@ -57,6 +62,8 @@ private:
 
     bool m_active = false;
     bool m_playing = false;
+    bool m_directFeed = false;
+    std::atomic<int> m_sampleRate{kSampleRate};
     QVector<float> m_bars;
     QVector<float> m_peaks;
     QVector<float> m_peakHold;

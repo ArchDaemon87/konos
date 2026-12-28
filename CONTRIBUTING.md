@@ -1,10 +1,10 @@
 # Contributing to Konos
 
-Konos is in active beta development, so small and focused changes are easiest to review. Bug reports and fixes are welcome; for a large feature or refactor, open an issue first to agree on the approach.
+Konos **1.0 (`main`)** is the stable release branch, while **2.0 (`dev/2.0`)** is in active beta testing for the native zero-libVLC playback engine. Small, focused pull requests are easiest to review; for a large feature or refactor, open an issue first to agree on the approach and target branch.
 
 ## Building and testing
 
-Install the Arch/Omarchy dependencies listed in [README.md](README.md#dependencies-arch-linux--omarchy), then run:
+Install the Arch/Omarchy dependencies listed in [README.md](README.md#dependencies), then run:
 
 ```sh
 ./bin/build

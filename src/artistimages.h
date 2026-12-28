@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QMutex>
 #include <QObject>
 #include <QQueue>
 #include <QSet>
@@ -39,7 +40,8 @@ signals:
 private:
     ArtistImages();
     QString cacheBase(const QString &name) const;
-    void store(const QString &name, const QByteArray &data, std::function<void(const QString &)> done);
+    void store(const QString &name, const QByteArray &data, quint64 choiceGen,
+               std::function<void(const QString &)> done);
     void next();
     void fallback(const QString &name, QStringList sources, bool failed = false); // after Deezer: the others in turn
     void fetch(const QString &name, const QString &url);
@@ -52,6 +54,8 @@ private:
     QQueue<QString> m_queue;
     QSet<QString> m_queued; // keyed by normalised(name)
     QHash<QString, QString> m_known; // normalised(name) -> file ("" = none)
+    QMutex m_choiceMutex;
+    QHash<QString, quint64> m_choiceGen; // per-artist generation guarding choose()/resetChoice()
     bool m_busy = false;
     QTimer m_pace;
 };

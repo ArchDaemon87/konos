@@ -369,9 +369,14 @@ QString OpenSubtitles::movieHash(const QString &path)
         for (qsizetype i = 0; i + 8 <= block.size(); i += 8)
             hash += qFromLittleEndian<quint64>(block.constData() + i);
     };
-    sum(f.read(chunk));
-    f.seek(size - chunk);
-    sum(f.read(chunk));
+    const QByteArray head = f.read(chunk);
+    if (head.size() != chunk || !f.seek(size - chunk))
+        return {};
+    const QByteArray tail = f.read(chunk);
+    if (tail.size() != chunk)
+        return {};
+    sum(head);
+    sum(tail);
     return QStringLiteral("%1").arg(hash, 16, 16, QLatin1Char('0'));
 }
 

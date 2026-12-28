@@ -62,12 +62,13 @@ private:
     float m_agcPeak = 0.5f;
     float m_wavePeak = 0.25f;
 
-    // Lock-free SPSC ring buffer (RT audio thread writes, GUI thread reads).
+    // Lock-free SPSC ring buffer with seqlock (RT audio thread writes, GUI thread reads).
     static constexpr uint32_t kRingCap = 8192; // 4x kFftSize, power of two
     static constexpr uint32_t kRingMask = kRingCap - 1;
     std::array<float, kRingCap> m_ring{};
     std::atomic<uint32_t> m_ringWrite{0};
-    std::atomic<quint64> m_ringSeq{0};
+    std::atomic<uint32_t> m_validSamples{0};
+    std::atomic<quint64> m_ringSeq{0}; // even = stable, odd = write in progress
     quint64 m_lastBandSeq = 0;
     quint64 m_lastWaveSeq = 0;
     float m_bandElapsed = 0.0f;

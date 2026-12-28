@@ -3,6 +3,7 @@
 #include <QCache>
 #include <QDateTime>
 #include <QHash>
+#include <QMutex>
 #include <QObject>
 #include <QPixmap>
 #include <QQueue>
@@ -246,6 +247,9 @@ private:
     QSet<QString> m_failed;
     QSet<QString> m_loading; // queued or being read on a worker thread
     std::atomic<quint64> m_epoch{0}; // bumped by clearCache(): older loads are dropped
+    QMutex m_pathEpochMutex;
     QHash<QString, quint64> m_pathEpoch; // per-path epoch bumped by forget(path)
+    QMutex m_folderArtMutex;
+    QHash<QString, quint64> m_folderArtGen; // per-folder generation guarding setFolderArt/clearFolderArt
     int m_running = 0;
 };

@@ -8,6 +8,7 @@
 #include <QSize>
 #include <QString>
 
+#include <atomic>
 #include <cstdint>
 
 struct ass_library;
@@ -67,6 +68,7 @@ public:
 
     // Interactive DVD menu button highlight rectangle (normalized [0..1] in video frame).
     void setMenuHighlight(const QRectF &normRect, bool visible);
+    void setMenuOverlay(QSize canvasSize, QList<BitmapRect> rects, const QRectF &highlightRect, bool highlightVisible);
     bool hasMenuHighlight() const;
 
     // Render the active subtitle overlay for the given media timestamp (ms) and
@@ -89,8 +91,9 @@ private:
     Overlay renderBitmapLocked(qint64 timeMs);
 
     mutable QMutex m_mutex;
-    Mode m_mode = Mode::None;
+    std::atomic<Mode> m_mode{Mode::None};
     QSize m_storageSize;
+    quint64 m_nextSerial = 1;
 
     // libass state
     ass_library *m_assLib = nullptr;
@@ -115,10 +118,11 @@ private:
 
     // Interactive DVD menu highlight box (cached across repaints)
     QRectF m_menuHighlightRect;
-    bool m_menuHighlightVisible = false;
+    std::atomic<bool> m_menuHighlightVisible{false};
     quint64 m_menuHighlightSerial = 0;
     quint64 m_cachedHiBaseSerial = 0;
     quint64 m_cachedHiSerial = 0;
+    quint64 m_cachedHiOutSerial = 0;
     QSize m_cachedHiTarget;
     QImage m_cachedHiImage;
     QRectF m_cachedHiRect;

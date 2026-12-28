@@ -114,42 +114,44 @@ QString ArtistImages::image(const QString &name, const QStringList &trackPaths)
 
     // 2. If any candidate folder hasn't been probed yet, probe off the UI thread first
     //    so a local artist.jpg takes precedence without blocking painting.
-    if (!dirsToProbe.isEmpty() && !m_probingLocal.contains(norm)) {
-        m_probingLocal.insert(norm);
-        QThreadPool::globalInstance()->start([this, name, norm, dirsToProbe] {
-            static const QStringList names = {"artist.jpg", "artist.png", "artist.webp", "Artist.jpg", "Artist.png"};
-            QHash<QString, QString> probed;
-            QString found;
-            for (const QString &d : dirsToProbe) {
-                QString match;
-                for (const QString &n : names) {
-                    const QString candidate = d + QLatin1Char('/') + n;
-                    if (QFile::exists(candidate)) {
-                        match = candidate;
-                        break;
+    if (!dirsToProbe.isEmpty()) {
+        if (!m_probingLocal.contains(norm)) {
+            m_probingLocal.insert(norm);
+            QThreadPool::globalInstance()->start([this, name, norm, dirsToProbe] {
+                static const QStringList names = {"artist.jpg", "artist.png", "artist.webp", "Artist.jpg", "Artist.png"};
+                QHash<QString, QString> probed;
+                QString found;
+                for (const QString &d : dirsToProbe) {
+                    QString match;
+                    for (const QString &n : names) {
+                        const QString candidate = d + QLatin1Char('/') + n;
+                        if (QFile::exists(candidate)) {
+                            match = candidate;
+                            break;
+                        }
                     }
+                    probed.insert(d, match);
+                    if (found.isEmpty() && !match.isEmpty())
+                        found = match;
                 }
-                probed.insert(d, match);
-                if (found.isEmpty() && !match.isEmpty())
-                    found = match;
-            }
-            QMetaObject::invokeMethod(this, [this, name, norm, probed, found] {
-                m_probingLocal.remove(norm);
-                for (auto it = probed.constBegin(); it != probed.constEnd(); ++it)
-                    m_dirLocalArt.insert(it.key(), it.value());
-                if (hasChoice(name))
-                    return;
-                if (!found.isEmpty()) {
-                    m_known[norm] = found;
-                    emit ready(name, found);
-                    return;
-                }
-                // No local artist image: resolve cached remote / queue remote lookup.
-                const QString resolved = image(name, {});
-                if (!resolved.isEmpty())
-                    emit ready(name, resolved);
-            }, Qt::QueuedConnection);
-        });
+                QMetaObject::invokeMethod(this, [this, name, norm, probed, found] {
+                    m_probingLocal.remove(norm);
+                    for (auto it = probed.constBegin(); it != probed.constEnd(); ++it)
+                        m_dirLocalArt.insert(it.key(), it.value());
+                    if (hasChoice(name))
+                        return;
+                    if (!found.isEmpty()) {
+                        m_known[norm] = found;
+                        emit ready(name, found);
+                        return;
+                    }
+                    // No local artist image: resolve cached remote / queue remote lookup.
+                    const QString resolved = image(name, {});
+                    if (!resolved.isEmpty())
+                        emit ready(name, resolved);
+                }, Qt::QueuedConnection);
+            });
+        }
         // While local probe runs, show already-cached remote image if present.
         const QString jpgName = hash + QStringLiteral(".jpg");
         if (m_diskFiles.contains(jpgName))
@@ -197,6 +199,12 @@ bool ArtistImages::hasChoice(const QString &name) const
 
 void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::function<void(const QString &)> done)
 {
+    const QString norm = normalised(name);
+    quint64 gen = 0;
+    {
+        QMutexLocker lock(&m_choiceMutex);
+        gen = ++m_choiceGen[norm];
+    }
     const QUrl parsed(urlOrFile);
     const QString scheme = parsed.scheme().toLower();
     if (!(parsed.isValid() && (scheme == "http" || scheme == "https") && !parsed.host().isEmpty())) {
@@ -211,7 +219,7 @@ void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::fu
             done(tr("That picture is too large."));
             return;
         }
-        store(name, f.read(kMaxArt), done);
+        store(name, f.read(kMaxArt), gen, done);
         return;
     }
     QNetworkReply *reply = network()->get(request(parsed));
@@ -222,8 +230,13 @@ void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::fu
             reply->abort();
         }
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, name, done] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, name, norm, gen, done] {
         reply->deleteLater();
+        {
+            QMutexLocker lock(&m_choiceMutex);
+            if (m_choiceGen.value(norm) != gen)
+                return;
+        }
         if (reply->property("tooBig").toBool()) {
             done(tr("That picture is too large."));
             return;
@@ -232,46 +245,81 @@ void ArtistImages::choose(const QString &name, const QString &urlOrFile, std::fu
             done(tr("Couldn't download the picture (%1).").arg(reply->errorString()));
             return;
         }
-        store(name, reply->readAll(), done);
+        store(name, reply->readAll(), gen, done);
     });
 }
 
-void ArtistImages::store(const QString &name, const QByteArray &data, std::function<void(const QString &)> done)
+void ArtistImages::store(const QString &name, const QByteArray &data, quint64 choiceGen,
+                         std::function<void(const QString &)> done)
 {
-    // Re-encode as JPEG so any picture format works and the file stays small.
-    QImage image = QImage::fromData(data);
-    if (image.isNull()) {
-        done(tr("That isn't a picture Konos can read."));
-        return;
-    }
-    if (image.width() > 1000 || image.height() > 1000)
-        image = image.scaled(1000, 1000, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    QByteArray encoded;
-    QBuffer buf(&encoded);
-    buf.open(QIODevice::WriteOnly);
-    const QString file = cacheBase(name) + ".user.jpg";
-    if (!image.save(&buf, "JPG", 90) || !DataFile::write(file, encoded)) {
-        done(tr("Couldn't save the picture."));
-        return;
-    }
-    Thumbnailer::instance().forget(file);
-    m_diskFiles.insert(QFileInfo(file).fileName());
-    m_known[normalised(name)] = file;
-    emit ready(name, file);
-    done(QString());
+    const QString file = cacheBase(name) + QStringLiteral(".user.jpg");
+    const QString norm = normalised(name);
+    QThreadPool::globalInstance()->start([this, name, norm, file, data, choiceGen, done] {
+        // Re-encode as JPEG so any picture format works and the file stays small.
+        QBuffer inBuf;
+        inBuf.setData(data);
+        inBuf.open(QIODevice::ReadOnly);
+        QImageReader reader(&inBuf);
+        reader.setAutoTransform(true);
+        const QSize full = reader.size();
+        if (full.isValid() && (full.width() > 1000 || full.height() > 1000))
+            reader.setScaledSize(full.scaled(1000, 1000, Qt::KeepAspectRatio));
+        const QImage image = reader.read();
+        QByteArray encoded;
+        QString error;
+        if (image.isNull()) {
+            error = tr("That isn't a picture Konos can read.");
+        } else {
+            QBuffer outBuf(&encoded);
+            outBuf.open(QIODevice::WriteOnly);
+            if (!image.save(&outBuf, "JPG", 90))
+                error = tr("Couldn't save the picture.");
+        }
+        bool stale = false;
+        if (error.isEmpty()) {
+            QMutexLocker lock(&m_choiceMutex);
+            if (m_choiceGen.value(norm) != choiceGen)
+                stale = true;
+            else if (!DataFile::write(file, encoded))
+                error = tr("Couldn't save the picture.");
+        }
+        if (stale)
+            return;
+        QMetaObject::invokeMethod(this, [this, name, norm, file, choiceGen, error, done] {
+            {
+                QMutexLocker lock(&m_choiceMutex);
+                if (m_choiceGen.value(norm) != choiceGen)
+                    return;
+            }
+            if (!error.isEmpty()) {
+                done(error);
+                return;
+            }
+            Thumbnailer::instance().forget(file);
+            m_diskFiles.insert(QFileInfo(file).fileName());
+            m_known[norm] = file;
+            emit ready(name, file);
+            done(QString());
+        }, Qt::QueuedConnection);
+    });
 }
 
 void ArtistImages::resetChoice(const QString &name)
 {
+    const QString norm = normalised(name);
     const QString base = cacheBase(name);
     const QString userFile = base + QStringLiteral(".user.jpg");
     const QString noneFile = base + QStringLiteral(".none");
+    {
+        QMutexLocker lock(&m_choiceMutex);
+        ++m_choiceGen[norm];
+        QFile::remove(userFile);
+        QFile::remove(noneFile); // and give the automatic lookup another go
+    }
     Thumbnailer::instance().forget(userFile);
-    QFile::remove(userFile);
-    QFile::remove(noneFile); // and give the automatic lookup another go
     m_diskFiles.remove(QFileInfo(userFile).fileName());
     m_diskFiles.remove(QFileInfo(noneFile).fileName());
-    m_known.remove(normalised(name));
+    m_known.remove(norm);
     // Emit empty so views re-query image(name, sampleTrackPaths) and still find local artist.jpg.
     emit ready(name, QString());
 }
@@ -424,7 +472,9 @@ void ArtistImages::done(const QString &name, const QByteArray &data)
                 m_diskFiles.insert(markerName);
             m_queued.remove(norm);
             m_busy = false;
-            if (!hasChoice(name)) {
+            const QString existing = m_known.value(norm);
+            const bool hasLocal = !existing.isEmpty() && !existing.startsWith(m_cacheDir);
+            if (!hasChoice(name) && !hasLocal) {
                 m_known[norm] = file;
                 if (!file.isEmpty())
                     emit ready(name, file);

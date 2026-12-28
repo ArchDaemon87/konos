@@ -143,8 +143,7 @@ bool NativeSubtitleRenderer::hasLibass()
 
 NativeSubtitleRenderer::Mode NativeSubtitleRenderer::mode() const
 {
-    QMutexLocker lock(&m_mutex);
-    return m_mode;
+    return m_mode.load(std::memory_order_acquire);
 }
 
 void NativeSubtitleRenderer::ensureAssLibOnlyLocked()
@@ -199,10 +198,10 @@ void NativeSubtitleRenderer::resetAll()
     m_cachedBitmapImage = QImage();
     m_cachedBitmapRect = QRectF();
     m_menuHighlightRect = QRectF();
-    m_menuHighlightVisible = false;
+    m_menuHighlightVisible.store(false, std::memory_order_release);
     m_cachedHiImage = QImage();
     m_cachedHiTarget = QSize();
-    m_mode = Mode::None;
+    m_mode.store(Mode::None, std::memory_order_release);
     m_storageSize = QSize();
 #ifdef KONOS_HAS_LIBASS
     // libass requires destroying ASS_Renderer before ass_clear_fonts() to avoid UAF.
@@ -225,7 +224,7 @@ void NativeSubtitleRenderer::clearTrack()
     m_cachedBitmapRect = QRectF();
     m_cachedHiImage = QImage();
     m_cachedHiTarget = QSize();
-    m_mode = Mode::None;
+    m_mode.store(Mode::None, std::memory_order_release);
 }
 
 void NativeSubtitleRenderer::clearDynamicCues()
@@ -257,6 +256,8 @@ void NativeSubtitleRenderer::clearFonts()
     if (m_assLib)
         ass_clear_fonts(m_assLib);
 #endif
+    if (m_mode.load(std::memory_order_relaxed) == Mode::Ass)
+        m_mode.store(Mode::None, std::memory_order_release);
 }
 
 void NativeSubtitleRenderer::addFontAttachment(const QString &name, const QByteArray &data)
@@ -270,6 +271,8 @@ void NativeSubtitleRenderer::addFontAttachment(const QString &name, const QByteA
         return;
     const QByteArray fname = (name.isEmpty() ? QStringLiteral("embedded.ttf") : name).toUtf8();
     ass_add_font(m_assLib, fname.constData(), data.constData(), int(data.size()));
+    if (m_assRenderer)
+        ass_set_fonts(m_assRenderer, nullptr, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, nullptr, 1);
     m_assDirty = true;
 #else
     Q_UNUSED(name);
@@ -289,7 +292,7 @@ void NativeSubtitleRenderer::setVideoStorageSize(QSize size)
 bool NativeSubtitleRenderer::loadAssFile(const QString &path)
 {
     QFile f(path);
-    if (!f.open(QIODevice::ReadOnly))
+    if (!f.open(QIODevice::ReadOnly) || f.size() > 50 * 1024 * 1024)
         return false;
     return loadAssMemory(f.readAll());
 }
@@ -309,10 +312,10 @@ bool NativeSubtitleRenderer::loadAssMemory(const QByteArray &scriptData)
     QByteArray copy = scriptData;
     m_assTrack = ass_read_memory(m_assLib, copy.data(), copy.size(), nullptr);
     if (!m_assTrack) {
-        m_mode = Mode::None;
+        m_mode.store(Mode::None, std::memory_order_release);
         return false;
     }
-    m_mode = Mode::Ass;
+    m_mode.store(Mode::Ass, std::memory_order_release);
     m_assDirty = true;
     return true;
 #else
@@ -332,7 +335,7 @@ bool NativeSubtitleRenderer::initAssStream(const QByteArray &codecPrivate)
         return false;
     m_assTrack = ass_new_track(m_assLib);
     if (!m_assTrack) {
-        m_mode = Mode::None;
+        m_mode.store(Mode::None, std::memory_order_release);
         return false;
     }
     if (!codecPrivate.isEmpty()) {
@@ -340,7 +343,7 @@ bool NativeSubtitleRenderer::initAssStream(const QByteArray &codecPrivate)
         ass_process_codec_private(m_assTrack, copy.data(), int(copy.size()));
     }
     m_assIsDynamic = true;
-    m_mode = Mode::Ass;
+    m_mode.store(Mode::Ass, std::memory_order_release);
     m_assDirty = true;
     return true;
 #else
@@ -355,7 +358,7 @@ void NativeSubtitleRenderer::feedAssChunk(const QByteArray &assChunk, qint64 sta
         return;
 #ifdef KONOS_HAS_LIBASS
     QMutexLocker lock(&m_mutex);
-    if (m_mode != Mode::Ass || !m_assTrack)
+    if (m_mode.load(std::memory_order_relaxed) != Mode::Ass || !m_assTrack)
         return;
     QByteArray copy = assChunk;
     // FFmpeg's AVSubtitleRect::ass starts with "Dialogue:" or "ReadOrder,Layer,...".
@@ -380,13 +383,13 @@ void NativeSubtitleRenderer::initBitmapMode(QSize canvasSize)
     m_cachedBitmapImage = QImage();
     m_cachedBitmapRect = QRectF();
     m_bitmapCanvas = canvasSize.isValid() ? canvasSize : QSize(1920, 1080);
-    m_mode = Mode::Bitmap;
+    m_mode.store(Mode::Bitmap, std::memory_order_release);
 }
 
 void NativeSubtitleRenderer::pushBitmapCue(qint64 startMs, qint64 endMs, QList<BitmapRect> rects, QSize canvasSize)
 {
     QMutexLocker lock(&m_mutex);
-    if (m_mode != Mode::Bitmap)
+    if (m_mode.load(std::memory_order_relaxed) != Mode::Bitmap)
         return;
     // Cap any open previous cue (e.g. Blu-ray PGS cues stay active until the next
     // display set or clear packet arrives at startMs).
@@ -437,12 +440,12 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::renderAssLocked(qint64 t
     if (!head) {
         m_lastAssImage = QImage();
         m_lastAssRect = QRectF();
-        ++m_assSerial;
+        m_assSerial = m_nextSerial++;
         return {{}, {}, m_assSerial};
     }
 
     compositeAssImages(head, targetPx, m_lastAssImage, m_lastAssRect);
-    ++m_assSerial;
+    m_assSerial = m_nextSerial++;
     return {m_lastAssImage, m_lastAssRect, m_assSerial};
 #else
     Q_UNUSED(timeMs);
@@ -466,7 +469,7 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::renderBitmapLocked(qint6
             m_cachedBitmapCueId = 0;
             m_cachedBitmapImage = QImage();
             m_cachedBitmapRect = QRectF();
-            ++m_bitmapSerial;
+            m_bitmapSerial = m_nextSerial++;
         }
         return {{}, {}, m_bitmapSerial};
     }
@@ -492,7 +495,7 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::renderBitmapLocked(qint6
         m_cachedBitmapCueId = active->id;
         m_cachedBitmapImage = QImage();
         m_cachedBitmapRect = QRectF();
-        ++m_bitmapSerial;
+        m_bitmapSerial = m_nextSerial++;
         return {{}, {}, m_bitmapSerial};
     }
 
@@ -511,7 +514,7 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::renderBitmapLocked(qint6
     m_cachedBitmapImage = std::move(comp);
     m_cachedBitmapRect =
         QRectF(double(minX) / double(cw), double(minY) / double(ch), double(bw) / double(cw), double(bh) / double(ch));
-    ++m_bitmapSerial;
+    m_bitmapSerial = m_nextSerial++;
     return {m_cachedBitmapImage, m_cachedBitmapRect, m_bitmapSerial};
 }
 
@@ -519,36 +522,65 @@ void NativeSubtitleRenderer::setMenuHighlight(const QRectF &normRect, bool visib
 {
     QMutexLocker lock(&m_mutex);
     const bool nextVis = visible && normRect.isValid() && normRect.width() > 0.001 && normRect.height() > 0.001;
-    if (m_menuHighlightVisible == nextVis && m_menuHighlightRect == normRect)
+    if (m_menuHighlightVisible.load(std::memory_order_relaxed) == nextVis && m_menuHighlightRect == normRect)
         return;
-    m_menuHighlightVisible = nextVis;
+    m_menuHighlightVisible.store(nextVis, std::memory_order_release);
     m_menuHighlightRect = nextVis ? normRect : QRectF();
-    ++m_menuHighlightSerial;
+    m_menuHighlightSerial = m_nextSerial++;
+}
+
+void NativeSubtitleRenderer::setMenuOverlay(QSize canvasSize, QList<BitmapRect> rects, const QRectF &highlightRect,
+                                            bool highlightVisible)
+{
+    QMutexLocker lock(&m_mutex);
+    destroyAssTrackLocked();
+    m_bitmapCues.clear();
+    m_cachedBitmapCueId = 0;
+    m_cachedBitmapImage = QImage();
+    m_cachedBitmapRect = QRectF();
+    m_bitmapCanvas = canvasSize.isValid() ? canvasSize : QSize(720, 480);
+    m_mode.store(Mode::Bitmap, std::memory_order_release);
+    if (!rects.isEmpty()) {
+        BitmapCue cue;
+        cue.startMs = 0;
+        cue.endMs = qint64(1) << 50;
+        cue.rects = std::move(rects);
+        cue.canvasSize = m_bitmapCanvas;
+        cue.id = m_nextCueId++;
+        m_bitmapCues.append(std::move(cue));
+    }
+    const bool nextVis =
+        highlightVisible && highlightRect.isValid() && highlightRect.width() > 0.001 && highlightRect.height() > 0.001;
+    m_menuHighlightVisible.store(nextVis, std::memory_order_release);
+    m_menuHighlightRect = nextVis ? highlightRect : QRectF();
+    m_menuHighlightSerial = m_nextSerial++;
+    m_cachedHiImage = QImage();
+    m_cachedHiTarget = QSize();
 }
 
 bool NativeSubtitleRenderer::hasMenuHighlight() const
 {
-    QMutexLocker lock(&m_mutex);
-    return m_menuHighlightVisible;
+    return m_menuHighlightVisible.load(std::memory_order_acquire);
 }
 
 NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::render(qint64 timeMs, QSize targetPx)
 {
     QMutexLocker lock(&m_mutex);
     Overlay base;
-    if (m_mode == Mode::Ass)
+    const Mode curMode = m_mode.load(std::memory_order_relaxed);
+    if (curMode == Mode::Ass)
         base = renderAssLocked(timeMs, targetPx);
-    else if (m_mode == Mode::Bitmap)
+    else if (curMode == Mode::Bitmap)
         base = renderBitmapLocked(timeMs);
 
-    if (!m_menuHighlightVisible || targetPx.width() < 8 || targetPx.height() < 8)
+    if (!m_menuHighlightVisible.load(std::memory_order_relaxed) || targetPx.width() < 8 || targetPx.height() < 8)
         return base;
 
     // Return cached highlight / merged overlay image when nothing changed.
     const quint64 baseKey = base.image.isNull() ? 0 : base.serial;
     if (!m_cachedHiImage.isNull() && m_cachedHiBaseSerial == baseKey && m_cachedHiSerial == m_menuHighlightSerial &&
         m_cachedHiTarget == targetPx) {
-        return {m_cachedHiImage, m_cachedHiRect, baseKey ^ (m_menuHighlightSerial << 16)};
+        return {m_cachedHiImage, m_cachedHiRect, m_cachedHiOutSerial};
     }
 
     // Composite interactive DVD menu button highlight box at display resolution.
@@ -567,10 +599,11 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::render(qint64 timeMs, QS
         p.end();
         m_cachedHiBaseSerial = 0;
         m_cachedHiSerial = m_menuHighlightSerial;
+        m_cachedHiOutSerial = m_nextSerial++;
         m_cachedHiTarget = targetPx;
         m_cachedHiImage = std::move(hi);
         m_cachedHiRect = m_menuHighlightRect;
-        return {m_cachedHiImage, m_cachedHiRect, m_menuHighlightSerial << 16};
+        return {m_cachedHiImage, m_cachedHiRect, m_cachedHiOutSerial};
     }
 
     // Merge highlight rectangle with active SPU bitmap overlay.
@@ -595,8 +628,9 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::render(qint64 timeMs, QS
     p.end();
     m_cachedHiBaseSerial = baseKey;
     m_cachedHiSerial = m_menuHighlightSerial;
+    m_cachedHiOutSerial = m_nextSerial++;
     m_cachedHiTarget = targetPx;
     m_cachedHiImage = std::move(comp);
     m_cachedHiRect = merged;
-    return {m_cachedHiImage, m_cachedHiRect, baseKey ^ (m_menuHighlightSerial << 16)};
+    return {m_cachedHiImage, m_cachedHiRect, m_cachedHiOutSerial};
 }

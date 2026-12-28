@@ -522,6 +522,8 @@ QString cleanVideoQuery(const QString &folderName)
     s.remove(releaseNoise);
     static const QRegularExpression trailingYear(QStringLiteral("(?:\\s+-)?\\s+(19|20)\\d{2}\\s*$"));
     s.remove(trailingYear);
+    static const QRegularExpression trailingDash(QStringLiteral("[\\s\\-–—]+$"));
+    s.remove(trailingDash);
     static const QRegularExpression spaces(QStringLiteral("\\s+"));
     s = s.simplified().replace(spaces, QStringLiteral(" "));
     return s.isEmpty() ? folderName.trimmed() : s;

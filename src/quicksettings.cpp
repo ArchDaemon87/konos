@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -1268,18 +1269,23 @@ void QuickSettings::refreshDevices()
     if (!m_deviceList)
         return;
     const quint64 gen = ++m_deviceRefreshGen;
-    QThreadPool::globalInstance()->start([this, gen] {
+    const QPointer<QuickSettings> self(this);
+    const QString autoLabel = tr("Automatic");
+    QThreadPool::globalInstance()->start([self, gen, autoLabel] {
         const auto rawDevices = PipeWireOut::listDevices();
         QList<QPair<QString, QVariant>> items;
-        items.append({tr("Automatic"), QString()});
+        items.append({autoLabel, QString()});
         for (const auto &d : rawDevices)
             items.append({d.second.isEmpty() ? d.first : d.second, d.first});
+        QCoreApplication *app = QCoreApplication::instance();
+        if (!app)
+            return;
         QMetaObject::invokeMethod(
-            this,
-            [this, gen, items = std::move(items)] {
-                if (gen != m_deviceRefreshGen || !m_deviceList)
+            app,
+            [self, gen, items = std::move(items)] {
+                if (!self || gen != self->m_deviceRefreshGen || !self->m_deviceList)
                     return;
-                m_deviceList->setItems(items, m_player->audioDevice());
+                self->m_deviceList->setItems(items, self->m_player->audioDevice());
             },
             Qt::QueuedConnection);
     });

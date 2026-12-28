@@ -231,6 +231,12 @@ Player::Player(QObject *parent) : QObject(parent)
             return;
         emit frameReady();
     });
+    connect(m_nativeVideo, &NativeVideoPlayer::recordingChanged, this, [this](bool rec) {
+        if (!m_useNativeVideo || m_recording == rec)
+            return;
+        m_recording = rec;
+        emit recordingChanged(rec);
+    });
     connect(m_nativeVideo, &NativeVideoPlayer::errorOccurred, this, [this](const QString &msg) {
         if (!m_useNativeVideo)
             return;
@@ -304,12 +310,22 @@ Player::Player(QObject *parent) : QObject(parent)
 
 Player::~Player()
 {
-    if (m_nativeDisc)
-        m_nativeDisc->stop();
-    if (m_nativeVideo)
-        m_nativeVideo->stop();
-    if (m_nativeAudio)
-        m_nativeAudio->stop();
+    m_acceptFrames.store(false, std::memory_order_release);
+    setPcmTap({});
+    if (m_nativeDisc) {
+        m_nativeDisc->setFrameCallback({});
+        delete m_nativeDisc;
+        m_nativeDisc = nullptr;
+    }
+    if (m_nativeVideo) {
+        m_nativeVideo->setFrameCallback({});
+        delete m_nativeVideo;
+        m_nativeVideo = nullptr;
+    }
+    if (m_nativeAudio) {
+        delete m_nativeAudio;
+        m_nativeAudio = nullptr;
+    }
 }
 
 void Player::setState(State state)
@@ -543,10 +559,11 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
             m_useNativeVideo = false;
             m_nativeVideo->stop();
         }
+        const bool isCdda = location.startsWith(QLatin1String("cdda://"));
         m_useNativeDisc = true;
+        m_acceptFrames.store(!isCdda, std::memory_order_release);
         clearVideoFrame();
 
-        const bool isCdda = location.startsWith(QLatin1String("cdda://"));
         const bool prevVis = m_visualActive;
         m_visualActive = isCdda && !m_visualizer.isEmpty();
         m_nativeDisc->setVolume(m_volume);
@@ -572,6 +589,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
             m_nativeVideo->stop();
         }
         m_useNativeAudio = true;
+        m_acceptFrames.store(false, std::memory_order_release);
         clearVideoFrame();
 
         const bool prevVis = m_visualActive;
@@ -597,6 +615,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_nativeAudio->stop();
     }
     m_useNativeVideo = true;
+    m_acceptFrames.store(true, std::memory_order_release);
     clearVideoFrame();
     discoverNativeExternalSubs(location);
 
@@ -668,6 +687,7 @@ void Player::togglePause()
 
 void Player::stop()
 {
+    m_acceptFrames.store(false, std::memory_order_release);
     m_openGen.fetch_add(1, std::memory_order_acq_rel);
     m_nativeSubTrack = -1;
     m_nativeOverlaySubTrack = -1;
@@ -1503,8 +1523,11 @@ void Player::clearVideoFrame()
 
 void Player::publishFrame(const NativeVideoPlayer::FrameData &fd)
 {
+    if (!m_acceptFrames.load(std::memory_order_acquire))
+        return;
     if (!fd.planes[0] || !fd.planes[1] || fd.width < 2 || fd.height < 2)
         return;
+    const quint64 startOpenGen = m_openGen.load(std::memory_order_acquire);
 
     PixelFormat pixFmt = PixelFormat::I420;
     switch (fd.format) {
@@ -1586,6 +1609,9 @@ void Player::publishFrame(const NativeVideoPlayer::FrameData &fd)
     std::shared_ptr<FrameBuffer> displaced;
     {
         QMutexLocker lock(&m_frameMutex);
+        if (!m_acceptFrames.load(std::memory_order_acquire) ||
+            m_openGen.load(std::memory_order_acquire) != startOpenGen)
+            return;
         if (m_nativeSlots.size() < kNativePool)
             m_nativeSlots.resize(kNativePool);
         sizeChanged = (m_displayWidth != dw || m_displayHeight != dh || m_width == 0 || m_height == 0);

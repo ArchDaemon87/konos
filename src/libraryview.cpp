@@ -53,6 +53,43 @@ public:
     int hideBefore = -1; // rows ordered before this are hidden
     bool groupMedia = false; // Home/Recent: music above videos
 
+    struct TextKey {
+        bool empty = true;
+        QCollatorSortKey key;
+    };
+    int sortKeysRole = -1;
+    std::vector<TextKey> sortKeys;
+
+    void clearSortKeys()
+    {
+        sortKeysRole = -1;
+        sortKeys.clear();
+    }
+
+    void prepareSortKeys(const QStandardItemModel *model)
+    {
+        int role = -1;
+        if (key == SortName || key == SortUnwatched || key == SortWatched)
+            role = Qt::DisplayRole;
+        else if (key == SortArtist)
+            role = ArtistRole;
+        else if (key == SortAlbum)
+            role = AlbumRole;
+        if (role < 0 || !model) {
+            clearSortKeys();
+            return;
+        }
+        const int n = model->rowCount();
+        sortKeysRole = role;
+        sortKeys.clear();
+        sortKeys.reserve(size_t(n));
+        const QCollator &coll = textCollator();
+        for (int r = 0; r < n; ++r) {
+            const QString t = model->item(r)->data(role).toString();
+            sortKeys.push_back({t.isEmpty(), t.isEmpty() ? QCollatorSortKey(coll.sortKey(QString())) : coll.sortKey(t)});
+        }
+    }
+
 protected:
     bool lessThan(const QModelIndex &a, const QModelIndex &b) const override
     {
@@ -93,6 +130,17 @@ protected:
             return desc ? oa > ob : oa < ob;
         };
         auto byText = [&](int role) {
+            if (sortKeysRole == role && size_t(a.row()) < sortKeys.size() && size_t(b.row()) < sortKeys.size()) {
+                const TextKey &ka = sortKeys[size_t(a.row())];
+                const TextKey &kb = sortKeys[size_t(b.row())];
+                if (ka.empty != kb.empty)
+                    return desc ? ka.empty : kb.empty;
+                if (ka.key < kb.key)
+                    return true;
+                if (kb.key < ka.key)
+                    return false;
+                return natural();
+            }
             const QString ta = a.data(role).toString(), tb = b.data(role).toString();
             if (ta.isEmpty() != tb.isEmpty()) // untagged last
                 return desc ? ta.isEmpty() : tb.isEmpty();
@@ -100,6 +148,16 @@ protected:
             return c ? c < 0 : natural();
         };
         auto byName = [&] {
+            if (sortKeysRole == Qt::DisplayRole && size_t(a.row()) < sortKeys.size() &&
+                size_t(b.row()) < sortKeys.size()) {
+                const TextKey &ka = sortKeys[size_t(a.row())];
+                const TextKey &kb = sortKeys[size_t(b.row())];
+                if (ka.key < kb.key)
+                    return !desc;
+                if (kb.key < ka.key)
+                    return desc;
+                return natural();
+            }
             const int c = textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString());
             return c ? (desc ? c > 0 : c < 0) : natural();
         };
@@ -135,6 +193,16 @@ protected:
         case SortAlbum:
             return byText(AlbumRole);
         case SortName: {
+            if (sortKeysRole == Qt::DisplayRole && size_t(a.row()) < sortKeys.size() &&
+                size_t(b.row()) < sortKeys.size()) {
+                const TextKey &ka = sortKeys[size_t(a.row())];
+                const TextKey &kb = sortKeys[size_t(b.row())];
+                if (ka.key < kb.key)
+                    return true;
+                if (kb.key < ka.key)
+                    return false;
+                return natural();
+            }
             const int c = textCollator().compare(a.data(Qt::DisplayRole).toString(), b.data(Qt::DisplayRole).toString());
             return c ? c < 0 : natural();
         }
@@ -679,9 +747,34 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         if (m_loc.section == Section::Videos && m_loc.videos != "drives")
             reloadOrDefer();
     });
+    m_prevVideoRoots = prefs().list("library/videoFolders");
+    m_prevMusicRoots = prefs().list("library/musicFolders");
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         if (key == "ui/thumbSize")
             updateGrid();
+        if (key == "library/videoFolders" || key == "library/musicFolders") {
+            const bool isVideoKey = (key == "library/videoFolders");
+            QStringList &prev = isVideoKey ? m_prevVideoRoots : m_prevMusicRoots;
+            const QStringList cur = prefs().list(key);
+            if (!m_loc.path.isEmpty() &&
+                ((isVideoKey && m_loc.section == Section::Videos && m_loc.videos != "drives") ||
+                 (!isVideoKey && m_loc.section == Section::Music && m_loc.music == "folders"))) {
+                const QString cleanCur = QDir::cleanPath(m_loc.path);
+                auto inList = [&cleanCur](const QStringList &rootsList) {
+                    for (const QString &r : rootsList) {
+                        if (r.isEmpty())
+                            continue;
+                        const QString cr = QDir::cleanPath(r);
+                        if (cleanCur == cr || cleanCur.startsWith(cr + QLatin1Char('/')))
+                            return true;
+                    }
+                    return false;
+                };
+                if (inList(prev) && !inList(cur))
+                    m_loc.path.clear();
+            }
+            prev = cur;
+        }
         if (key.startsWith("library/") || (key == "network/directories" && m_loc.section == Section::Network) ||
             ((key == "music/artistMode" || key == "music/artistArt") && m_loc.music == "artists"))
             reloadOrDefer();
@@ -727,7 +820,7 @@ void LibraryView::showVideos(const QString &view)
 
 void LibraryView::showSection(Section section)
 {
-    if (m_loc == Location{section}) {
+    if (m_loc == normalized({section})) {
         reload();
         return;
     }
@@ -770,6 +863,11 @@ bool LibraryView::showArtistOf(const QString &trackPath)
 void LibraryView::refresh()
 {
     reload();
+}
+
+void LibraryView::refreshDeferred()
+{
+    reloadOrDefer();
 }
 
 // The queue tab shows music its own way, when music is what's playing (or,
@@ -838,7 +936,20 @@ void LibraryView::setNowPlaying(const QString &location)
 void LibraryView::navigate(const Location &target, bool record)
 {
     closeAlbumPanel();
-    const Location loc = normalized(target); // Music means Artists, folders mean Folders
+    Location loc = normalized(target); // Music means Artists, folders mean Folders
+    // Resolve single-root folder upfront so Back history stores the real location.
+    if (loc.path.isEmpty() &&
+        ((loc.section == Section::Videos && loc.videos != QLatin1String("drives")) ||
+         (loc.section == Section::Music && loc.music == QLatin1String("folders")))) {
+        const QStringList folders = prefs().list(loc.section == Section::Music ? "library/musicFolders"
+                                                                               : "library/videoFolders");
+        QStringList valid;
+        for (const QString &f : folders)
+            if (QFileInfo(f).isDir())
+                valid << f;
+        if (valid.size() == 1)
+            loc.path = valid.first();
+    }
     if (record && !(loc == m_loc)) {
         m_back.append(m_loc);
         m_forward.clear();
@@ -912,6 +1023,7 @@ void LibraryView::reload()
     // Detach the proxy and silence per-row model signals during bulk population
     // so appendRow() + setData() doesn't fire 30k+ signals or sort twice.
     m_proxy->sort(-1);
+    static_cast<EntryProxy *>(m_proxy)->clearSortKeys();
     m_proxy->setSourceModel(nullptr);
     m_nowPlayingItems.clear();
     m_itemsByPath.clear();
@@ -1018,6 +1130,36 @@ void LibraryView::reload()
             break;
         }
         const QStringList rs = roots();
+        if (!m_loc.path.isEmpty()) {
+            // If the open folder was deleted or excluded, walk up to the nearest valid
+            // ancestor. Allow browsing arbitrary local folders outside configured roots
+            // (e.g. Frequently Visited Folders, Go to series), only clamping to roots if
+            // the folder originally lived under a configured root.
+            auto underRoots = [&rs](const QString &p) {
+                const QString cp = QDir::cleanPath(p);
+                for (const QString &r : rs) {
+                    const QString cr = QDir::cleanPath(r);
+                    if (cp == cr || cp.startsWith(cr + QLatin1Char('/')))
+                        return true;
+                }
+                return false;
+            };
+            QString cur = QDir::cleanPath(m_loc.path);
+            const bool startedUnderRoot = underRoots(cur);
+            while (!cur.isEmpty()) {
+                const bool excluded = (m_loc.section == Section::Videos && library().isVideoExcluded(cur));
+                const bool ok = QDir(cur).exists() && !excluded && (!startedUnderRoot || underRoots(cur));
+                if (ok)
+                    break;
+                const qsizetype slash = cur.lastIndexOf(QLatin1Char('/'));
+                if (slash <= 0) {
+                    cur.clear();
+                    break;
+                }
+                cur.truncate(slash);
+            }
+            m_loc.path = cur;
+        }
         if (m_loc.path.isEmpty() && rs.size() == 1)
             m_loc.path = rs.first();
         if (m_loc.path.isEmpty()) {
@@ -1103,7 +1245,9 @@ void LibraryView::reload()
     modelBlocker.unblock();
     const bool grouped = m_loc.section == Section::Home || m_loc.section == Section::Recent;
     m_delegate->groupMedia = grouped;
-    static_cast<EntryProxy *>(m_proxy)->groupMedia = grouped;
+    auto *proxy = static_cast<EntryProxy *>(m_proxy);
+    proxy->groupMedia = grouped;
+    proxy->prepareSortKeys(m_model);
     m_proxy->setSourceModel(m_model);
     // The group titles make rows different heights, which uniform sizes can't do.
     m_view->setUniformItemSizes(!m_delegate->musicQueue.on && !(grouped && !m_delegate->grid));
@@ -1974,7 +2118,9 @@ void LibraryView::applySort()
 {
     if (m_albumSpacer)
         closeAlbumPanel();
-    static_cast<EntryProxy *>(m_proxy)->key = m_sortKey;
+    auto *proxy = static_cast<EntryProxy *>(m_proxy);
+    proxy->key = m_sortKey;
+    proxy->prepareSortKeys(m_model);
     m_proxy->sort(-1);
     m_proxy->sort(0, m_sortDesc ? Qt::DescendingOrder : Qt::AscendingOrder);
     if (m_detailsHeader) {

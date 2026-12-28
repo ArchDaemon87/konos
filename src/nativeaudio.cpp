@@ -422,16 +422,19 @@ protected:
         }
 
         // Open PipeWire output (or dummy sink for headless tests).
+        if (abort.load(std::memory_order_acquire) || gen != owner->m_sessionGen.load(std::memory_order_acquire))
+            return;
         if (!out.open({kOutSampleRate, kOutChannels}, deviceId, dummyOutput)) {
             postError(QObject::tr("Could not open “%1”.").arg(location));
             return;
         }
-        out.setVolume(PipeWireOut::volumePercentToGain(initVolume) * rgLinear);
-        out.setMuted(initMuted);
-        out.setStereoMode(initStereoMode);
-        if (gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
+        out.setVolume(PipeWireOut::volumePercentToGain(owner->m_volume.load(std::memory_order_relaxed)) * rgLinear);
+        out.setMuted(abort.load(std::memory_order_acquire) ? true : owner->m_muted.load(std::memory_order_relaxed));
+        out.setStereoMode(owner->m_stereoMode.load(std::memory_order_relaxed));
+        {
             QMutexLocker lock(&owner->m_tapMutex);
-            out.setPcmTap(owner->m_pcmTap);
+            if (!abort.load(std::memory_order_acquire) && gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                out.setPcmTap(owner->m_pcmTap);
         }
 
         // Apply initial start position if resuming.
@@ -453,7 +456,13 @@ protected:
             out.setPaused(true);
             postState(NativeAudioPlayer::Paused);
         } else {
-            postState(NativeAudioPlayer::Playing);
+            QMetaObject::invokeMethod(
+                owner,
+                [o = owner, g = gen] {
+                    if (o->m_sessionGen == g && (!o->m_worker || !o->m_worker->paused.load(std::memory_order_acquire)))
+                        o->setState(NativeAudioPlayer::Playing);
+                },
+                Qt::QueuedConnection);
         }
 
         pkt = av_packet_alloc();
@@ -514,7 +523,7 @@ protected:
                     QMutexLocker lock(&wakeMutex);
                     while (paused.load(std::memory_order_acquire) && !abort.load(std::memory_order_acquire) &&
                            seekTargetMs.load(std::memory_order_acquire) < 0)
-                        wakeCond.wait(&wakeMutex, 50);
+                        wakeCond.wait(&wakeMutex);
                     continue;
                 }
                 const int written = out.writeFrames(interleaved + size_t(offset) * kOutChannels, frames - offset);
@@ -522,8 +531,9 @@ protected:
                 if (dummyOutput)
                     out.drainDummy(std::max(512, written));
                 if (offset < frames) {
+                    const int waitMs = out.bufferedFrames() > 12288 ? 40 : 16;
                     QMutexLocker lock(&wakeMutex);
-                    wakeCond.wait(&wakeMutex, 18);
+                    wakeCond.wait(&wakeMutex, waitMs);
                 }
             }
             return !abort.load(std::memory_order_acquire) && !out.hasError();
@@ -649,7 +659,7 @@ protected:
                 if (rec == AVERROR(EAGAIN)) {
                     if (demuxEof) {
                         const int rc = avcodec_send_packet(codecCtx, nullptr);
-                        if (rc < 0 && rc != AVERROR_EOF)
+                        if (rc < 0)
                             decoderFlushed = true;
                     }
                     break;
@@ -774,15 +784,21 @@ void NativeAudioPlayer::stopWorker(bool waitSync)
         w->out.setMuted(true);
         w->out.setPcmTap({});
         w->requestAbort();
-        if (waitSync || w->isFinished()) {
+        if (waitSync) {
             w->wait();
             delete w;
         } else {
+            // Connect BEFORE checking isFinished() to avoid a TOCTOU leak in m_retiring.
             m_retiring.append(w);
             connect(w, &QThread::finished, this, [this, w] {
-                m_retiring.removeAll(w);
-                w->deleteLater();
+                if (m_retiring.removeAll(w) > 0)
+                    w->deleteLater();
             });
+            if (w->isFinished() && m_retiring.removeAll(w) > 0) {
+                w->disconnect(this);
+                w->wait();
+                delete w;
+            }
         }
     }
 }
@@ -999,6 +1015,12 @@ void NativeAudioPlayer::setPcmTap(PipeWireOut::PcmTap tap)
     {
         QMutexLocker lock(&m_tapMutex);
         m_pcmTap = tap;
+    }
+    if (!tap) {
+        for (QThread *t : std::as_const(m_retiring)) {
+            if (auto *w = static_cast<Worker *>(t))
+                w->out.setPcmTap({});
+        }
     }
     if (m_worker)
         m_worker->out.setPcmTap(std::move(tap));

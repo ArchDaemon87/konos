@@ -306,6 +306,7 @@ private:
     unsigned m_displayWidth = 0, m_displayHeight = 0;
     quint64 m_serial = 0;
     bool m_inMenu = false;
+    std::atomic<bool> m_acceptFrames{false};
     std::atomic<bool> m_allow10Bit{true};
     std::atomic<bool> m_framePending{false};
 

@@ -217,8 +217,9 @@ struct PacketQueue {
     size_t maxBytes = 0;
     size_t maxPackets = 0;
     size_t bytes = 0;
-    quint64 serial = 1;
+    std::atomic<quint64> serial{1};
     bool aborted = false;
+    std::function<void()> onSpaceFreed;
     QMutex mutex;
     QWaitCondition notEmpty;
     QWaitCondition notFull;
@@ -242,11 +243,17 @@ struct PacketQueue {
 
     void flush()
     {
-        QMutexLocker lock(&mutex);
-        clearLocked();
-        ++serial;
-        notFull.wakeAll();
-        notEmpty.wakeAll();
+        std::function<void()> wake;
+        {
+            QMutexLocker lock(&mutex);
+            clearLocked();
+            serial.fetch_add(1, std::memory_order_acq_rel);
+            notFull.wakeAll();
+            notEmpty.wakeAll();
+            wake = onSpaceFreed;
+        }
+        if (wake)
+            wake();
     }
 
     void abort()
@@ -258,10 +265,18 @@ struct PacketQueue {
         notEmpty.wakeAll();
     }
 
-    bool tryPush(AVPacket *src)
+    bool isEmpty()
     {
         QMutexLocker lock(&mutex);
-        if (aborted || bytes >= maxBytes || queue.size() >= maxPackets)
+        return queue.empty();
+    }
+
+    bool tryPush(AVPacket *src, bool allowOverflow = false)
+    {
+        QMutexLocker lock(&mutex);
+        const size_t capBytes = allowOverflow ? (maxBytes * 4) : maxBytes;
+        const size_t capPkts = allowOverflow ? (maxPackets * 4) : maxPackets;
+        if (aborted || bytes >= capBytes || queue.size() >= capPkts)
             return false;
         AVPacket *copy = av_packet_alloc();
         if (!copy)
@@ -269,7 +284,7 @@ struct PacketQueue {
         av_packet_move_ref(copy, src);
         const size_t sz = size_t(std::max(0, copy->size));
         bytes += sz;
-        queue.push_back({copy, serial, false});
+        queue.push_back({copy, serial.load(std::memory_order_relaxed), false});
         notEmpty.wakeOne();
         return true;
     }
@@ -287,9 +302,10 @@ struct PacketQueue {
         av_packet_move_ref(copy, src);
         const size_t sz = size_t(std::max(0, copy->size));
         bytes += sz;
-        queue.push_back({copy, serial, false});
+        const quint64 s = serial.load(std::memory_order_relaxed);
+        queue.push_back({copy, s, false});
         if (outSerial)
-            *outSerial = serial;
+            *outSerial = s;
         notEmpty.wakeOne();
         return true;
     }
@@ -299,36 +315,41 @@ struct PacketQueue {
         QMutexLocker lock(&mutex);
         if (aborted)
             return;
-        queue.push_back({nullptr, serial, true});
+        queue.push_back({nullptr, serial.load(std::memory_order_relaxed), true});
         notEmpty.wakeAll();
     }
 
     // Returns false if aborted; sets isEof=true for EOF sentinel.
     bool pop(AVPacket *dst, quint64 &pktSerial, bool &isEof)
     {
-        QMutexLocker lock(&mutex);
-        while (!aborted && queue.empty())
-            notEmpty.wait(&mutex, 20);
-        if (aborted)
-            return false;
-        Entry e = queue.front();
-        queue.pop_front();
-        pktSerial = e.serial;
-        isEof = e.isEof;
-        if (e.pkt) {
-            const size_t sz = size_t(std::max(0, e.pkt->size));
-            bytes = bytes >= sz ? bytes - sz : 0;
-            av_packet_move_ref(dst, e.pkt);
-            av_packet_free(&e.pkt);
+        std::function<void()> wake;
+        {
+            QMutexLocker lock(&mutex);
+            while (!aborted && queue.empty())
+                notEmpty.wait(&mutex, 20);
+            if (aborted)
+                return false;
+            Entry e = queue.front();
+            queue.pop_front();
+            pktSerial = e.serial;
+            isEof = e.isEof;
+            if (e.pkt) {
+                const size_t sz = size_t(std::max(0, e.pkt->size));
+                bytes = bytes >= sz ? bytes - sz : 0;
+                av_packet_move_ref(dst, e.pkt);
+                av_packet_free(&e.pkt);
+            }
+            notFull.wakeOne();
+            wake = onSpaceFreed;
         }
-        notFull.wakeOne();
+        if (wake)
+            wake();
         return true;
     }
 
-    quint64 currentSerial()
+    quint64 currentSerial() const
     {
-        QMutexLocker lock(&mutex);
-        return serial;
+        return serial.load(std::memory_order_acquire);
     }
 };
 
@@ -472,6 +493,7 @@ public:
     bool startPaused = false;
     bool dummyOutput = false;
     bool wantHwDecode = true;
+    int decodeThreads = 0;
     QString deviceId;
     QString proxyUrl;
     int preferredResolution = 0;
@@ -526,6 +548,8 @@ public:
         videoQ.maxPackets = kMaxVideoQueuePackets;
         audioQ.maxBytes = kMaxAudioQueueBytes;
         audioQ.maxPackets = kMaxAudioQueuePackets;
+        videoQ.onSpaceFreed = [this] { requestWake(); };
+        audioQ.onSpaceFreed = [this] { requestWake(); };
     }
 
     void requestWake()
@@ -899,13 +923,17 @@ protected:
                 // Fall back to dummy output if audio server unavailable so video still plays.
                 out.open({kOutSampleRate, kOutChannels}, {}, true);
             }
-            out.setVolume(PipeWireOut::volumePercentToGain(owner->volume()) *
+            if (abort.load(std::memory_order_acquire) || gen != owner->m_sessionGen.load(std::memory_order_acquire))
+                return;
+            out.setVolume(PipeWireOut::volumePercentToGain(owner->m_volume.load(std::memory_order_relaxed)) *
                           owner->m_replayGainLinear.load(std::memory_order_relaxed));
-            out.setMuted(owner->isMuted());
-            out.setStereoMode(owner->stereoMode());
-            if (gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
+            out.setMuted(abort.load(std::memory_order_acquire) ? true
+                                                               : owner->m_muted.load(std::memory_order_relaxed));
+            out.setStereoMode(owner->m_stereoMode.load(std::memory_order_relaxed));
+            {
                 QMutexLocker lock(&owner->m_cbMutex);
-                out.setPcmTap(owner->m_pcmTap);
+                if (!abort.load(std::memory_order_acquire) && gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                    out.setPcmTap(owner->m_pcmTap);
             }
         }
 
@@ -933,7 +961,14 @@ protected:
                 out.setPaused(true);
             postState(NativeVideoPlayer::Paused);
         } else {
-            postState(NativeVideoPlayer::Playing);
+            QMetaObject::invokeMethod(
+                owner,
+                [o = owner, g = gen] {
+                    if (o->m_sessionGen == g &&
+                        (!o->m_session || !o->m_session->paused.load(std::memory_order_acquire)))
+                        o->setState(NativeVideoPlayer::Playing);
+                },
+                Qt::QueuedConnection);
         }
 
         // Track active streams & decoder serials for audio/video threads.
@@ -951,6 +986,9 @@ protected:
             audioThread.reset(QThread::create([&] {
                 AVCodecContext *aCtx = nullptr;
                 SwrContext *swr = nullptr;
+                AVSampleFormat swrInFmt = AV_SAMPLE_FMT_NONE;
+                int swrInRate = 0;
+                AVChannelLayout swrInLayout{};
                 AVPacket *pkt = av_packet_alloc();
                 AVFrame *frame = av_frame_alloc();
                 NativeAudioDsp dsp;
@@ -962,6 +1000,9 @@ protected:
                 auto closeAudio = [&] {
                     dsp.reset();
                     swr_free(&swr);
+                    av_channel_layout_uninit(&swrInLayout);
+                    swrInFmt = AV_SAMPLE_FMT_NONE;
+                    swrInRate = 0;
                     avcodec_free_context(&aCtx);
                     openedStream = -1;
                 };
@@ -972,6 +1013,39 @@ protected:
                     audioFinished.store(true, std::memory_order_release);
                     requestWake();
                 });
+
+                auto ensureSwr = [&](AVSampleFormat fmtIn, int rateIn, const AVChannelLayout &layoutIn) -> bool {
+                    if (fmtIn == AV_SAMPLE_FMT_NONE)
+                        return false;
+                    const int cleanRate = rateIn > 0 ? rateIn : kOutSampleRate;
+                    AVChannelLayout cleanIn{};
+                    if (layoutIn.nb_channels > 0)
+                        av_channel_layout_copy(&cleanIn, &layoutIn);
+                    else
+                        av_channel_layout_default(&cleanIn, 2);
+                    if (swr && swrInFmt == fmtIn && swrInRate == cleanRate &&
+                        av_channel_layout_compare(&swrInLayout, &cleanIn) == 0) {
+                        av_channel_layout_uninit(&cleanIn);
+                        return true;
+                    }
+                    swr_free(&swr);
+                    AVChannelLayout outL{};
+                    av_channel_layout_default(&outL, kOutChannels);
+                    const bool ok = swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, kOutSampleRate, &cleanIn, fmtIn,
+                                                        cleanRate, 0, nullptr) >= 0 &&
+                                    swr_init(swr) >= 0;
+                    av_channel_layout_uninit(&outL);
+                    if (ok) {
+                        av_channel_layout_uninit(&swrInLayout);
+                        swrInLayout = cleanIn;
+                        swrInFmt = fmtIn;
+                        swrInRate = cleanRate;
+                    } else {
+                        av_channel_layout_uninit(&cleanIn);
+                        swr_free(&swr);
+                    }
+                    return ok;
+                };
 
                 auto openAudioStream = [&](int idx) -> bool {
                     closeAudio();
@@ -987,23 +1061,11 @@ protected:
                         closeAudio();
                         return false;
                     }
-                    AVChannelLayout outLayout{}, inLayout{};
-                    av_channel_layout_default(&outLayout, kOutChannels);
-                    if (aCtx->ch_layout.nb_channels > 0)
-                        av_channel_layout_copy(&inLayout, &aCtx->ch_layout);
-                    else
-                        av_channel_layout_default(&inLayout, 2);
-                    const int inRate = aCtx->sample_rate > 0 ? aCtx->sample_rate : kOutSampleRate;
-                    if (swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_FLT, kOutSampleRate, &inLayout,
-                                            aCtx->sample_fmt, inRate, 0, nullptr) < 0 ||
-                        swr_init(swr) < 0) {
-                        av_channel_layout_uninit(&inLayout);
-                        av_channel_layout_uninit(&outLayout);
+                    if (aCtx->sample_fmt != AV_SAMPLE_FMT_NONE &&
+                        !ensureSwr(aCtx->sample_fmt, aCtx->sample_rate, aCtx->ch_layout)) {
                         closeAudio();
                         return false;
                     }
-                    av_channel_layout_uninit(&inLayout);
-                    av_channel_layout_uninit(&outLayout);
                     openedStream = idx;
                     return true;
                 };
@@ -1024,16 +1086,20 @@ protected:
                     while (off < frames && !abort.load(std::memory_order_acquire)) {
                         if (audioQ.currentSerial() != serial)
                             return false;
+                        if (out.hasError()) {
+                            anchorWallClock(masterClockSec(), !paused.load(std::memory_order_acquire));
+                            return false;
+                        }
                         if (paused.load(std::memory_order_acquire)) {
                             QMutexLocker lock(&wakeMutex);
                             while (paused.load(std::memory_order_acquire) && !abort.load(std::memory_order_acquire) &&
                                    audioQ.currentSerial() == serial)
-                                wakeCond.wait(&wakeMutex, 30);
+                                wakeCond.wait(&wakeMutex);
                             continue;
                         }
                         const int w = out.writeFrames(pcm + size_t(off) * kOutChannels, frames - off);
                         off += w;
-                        if (dummyOutput) {
+                        if (out.isDummy()) {
                             out.drainDummy(std::max(512, w));
                             QMutexLocker lock(&wakeMutex);
                             wakeCond.wait(&wakeMutex, 4);
@@ -1042,7 +1108,7 @@ protected:
                             wakeCond.wait(&wakeMutex, 16);
                         }
                     }
-                    return !abort.load(std::memory_order_acquire);
+                    return !abort.load(std::memory_order_acquire) && !out.hasError();
                 };
 
                 auto pushPcm = [&](const float *pcm, int frames, quint64 serial) -> bool {
@@ -1051,7 +1117,8 @@ protected:
                     });
                 };
 
-                openAudioStream(activeAudio);
+                if (!openAudioStream(activeAudio))
+                    anchorWallClock(masterClockSec(), !paused.load(std::memory_order_acquire));
                 syncAudioFilters();
 
                 while (!abort.load(std::memory_order_acquire)) {
@@ -1062,7 +1129,8 @@ protected:
 
                     const int wantStream = curAudioIdx.load(std::memory_order_acquire);
                     if (wantStream != openedStream) {
-                        openAudioStream(wantStream);
+                        if (!openAudioStream(wantStream))
+                            anchorWallClock(masterClockSec(), !paused.load(std::memory_order_acquire));
                         syncAudioFilters();
                         clockAnchored = false;
                     }
@@ -1070,11 +1138,12 @@ protected:
                     if (pktSerial != lastSerial) {
                         if (aCtx)
                             avcodec_flush_buffers(aCtx);
-                        if (swr)
-                            swr_convert(swr, nullptr, 0, nullptr, 0);
+                        if (swr) {
+                            swr_close(swr);
+                            swr_init(swr);
+                        }
                         if (dsp.isActive())
                             dsp.init(kOutSampleRate, dsp.spec());
-                        out.flush(out.playedFrames());
                         lastSerial = pktSerial;
                         clockAnchored = false;
                     }
@@ -1086,6 +1155,10 @@ protected:
                         if (aCtx) {
                             avcodec_send_packet(aCtx, nullptr);
                             while (avcodec_receive_frame(aCtx, frame) == 0) {
+                                if (!ensureSwr(AVSampleFormat(frame->format), frame->sample_rate, frame->ch_layout)) {
+                                    av_frame_unref(frame);
+                                    continue;
+                                }
                                 const int est = swr_get_out_samples(swr, frame->nb_samples) + 32;
                                 if (int(resampBuf.size()) < est * kOutChannels)
                                     resampBuf.resize(size_t(est) * kOutChannels);
@@ -1102,9 +1175,9 @@ protected:
                             return writeOut(outPcm, outFrames, pktSerial);
                         });
                         out.setFinished(true);
-                        while (!abort.load(std::memory_order_acquire) && !out.isDrained() &&
+                        while (!abort.load(std::memory_order_acquire) && !out.hasError() && !out.isDrained() &&
                                audioQ.currentSerial() == pktSerial) {
-                            if (dummyOutput)
+                            if (out.isDummy())
                                 out.drainDummy(2048);
                             else {
                                 QMutexLocker lock(&wakeMutex);
@@ -1119,6 +1192,12 @@ protected:
                         continue;
                     }
                     audioFinished.store(false, std::memory_order_relaxed);
+
+                    if (out.hasError()) {
+                        anchorWallClock(masterClockSec(), !paused.load(std::memory_order_acquire));
+                        av_packet_unref(pkt);
+                        continue;
+                    }
 
                     if (!aCtx || pkt->stream_index != openedStream) {
                         av_packet_unref(pkt);
@@ -1141,6 +1220,10 @@ protected:
                                 audioSeekTargetSec.store(-1.0, std::memory_order_relaxed);
                                 anchorAudioClock(trimTarget > 0.0 ? std::max(ptsSec, trimTarget) : ptsSec);
                                 clockAnchored = true;
+                            }
+                            if (!ensureSwr(AVSampleFormat(frame->format), frame->sample_rate, frame->ch_layout)) {
+                                av_frame_unref(frame);
+                                continue;
                             }
                             const int est = swr_get_out_samples(swr, frame->nb_samples) + 32;
                             if (int(resampBuf.size()) < est * kOutChannels)
@@ -1180,6 +1263,10 @@ protected:
                 int swsW = 0, swsH = 0, swsFmt = -1;
                 int openedStream = -1;
                 bool usingVaapi = false;
+                bool vaapiDisabled = false;
+                bool vaapiReopenOnKey = false;
+                int vaapiErrors = 0;
+                bool wallClockAnchored = false;
                 quint64 lastSerial = 0;
                 double lastVideoPts = 0.0;
                 int skippedSeekFrames = 0;
@@ -1206,6 +1293,24 @@ protected:
                     requestWake();
                 });
 
+                auto applyDecodeTuning = [&](AVCodecContext *ctx, bool swMode) {
+                    if (swMode) {
+                        ctx->thread_count =
+                            decodeThreads > 0 ? decodeThreads : std::min(8, std::max(2, QThread::idealThreadCount()));
+                        ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                    }
+                    if (skipLoopMode >= 4)
+                        ctx->skip_loop_filter = AVDISCARD_ALL;
+                    else if (skipLoopMode == 3)
+                        ctx->skip_loop_filter = AVDISCARD_NONKEY;
+                    else if (skipLoopMode == 2)
+                        ctx->skip_loop_filter = AVDISCARD_BIDIR;
+                    else if (skipLoopMode == 1)
+                        ctx->skip_loop_filter = AVDISCARD_NONREF;
+                    if (fastDecode)
+                        ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+                };
+
                 auto openVideoStream = [&](int idx) -> bool {
                     closeVideo();
                     if (idx < 0 || unsigned(idx) >= fmt->nb_streams)
@@ -1220,7 +1325,7 @@ protected:
                         return false;
                     }
                     // Attempt VA-API hardware decode: try available /dev/dri/renderD* nodes (auto-detect first).
-                    if (wantHwDecode && codecSupportsVaapi(dec)) {
+                    if (wantHwDecode && !vaapiDisabled && codecSupportsVaapi(dec)) {
                         QStringList renderNodes;
                         const QDir driDir(QStringLiteral("/dev/dri"));
                         for (const QString &entry : driDir.entryList({QStringLiteral("renderD*")}, QDir::System | QDir::Readable, QDir::Name))
@@ -1240,32 +1345,18 @@ protected:
                             usingVaapi = true;
                         }
                     }
-                    if (!usingVaapi) {
-                        const int threads = prefs().integer("performance/threads");
-                        vCtx->thread_count = threads > 0 ? threads : std::min(8, std::max(2, QThread::idealThreadCount()));
-                        vCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-                    }
-                    if (skipLoopMode >= 4)
-                        vCtx->skip_loop_filter = AVDISCARD_ALL;
-                    else if (skipLoopMode == 3)
-                        vCtx->skip_loop_filter = AVDISCARD_NONKEY;
-                    else if (skipLoopMode == 2)
-                        vCtx->skip_loop_filter = AVDISCARD_BIDIR;
-                    else if (skipLoopMode == 1)
-                        vCtx->skip_loop_filter = AVDISCARD_NONREF;
-                    if (fastDecode)
-                        vCtx->flags2 |= AV_CODEC_FLAG2_FAST;
+                    applyDecodeTuning(vCtx, !usingVaapi);
                     if (avcodec_open2(vCtx, dec, nullptr) < 0) {
                         if (usingVaapi) {
                             // Clean fallback to software decode if VA-API open fails.
+                            vaapiDisabled = true;
                             closeVideo();
                             vCtx = avcodec_alloc_context3(dec);
                             if (!vCtx || avcodec_parameters_to_context(vCtx, st->codecpar) < 0) {
                                 closeVideo();
                                 return false;
                             }
-                            vCtx->thread_count = std::min(8, std::max(2, QThread::idealThreadCount()));
-                            vCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                            applyDecodeTuning(vCtx, true);
                             if (avcodec_open2(vCtx, dec, nullptr) < 0) {
                                 closeVideo();
                                 return false;
@@ -1276,6 +1367,7 @@ protected:
                         }
                     }
                     openedStream = idx;
+                    vaapiErrors = 0;
                     if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
                         owner->m_hwDecode.store(usingVaapi, std::memory_order_relaxed);
                     return true;
@@ -1290,6 +1382,20 @@ protected:
                     if (bestPts != AV_NOPTS_VALUE && ptsTb.den > 0)
                         ptsSec = std::max(0.0, double(bestPts) * av_q2d(ptsTb) - double(containerStartUs) * 1e-6);
                     lastVideoPts = ptsSec;
+
+                    // Anchor wall clock to the first video PTS when there is no audio clock
+                    // (fixes stalls on v4l2:// or video-only clips with non-zero start PTS).
+                    if (!wallClockAnchored && bestPts != AV_NOPTS_VALUE) {
+                        bool noAudio = false;
+                        {
+                            QMutexLocker lock(&clockMutex);
+                            noAudio = !hasAudioClock;
+                        }
+                        if (noAudio) {
+                            anchorWallClock(ptsSec, !paused.load(std::memory_order_acquire));
+                            wallClockAnchored = true;
+                        }
+                    }
 
                     const bool isSeekPreview = showSeekFrame.load(std::memory_order_acquire);
                     if (isSeekPreview) {
@@ -1306,17 +1412,19 @@ protected:
                         while (!abort.load(std::memory_order_acquire) && videoQ.currentSerial() == pktSerial) {
                             if (paused.load(std::memory_order_acquire)) {
                                 QMutexLocker lock(&wakeMutex);
-                                wakeCond.wait(&wakeMutex, 30);
+                                while (paused.load(std::memory_order_acquire) && !abort.load(std::memory_order_acquire) &&
+                                       videoQ.currentSerial() == pktSerial)
+                                    wakeCond.wait(&wakeMutex);
                                 continue;
                             }
                             const double master = masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
                             const double r = std::max(0.25, double(rate.load(std::memory_order_acquire)));
                             const double diff = (ptsSec - master) / r;
-                            if (!dummyOutput && dropLateFrames && diff < -0.090)
+                            if (!out.isDummy() && dropLateFrames && diff < -0.090)
                                 return; // late frame: drop to preserve lip-sync
                             if (diff <= 0.002)
                                 break;
-                            const unsigned long maxSleep = dummyOutput ? 4ul : 16ul;
+                            const unsigned long maxSleep = out.isDummy() ? 4ul : 16ul;
                             const unsigned long sleepMs =
                                 std::min<unsigned long>(maxSleep, std::max<unsigned long>(1, static_cast<unsigned long>(diff * 1000.0)));
                             QMutexLocker lock(&wakeMutex);
@@ -1417,7 +1525,7 @@ protected:
                             ++skippedSeekFrames;
                             return;
                         }
-                    } else if (!dummyOutput && dropLateFrames && !paused.load(std::memory_order_acquire) && havePts) {
+                    } else if (!out.isDummy() && dropLateFrames && !paused.load(std::memory_order_acquire) && havePts) {
                         // Drop clearly late frames BEFORE expensive VA-API GPU->CPU readback and yadif!
                         const double master =
                             masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
@@ -1430,10 +1538,19 @@ protected:
                     AVFrame *cpu = srcFrame;
                     if (srcFrame->format == AV_PIX_FMT_VAAPI) {
                         av_frame_unref(swFrame);
-                        if (av_hwframe_transfer_data(swFrame, srcFrame, 0) < 0)
+                        if (av_hwframe_transfer_data(swFrame, srcFrame, 0) < 0) {
+                            ++vaapiErrors;
                             return;
+                        }
+                        vaapiErrors = 0;
                         av_frame_copy_props(swFrame, srcFrame);
                         cpu = swFrame;
+                    } else if (usingVaapi) {
+                        // VA-API get_format silently fell back to software on a single-threaded context:
+                        // mark HW decode off now and reopen multithreaded software cleanly on the next keyframe.
+                        if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                            owner->m_hwDecode.store(false, std::memory_order_relaxed);
+                        vaapiReopenOnKey = true;
                     }
                     if (cpu->width <= 0 || cpu->height <= 0)
                         return;
@@ -1491,6 +1608,7 @@ protected:
                             avcodec_flush_buffers(vCtx);
                         deintGraph.reset();
                         skippedSeekFrames = 0;
+                        wallClockAnchored = false;
                         lastSerial = pktSerial;
                     }
 
@@ -1524,11 +1642,34 @@ protected:
                         av_packet_unref(pkt);
                         continue;
                     }
-                    if (avcodec_send_packet(vCtx, pkt) == 0) {
+                    if (usingVaapi && vaapiReopenOnKey && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                        vaapiReopenOnKey = false;
+                        vaapiDisabled = true;
+                        openVideoStream(openedStream);
+                        if (!vCtx) {
+                            av_packet_unref(pkt);
+                            continue;
+                        }
+                    }
+                    const int sendRc = avcodec_send_packet(vCtx, pkt);
+                    if (sendRc == 0) {
                         AVStream *st = fmt->streams[openedStream];
                         while (!abort.load(std::memory_order_acquire) && avcodec_receive_frame(vCtx, frame) == 0) {
                             presentFrame(frame, st, pktSerial);
                             av_frame_unref(frame);
+                        }
+                    } else if (usingVaapi && sendRc != AVERROR(EAGAIN)) {
+                        ++vaapiErrors;
+                    }
+                    if (usingVaapi && vaapiErrors >= 3) {
+                        vaapiReopenOnKey = false;
+                        vaapiDisabled = true;
+                        if (openVideoStream(openedStream) && vCtx && sendRc < 0 && avcodec_send_packet(vCtx, pkt) == 0) {
+                            AVStream *st = fmt->streams[openedStream];
+                            while (!abort.load(std::memory_order_acquire) && avcodec_receive_frame(vCtx, frame) == 0) {
+                                presentFrame(frame, st, pktSerial);
+                                av_frame_unref(frame);
+                            }
                         }
                     }
                     av_packet_unref(pkt);
@@ -1578,7 +1719,24 @@ protected:
             if (!wantRec) {
                 recorder.stop();
             } else if (!recorder.isOpen() || recorder.path != recPath) {
-                recorder.start(recPath, fmt, activeVideo, activeAudio);
+                if (!recorder.start(recPath, fmt, activeVideo, activeAudio)) {
+                    {
+                        QMutexLocker lock(&filterMutex);
+                        wantedRecording = false;
+                        wantedRecordPath.clear();
+                    }
+                    QMetaObject::invokeMethod(
+                        owner,
+                        [o = owner, g = gen, recPath] {
+                            if (o->m_sessionGen != g)
+                                return;
+                            o->m_recording = false;
+                            o->m_recordPath.clear();
+                            emit o->recordingChanged(false);
+                            emit o->errorOccurred(QObject::tr("Could not open “%1”.").arg(recPath));
+                        },
+                        Qt::QueuedConnection);
+                }
             }
         };
         syncRecorder();
@@ -1589,33 +1747,38 @@ protected:
             activeSubIsBitmap = false;
         };
 
+        auto clearSubIfCurrent = [&] {
+            if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                owner->m_subRenderer.clearTrack();
+        };
+
         auto openSubStream = [&](int idx) {
             closeSubStream();
             if (idx < 0 || unsigned(idx) >= fmt->nb_streams) {
                 if (!externalAssActive.load(std::memory_order_acquire))
-                    owner->m_subRenderer.clearTrack();
+                    clearSubIfCurrent();
                 return;
             }
             AVStream *st = fmt->streams[idx];
             if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
-                owner->m_subRenderer.clearTrack();
+                clearSubIfCurrent();
                 return;
             }
             const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
             if (!dec) {
-                owner->m_subRenderer.clearTrack();
+                clearSubIfCurrent();
                 return;
             }
             subCtx = avcodec_alloc_context3(dec);
             if (!subCtx || avcodec_parameters_to_context(subCtx, st->codecpar) < 0) {
                 closeSubStream();
-                owner->m_subRenderer.clearTrack();
+                clearSubIfCurrent();
                 return;
             }
             subCtx->pkt_timebase = st->time_base;
             if (avcodec_open2(subCtx, dec, nullptr) < 0) {
                 closeSubStream();
-                owner->m_subRenderer.clearTrack();
+                clearSubIfCurrent();
                 return;
             }
             const AVCodecDescriptor *desc = avcodec_descriptor_get(st->codecpar->codec_id);
@@ -1784,6 +1947,10 @@ protected:
                     av_packet_unref(pkt);
                     hasPendingPkt = false;
                 }
+                if (activeAudio >= 0 && canSeek && seekTargetMs.load(std::memory_order_relaxed) < 0) {
+                    seekTargetMs.store(std::max<qint64>(0, currentTimeMs.load(std::memory_order_relaxed)),
+                                       std::memory_order_release);
+                }
             }
             const int reqV = switchVideoStream.exchange(-2, std::memory_order_acq_rel);
             if (reqV != -2 && reqV != activeVideo) {
@@ -1800,6 +1967,10 @@ protected:
                 if (hasPendingPkt) {
                     av_packet_unref(pkt);
                     hasPendingPkt = false;
+                }
+                if (activeVideo >= 0 && canSeek && seekTargetMs.load(std::memory_order_relaxed) < 0) {
+                    seekTargetMs.store(std::max<qint64>(0, currentTimeMs.load(std::memory_order_relaxed)),
+                                       std::memory_order_release);
                 }
             }
             const int reqS = switchSubStream.exchange(-2, std::memory_order_acq_rel);
@@ -1842,6 +2013,10 @@ protected:
                         anchorWallClock(sec, !paused.load(std::memory_order_acquire));
                     }
                     demuxEof = false;
+                    if (videoThread && activeVideo >= 0)
+                        videoFinished.store(false, std::memory_order_release);
+                    if (audioThread && activeAudio >= 0)
+                        audioFinished.store(false, std::memory_order_release);
                     currentTimeMs.store(clampedSeek, std::memory_order_release);
                     requestWake();
                     QMetaObject::invokeMethod(
@@ -1863,7 +2038,8 @@ protected:
             emitTime(false);
 
             if (demuxEof) {
-                if (videoFinished.load(std::memory_order_acquire) && audioFinished.load(std::memory_order_acquire)) {
+                if (!paused.load(std::memory_order_acquire) &&
+                    videoFinished.load(std::memory_order_acquire) && audioFinished.load(std::memory_order_acquire)) {
                     recorder.stop();
                     emitTime(true);
                     QMetaObject::invokeMethod(
@@ -1911,14 +2087,18 @@ protected:
             }
 
             if (pkt->stream_index == activeVideo) {
-                if (videoQ.tryPush(pkt)) {
+                const bool peerStarved =
+                    audioThread && activeAudio >= 0 && !audioFinished.load(std::memory_order_acquire) && audioQ.isEmpty();
+                if (videoQ.tryPush(pkt, peerStarved)) {
                     hasPendingPkt = false;
                 } else {
                     QMutexLocker lock(&wakeMutex);
                     wakeCond.wait(&wakeMutex, 12);
                 }
             } else if (pkt->stream_index == activeAudio) {
-                if (audioQ.tryPush(pkt)) {
+                const bool peerStarved =
+                    videoThread && activeVideo >= 0 && !videoFinished.load(std::memory_order_acquire) && videoQ.isEmpty();
+                if (audioQ.tryPush(pkt, peerStarved)) {
                     hasPendingPkt = false;
                 } else {
                     QMutexLocker lock(&wakeMutex);
@@ -1941,10 +2121,11 @@ protected:
 
 NativeVideoPlayer::NativeVideoPlayer(QObject *parent) : QObject(parent)
 {
-    m_volume = prefs().integer("audio/volume");
-    m_stereoMode = prefs().integer("audio/stereoMode");
-    if (m_stereoMode < 1 || m_stereoMode > 5)
-        m_stereoMode = 1;
+    m_volume.store(prefs().integer("audio/volume"), std::memory_order_relaxed);
+    int sm = prefs().integer("audio/stereoMode");
+    if (sm < 1 || sm > 5)
+        sm = 1;
+    m_stereoMode.store(sm, std::memory_order_relaxed);
     m_deviceId = prefs().string("audio/device");
     m_deinterlace = prefs().string("video/deinterlace");
 }
@@ -1952,14 +2133,16 @@ NativeVideoPlayer::NativeVideoPlayer(QObject *parent) : QObject(parent)
 NativeVideoPlayer::~NativeVideoPlayer()
 {
     stopSession(true);
-    const QList<QThread *> retiring = m_retiring;
+    const QList<Session *> retiring = m_retiring;
     m_retiring.clear();
-    for (QThread *t : retiring) {
-        if (!t)
+    for (Session *s : retiring) {
+        if (!s)
             continue;
-        t->disconnect(this);
-        t->wait();
-        delete t;
+        s->disconnect(this);
+        s->out.setPcmTap({});
+        s->requestAbort();
+        s->wait();
+        delete s;
     }
 }
 
@@ -1975,6 +2158,10 @@ void NativeVideoPlayer::setPcmTap(PipeWireOut::PcmTap tap)
         QMutexLocker lock(&m_cbMutex);
         m_pcmTap = tap;
     }
+    for (Session *s : m_retiring) {
+        if (s)
+            s->out.setPcmTap({});
+    }
     if (m_session)
         m_session->out.setPcmTap(std::move(tap));
 }
@@ -1988,15 +2175,20 @@ void NativeVideoPlayer::stopSession(bool waitSync)
         s->out.setMuted(true);
         s->out.setPcmTap({});
         s->requestAbort();
-        if (waitSync || s->isFinished()) {
+        if (waitSync) {
             s->wait();
             delete s;
         } else {
             m_retiring.append(s);
             connect(s, &QThread::finished, this, [this, s] {
-                m_retiring.removeAll(s);
-                s->deleteLater();
+                if (m_retiring.removeAll(s) > 0)
+                    s->deleteLater();
             });
+            if (s->isFinished() && m_retiring.removeAll(s) > 0) {
+                s->disconnect(this);
+                s->wait();
+                delete s;
+            }
         }
     }
     m_hwDecode.store(false, std::memory_order_relaxed);
@@ -2013,10 +2205,10 @@ void NativeVideoPlayer::setState(State s)
 void NativeVideoPlayer::applyOutputGain()
 {
     if (m_session) {
-        const float gain = PipeWireOut::volumePercentToGain(m_volume) *
+        const float gain = PipeWireOut::volumePercentToGain(m_volume.load(std::memory_order_relaxed)) *
                            m_replayGainLinear.load(std::memory_order_relaxed);
         m_session->out.setVolume(gain);
-        m_session->out.setMuted(m_muted);
+        m_session->out.setMuted(m_muted.load(std::memory_order_relaxed));
     }
 }
 
@@ -2044,6 +2236,7 @@ void NativeVideoPlayer::startSession(const QString &location, qint64 startMs, bo
     s->startPaused = paused;
     s->dummyOutput = prefs().string("audio/output") == QLatin1String("dummy");
     s->wantHwDecode = prefs().flag("video/hw");
+    s->decodeThreads = prefs().integer("performance/threads");
     s->allowReconnect = prefs().flag("network/reconnect");
     s->dropLateFrames = prefs().flag("video/dropLate");
     s->skipLoopMode = prefs().integer("performance/skipLoop");
@@ -2152,17 +2345,15 @@ void NativeVideoPlayer::seek(qint64 ms)
 void NativeVideoPlayer::setVolume(int percent)
 {
     percent = std::clamp(percent, 0, 125);
-    if (m_volume == percent)
+    if (m_volume.exchange(percent, std::memory_order_relaxed) == percent)
         return;
-    m_volume = percent;
     applyOutputGain();
 }
 
 void NativeVideoPlayer::setMuted(bool muted)
 {
-    if (m_muted == muted)
+    if (m_muted.exchange(muted, std::memory_order_relaxed) == muted)
         return;
-    m_muted = muted;
     applyOutputGain();
 }
 
@@ -2189,7 +2380,7 @@ void NativeVideoPlayer::setStereoMode(int mode)
 {
     if (mode < 1 || mode > 5)
         mode = 1;
-    m_stereoMode = mode;
+    m_stereoMode.store(mode, std::memory_order_relaxed);
     if (m_session)
         m_session->out.setStereoMode(mode);
 }

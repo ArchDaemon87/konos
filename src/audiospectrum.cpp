@@ -318,7 +318,8 @@ void AudioSpectrum::setPlaying(bool playing)
 void AudioSpectrum::clearRing()
 {
     m_lastAudioMs.store(-1000, std::memory_order_relaxed);
-    const quint64 seq = m_ringSeq.load(std::memory_order_acquire);
+    m_validSamples.store(0, std::memory_order_release);
+    const quint64 seq = m_ringSeq.load(std::memory_order_acquire) & ~quint64(1);
     m_lastBandSeq = seq;
     m_lastWaveSeq = seq;
     m_lastTargets.fill(0.0f);
@@ -329,11 +330,14 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
 {
     if (!samples || count <= 0)
         return;
-    // Lock-free SPSC append: safe to call directly from PipeWire's RT thread.
+    // Lock-free seqlock SPSC append: safe to call directly from PipeWire's RT thread.
     if (count > int(kRingCap)) {
         samples += (count - int(kRingCap));
         count = int(kRingCap);
     }
+    const quint64 seq = m_ringSeq.load(std::memory_order_relaxed);
+    m_ringSeq.store(seq + 1, std::memory_order_relaxed); // odd: write in progress
+    std::atomic_thread_fence(std::memory_order_release);
     uint32_t w = m_ringWrite.load(std::memory_order_relaxed);
     const uint32_t pos = w & kRingMask;
     const uint32_t first = std::min(uint32_t(count), kRingCap - pos);
@@ -341,7 +345,9 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
     if (uint32_t(count) > first)
         std::memcpy(m_ring.data(), samples + first, size_t(uint32_t(count) - first) * sizeof(float));
     m_ringWrite.store(w + uint32_t(count), std::memory_order_release);
-    m_ringSeq.fetch_add(1, std::memory_order_release);
+    const uint32_t prevValid = m_validSamples.load(std::memory_order_relaxed);
+    m_validSamples.store(std::min<uint32_t>(kRingCap, prevValid + uint32_t(count)), std::memory_order_release);
+    m_ringSeq.store(seq + 2, std::memory_order_release); // even: stable
     m_lastAudioMs.store(m_clock.elapsed(), std::memory_order_relaxed);
 }
 
@@ -368,17 +374,41 @@ bool AudioSpectrum::step(float dt, const QString &mode)
     if (fresh) {
         m_waveElapsed = qMin(m_waveElapsed + dt, 0.25f);
         m_bandElapsed = qMin(m_bandElapsed + dt, 0.25f);
-        const quint64 seq = m_ringSeq.load(std::memory_order_acquire);
-        const bool computeWave = needWave && seq != m_lastWaveSeq;
-        const bool computeBands = needBands && seq != m_lastBandSeq;
+        quint64 seq = m_ringSeq.load(std::memory_order_acquire);
+        const bool stable = (seq & 1u) == 0u;
+        bool computeWave = stable && needWave && seq != m_lastWaveSeq;
+        bool computeBands = stable && needBands && seq != m_lastBandSeq;
         std::array<float, kFftSize> linear{};
         if (computeWave || computeBands) {
-            const uint32_t w = m_ringWrite.load(std::memory_order_acquire);
-            const uint32_t start = (w - uint32_t(kFftSize)) & kRingMask;
-            const uint32_t first = std::min(uint32_t(kFftSize), kRingCap - start);
-            std::memcpy(linear.data(), m_ring.data() + start, size_t(first) * sizeof(float));
-            if (uint32_t(kFftSize) > first)
-                std::memcpy(linear.data() + first, m_ring.data(), size_t(uint32_t(kFftSize) - first) * sizeof(float));
+            bool snapshotOk = false;
+            for (int tries = 0; tries < 3; ++tries) {
+                const quint64 s1 = m_ringSeq.load(std::memory_order_acquire);
+                if (s1 & 1u)
+                    continue;
+                const uint32_t w = m_ringWrite.load(std::memory_order_acquire);
+                const uint32_t valid = std::min<uint32_t>(m_validSamples.load(std::memory_order_acquire), uint32_t(kFftSize));
+                if (valid < uint32_t(kFftSize))
+                    linear.fill(0.0f);
+                if (valid > 0) {
+                    const uint32_t start = (w - valid) & kRingMask;
+                    const uint32_t first = std::min(valid, kRingCap - start);
+                    float *dst = linear.data() + (uint32_t(kFftSize) - valid);
+                    std::memcpy(dst, m_ring.data() + start, size_t(first) * sizeof(float));
+                    if (valid > first)
+                        std::memcpy(dst + first, m_ring.data(), size_t(valid - first) * sizeof(float));
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const quint64 s2 = m_ringSeq.load(std::memory_order_relaxed);
+                if (s1 == s2) {
+                    seq = s1;
+                    snapshotOk = true;
+                    break;
+                }
+            }
+            if (!snapshotOk) {
+                computeWave = false;
+                computeBands = false;
+            }
         }
 
         if (computeWave) {

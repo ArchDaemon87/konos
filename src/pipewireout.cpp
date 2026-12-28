@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #ifdef KONOS_HAS_PIPEWIRE
 #include <pipewire/pipewire.h>
@@ -130,16 +131,18 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
     m_format = clean;
 
     m_ring.assign(size_t(kCapacityFrames) * size_t(clean.channels), 0.0f);
-    m_monoScratch.resize(8192, 0.0f);
+    m_monoScratch.resize(kCapacityFrames, 0.0f);
     m_read.store(0, std::memory_order_relaxed);
     m_write.store(0, std::memory_order_relaxed);
     m_flushReq.store(0, std::memory_order_relaxed);
     m_flushAck.store(0, std::memory_order_relaxed);
+    m_pendingBaseFrames.store(0, std::memory_order_relaxed);
     m_baseFrames.store(0, std::memory_order_relaxed);
     m_consumedFrames.store(0, std::memory_order_relaxed);
     m_hwDelayFrames.store(0, std::memory_order_relaxed);
     m_lastProcessNs.store(0, std::memory_order_relaxed);
     m_lastProcessHadAudio.store(false, std::memory_order_relaxed);
+    m_lastReportedFrames.store(0, std::memory_order_relaxed);
     m_paused.store(false, std::memory_order_relaxed);
     m_eof.store(false, std::memory_order_relaxed);
     m_drained.store(false, std::memory_order_relaxed);
@@ -280,16 +283,10 @@ int PipeWireOut::writeFrames(const float *interleaved, int frames)
     if (!m_open.load(std::memory_order_acquire) || !interleaved || frames <= 0)
         return 0;
 
-    // Wait briefly? No: non-blocking; if a flush hasn't been acknowledged by the RT
-    // callback yet (only possible while active), wait for RT or clear immediately if paused/dummy.
-    if (m_flushReq.load(std::memory_order_acquire) != m_flushAck.load(std::memory_order_acquire)) {
-        if (m_dummy || m_paused.load(std::memory_order_acquire)) {
-            m_read.store(m_write.load(std::memory_order_relaxed), std::memory_order_release);
-            m_flushAck.store(m_flushReq.load(std::memory_order_acquire), std::memory_order_release);
-        } else {
-            return 0;
-        }
-    }
+    // Wait for the RT consumer to acknowledge any pending flush before pushing new PCM
+    // (dummy mode completes flushes synchronously in flush()).
+    if (m_flushReq.load(std::memory_order_acquire) != m_flushAck.load(std::memory_order_acquire))
+        return 0;
 
     const uint32_t w = m_write.load(std::memory_order_relaxed);
     const uint32_t r = m_read.load(std::memory_order_acquire);
@@ -330,17 +327,30 @@ void PipeWireOut::setPaused(bool paused)
 #endif
 }
 
+namespace {
+constexpr uint64_t kReportedFrameMask = (uint64_t(1) << 40) - 1ULL;
+constexpr uint64_t kReportedGenMask = (uint64_t(1) << 24) - 1ULL;
+
+inline uint64_t packReportedFrames(uint64_t flushGen, qint64 frames)
+{
+    const uint64_t clamped = uint64_t(std::max<qint64>(0, frames)) & kReportedFrameMask;
+    return ((flushGen & kReportedGenMask) << 40) | clamped;
+}
+} // namespace
+
 void PipeWireOut::flush(qint64 newBaseFrames)
 {
     m_eof.store(false, std::memory_order_relaxed);
     m_drained.store(false, std::memory_order_relaxed);
     m_lastProcessHadAudio.store(false, std::memory_order_release);
     m_lastProcessNs.store(0, std::memory_order_release);
-    m_baseFrames.store(newBaseFrames, std::memory_order_relaxed);
-    m_consumedFrames.store(0, std::memory_order_relaxed);
+    m_pendingBaseFrames.store(newBaseFrames, std::memory_order_release);
     const uint64_t seq = m_flushReq.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (m_dummy) {
         m_read.store(m_write.load(std::memory_order_relaxed), std::memory_order_release);
+        m_baseFrames.store(newBaseFrames, std::memory_order_release);
+        m_consumedFrames.store(0, std::memory_order_release);
+        m_lastReportedFrames.store(packReportedFrames(seq, newBaseFrames), std::memory_order_release);
         m_flushAck.store(seq, std::memory_order_release);
         m_pauseRamp = 0.0f;
     }
@@ -349,13 +359,8 @@ void PipeWireOut::flush(qint64 newBaseFrames)
         QMutexLocker lock(&m_implMutex);
         if (m_impl && m_impl->loop && m_impl->stream) {
             pw_thread_loop_lock(m_impl->loop);
-            if (m_paused.load(std::memory_order_acquire)) {
-                m_read.store(m_write.load(std::memory_order_relaxed), std::memory_order_release);
-                m_flushAck.store(seq, std::memory_order_release);
-                m_pauseRamp = 0.0f;
-            } else {
+            if (!m_paused.load(std::memory_order_acquire))
                 pw_stream_flush(m_impl->stream, false);
-            }
             pw_thread_loop_unlock(m_impl->loop);
         }
     }
@@ -391,28 +396,61 @@ void PipeWireOut::setStereoMode(int mode)
 
 void PipeWireOut::setPcmTap(PcmTap tap)
 {
-    QMutexLocker lock(&m_tapMutex);
-    m_tap = std::move(tap);
+    const bool clearing = !tap;
+    {
+        QMutexLocker lock(&m_tapMutex);
+        m_tap = std::move(tap);
+    }
+    if (clearing) {
+        // Wait for any in-flight RT callback using the previous tap to exit before
+        // callers destroy the tap's target (e.g. AudioSpectrum).
+        while (m_tapInFlight.load(std::memory_order_acquire) > 0)
+            std::this_thread::yield();
+    }
 }
 
 qint64 PipeWireOut::playedFrames() const
 {
-    const qint64 base = m_baseFrames.load(std::memory_order_relaxed);
+    // If a flush has been requested and not yet processed by the RT consumer,
+    // return the pending base cleanly without mixing old consumedFrames.
+    const uint64_t seq = m_flushReq.load(std::memory_order_acquire);
+    if (seq != m_flushAck.load(std::memory_order_acquire))
+        return m_pendingBaseFrames.load(std::memory_order_acquire);
+    const qint64 base = m_baseFrames.load(std::memory_order_acquire);
     const qint64 consumed = m_consumedFrames.load(std::memory_order_acquire);
     const qint64 delay = m_dummy ? 0 : m_hwDelayFrames.load(std::memory_order_relaxed);
-    qint64 frames = base + std::max<qint64>(0, consumed - delay);
-    if (!m_dummy && m_open.load(std::memory_order_acquire) && !m_paused.load(std::memory_order_acquire) &&
+    const qint64 net = std::max<qint64>(0, consumed - delay);
+    qint64 frames = std::max<qint64>(0, base + net);
+    if (!m_dummy && net > 0 && m_open.load(std::memory_order_acquire) && !m_paused.load(std::memory_order_acquire) &&
         !m_drained.load(std::memory_order_acquire) && m_lastProcessHadAudio.load(std::memory_order_acquire)) {
         const qint64 lastNs = m_lastProcessNs.load(std::memory_order_acquire);
         if (lastNs > 0) {
             const qint64 nowNs =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
                     .count();
-            const qint64 dtNs = std::clamp<qint64>(nowNs - lastNs, 0, 60000000LL);
+            const qint64 dtNs = std::clamp<qint64>(nowNs - lastNs, 0, 25000000LL);
             frames += (dtNs * qint64(m_format.sampleRate)) / 1000000000LL;
         }
     }
-    return frames;
+    // Re-check flush sequence so we never return a torn (base, consumed) pair or
+    // overwrite a newer backward-seek flush with a pre-seek frame count.
+    if (m_flushReq.load(std::memory_order_acquire) != seq)
+        return m_pendingBaseFrames.load(std::memory_order_acquire);
+
+    // Enforce monotonic progression within the same flush generation.
+    const uint64_t genTag = seq & kReportedGenMask;
+    const uint64_t desired = packReportedFrames(seq, frames);
+    uint64_t prev = m_lastReportedFrames.load(std::memory_order_acquire);
+    while (true) {
+        if ((prev >> 40) != genTag)
+            return m_pendingBaseFrames.load(std::memory_order_acquire);
+        const qint64 prevFrames = qint64(prev & kReportedFrameMask);
+        if (frames <= prevFrames)
+            return prevFrames;
+        if (m_lastReportedFrames.compare_exchange_weak(prev, desired, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
+            return frames;
+    }
 }
 
 qint64 PipeWireOut::playedTimeMs() const
@@ -426,7 +464,10 @@ void PipeWireOut::applyFlushIfPending()
     const uint64_t req = m_flushReq.load(std::memory_order_acquire);
     if (req != m_flushAck.load(std::memory_order_relaxed)) {
         m_read.store(m_write.load(std::memory_order_acquire), std::memory_order_release);
+        const qint64 newBase = m_pendingBaseFrames.load(std::memory_order_acquire);
+        m_baseFrames.store(newBase, std::memory_order_release);
         m_consumedFrames.store(0, std::memory_order_release);
+        m_lastReportedFrames.store(packReportedFrames(req, newBase), std::memory_order_release);
         m_lastProcessNs.store(0, std::memory_order_relaxed);
         m_lastProcessHadAudio.store(false, std::memory_order_relaxed);
         m_pauseRamp = 0.0f;
@@ -515,24 +556,25 @@ void PipeWireOut::processFrames(float *dst, int frames)
 
     // Direct in-process mono PCM tap (pre-volume, so visualizer works even at low volume).
     if (toRead > 0) {
+        m_tapInFlight.fetch_add(1, std::memory_order_acq_rel);
         PcmTap tap;
         if (m_tapMutex.tryLock()) {
             tap = m_tap;
             m_tapMutex.unlock();
         }
         if (tap) {
-            if (m_monoScratch.size() < toRead)
-                m_monoScratch.resize(toRead);
+            const uint32_t tapFrames = std::min<uint32_t>(toRead, uint32_t(m_monoScratch.size()));
             const float invCh = 1.0f / float(ch);
-            for (uint32_t i = 0; i < toRead; ++i) {
+            for (uint32_t i = 0; i < tapFrames; ++i) {
                 float sum = 0.0f;
                 const float *frame = dst + size_t(i) * size_t(ch);
                 for (int c = 0; c < ch; ++c)
                     sum += frame[c];
                 m_monoScratch[i] = sum * invCh;
             }
-            tap(m_monoScratch.data(), int(toRead), m_format.sampleRate);
+            tap(m_monoScratch.data(), int(tapFrames), m_format.sampleRate);
         }
+        m_tapInFlight.fetch_sub(1, std::memory_order_release);
     }
 
     // Click-free gain & resume ramp (~5 ms ramp at 48 kHz = 240 samples).

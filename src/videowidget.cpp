@@ -218,14 +218,16 @@ void VideoWidget::updateAnimTimer()
     if (rendered && (wantSpecAnim || m_spectrumVisible || wantVinylAnim)) {
         if (!m_animRunning) {
             m_animRunning = true;
+            m_lastAnimSwapNs = 0;
             m_vinylStepNs = 0;
             m_spectrumStepNs = 0;
-            m_animTimer->start();
+            m_animTimer->start(frameIntervalMs() + 10);
             update();
         }
     } else {
         m_animRunning = false;
         m_animTimer->stop();
+        m_lastAnimSwapNs = 0;
         m_vinylStepNs = 0;
         m_spectrumStepNs = 0;
     }
@@ -233,9 +235,20 @@ void VideoWidget::updateAnimTimer()
 
 void VideoWidget::onFrameSwapped()
 {
-    if (m_animRunning && isRendered()) {
-        m_animTimer->start();
+    if (!m_animRunning || !isRendered())
+        return;
+    // Cap animation cadence so high-Hz/unthrottled displays don't burn 240-1000+ FPS,
+    // while keeping slight headroom below 60 Hz / 120 Hz vsync periods so normal monitors run 1:1.
+    const qint64 minIntervalNs = m_spectrumVisible ? 7'500'000LL : 14'000'000LL;
+    const qint64 nowNs = m_animClock.nsecsElapsed();
+    const qint64 elapsedNs = m_lastAnimSwapNs > 0 ? (nowNs - m_lastAnimSwapNs) : minIntervalNs;
+    if (elapsedNs >= minIntervalNs) {
+        m_lastAnimSwapNs = nowNs;
+        m_animTimer->start(frameIntervalMs() + 10);
         QMetaObject::invokeMethod(this, qOverload<>(&QWidget::update), Qt::QueuedConnection);
+    } else {
+        const int waitMs = qMax(1, int((minIntervalNs - elapsedNs + 999'999LL) / 1'000'000LL));
+        m_animTimer->start(waitMs);
     }
 }
 
@@ -243,7 +256,7 @@ void VideoWidget::releaseVideoVram()
 {
     if (!context() || !context()->isValid())
         return;
-    bool any = false;
+    bool any = !m_subTexSize.isEmpty();
     for (int i = 0; i < 3; ++i)
         if (!m_planeSizes[i].isEmpty())
             any = true;
@@ -262,6 +275,12 @@ void VideoWidget::releaseVideoVram()
             m_planeSizes[i] = QSize();
             m_planeFormats[i] = 0;
         }
+    }
+    if (m_subTex && !m_subTexSize.isEmpty()) {
+        glBindTexture(GL_TEXTURE_2D, m_subTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        m_subTexSize = QSize();
+        m_uploadedSubSerial = 0;
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     if (m_pboSupported) {
@@ -545,7 +564,11 @@ void VideoWidget::initializeGL()
         m_pboSupported = (glGetError() == GL_NO_ERROR);
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     }
+    GLint maxTex = 4096;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+    m_maxTexSize = qMax(2048, int(maxTex));
     m_vertsValid = false;
+    m_subVertsValid = false;
     m_uploaded = 0;
     disconnect(m_glDestroyConn);
     m_glDestroyConn = connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
@@ -573,6 +596,7 @@ void VideoWidget::releaseGL()
     m_uploadedSubSerial = 0;
     m_pboSupported = false;
     m_vertsValid = false;
+    m_subVertsValid = false;
     if (hasCtx && m_vbo.isCreated())
         m_vbo.destroy();
     if (hasCtx && m_subVbo.isCreated())
@@ -795,6 +819,17 @@ QPointF VideoWidget::sourceCorner(QPointF p) const
     return p;
 }
 
+QPointF VideoWidget::screenFromSource(QPointF p) const
+{
+    for (int i = 0; i < m_rotation; ++i) // one clockwise quarter turn forward
+        p = QPointF(1 - p.y(), p.x());
+    if (m_flipV)
+        p.setY(1 - p.y());
+    if (m_flipH)
+        p.setX(1 - p.x());
+    return p;
+}
+
 QRectF VideoWidget::videoRect(const QSizeF &source) const
 {
     const QSizeF area = size();
@@ -839,11 +874,15 @@ std::optional<QPointF> VideoWidget::framePoint(const QPoint &pos) const
     return QPointF(src.x() + s.x() * src.width(), src.y() + s.y() * src.height());
 }
 
-void VideoWidget::paintSubOverlayGL(const QImage &img, const QRectF &dst, quint64 serial)
+void VideoWidget::paintSubOverlayGL(const QImage &img, const QRectF &target, const QRectF &normRect, quint64 serial,
+                                    bool applyTransform)
 {
-    if (img.isNull() || dst.width() <= 0 || dst.height() <= 0 || width() <= 0 || height() <= 0)
+    if (img.isNull() || !normRect.isValid() || target.width() <= 0 || target.height() <= 0 || width() <= 0 ||
+        height() <= 0)
         return;
     if (!m_subProgram || !m_subTex || !m_subVbo.isCreated() || img.format() != QImage::Format_ARGB32_Premultiplied) {
+        const QRectF dst(target.x() + normRect.x() * target.width(), target.y() + normRect.y() * target.height(),
+                         normRect.width() * target.width(), normRect.height() * target.height());
         glBindTexture(GL_TEXTURE_2D, 0);
         glEnable(GL_BLEND);
         QPainter p(this);
@@ -869,20 +908,31 @@ void VideoWidget::paintSubOverlayGL(const QImage &img, const QRectF &dst, quint6
     }
 
     const qreal w = width(), h = height();
-    const GLfloat l = GLfloat(2 * dst.left() / w - 1);
-    const GLfloat r = GLfloat(2 * dst.right() / w - 1);
-    const GLfloat t = GLfloat(1 - 2 * dst.top() / h);
-    const GLfloat b = GLfloat(1 - 2 * dst.bottom() / h);
-    const GLfloat verts[16] = {
-        l, t, 0.0f, 0.0f,
-        r, t, 1.0f, 0.0f,
-        l, b, 0.0f, 1.0f,
-        r, b, 1.0f, 1.0f,
+    const QPointF srcPts[4] = {
+        normRect.topLeft(),
+        normRect.topRight(),
+        normRect.bottomLeft(),
+        normRect.bottomRight(),
     };
+    const GLfloat uvs[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    GLfloat verts[16];
+    for (int i = 0; i < 4; ++i) {
+        const QPointF sp = applyTransform ? screenFromSource(srcPts[i]) : srcPts[i];
+        const qreal px = target.x() + sp.x() * target.width();
+        const qreal py = target.y() + sp.y() * target.height();
+        verts[4 * i + 0] = GLfloat(2.0 * px / w - 1.0);
+        verts[4 * i + 1] = GLfloat(1.0 - 2.0 * py / h);
+        verts[4 * i + 2] = uvs[2 * i];
+        verts[4 * i + 3] = uvs[2 * i + 1];
+    }
 
     m_subProgram->bind();
     m_subVbo.bind();
-    m_subVbo.write(0, verts, int(sizeof(verts)));
+    if (!m_subVertsValid || std::memcmp(m_lastSubVerts, verts, sizeof(verts)) != 0) {
+        std::memcpy(m_lastSubVerts, verts, sizeof(verts));
+        m_subVertsValid = true;
+        m_subVbo.write(0, verts, int(sizeof(verts)));
+    }
     m_subProgram->enableAttributeArray(0);
     m_subProgram->enableAttributeArray(1);
     m_subProgram->setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * int(sizeof(GLfloat)));
@@ -891,6 +941,7 @@ void VideoWidget::paintSubOverlayGL(const QImage &img, const QRectF &dst, quint6
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisable(GL_BLEND);
+    glBindTexture(GL_TEXTURE_2D, 0);
     m_subProgram->disableAttributeArray(0);
     m_subProgram->disableAttributeArray(1);
     m_subVbo.release();
@@ -909,16 +960,19 @@ void VideoWidget::paintGL()
         if (m_player->hasSubtitleOverlay()) {
             m_lastSubText.clear();
             const QSize frame = m_player->videoSize();
-            const QRectF target = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+            const QRectF fullTarget = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+            const bool inMenu = m_player->inDiscMenu();
+            const bool transformed = (m_rotation != 0 || m_flipH || m_flipV);
+            const QRectF target = (inMenu || transformed) ? fullTarget : fullTarget.intersected(QRectF(rect()));
             const qreal dpr = devicePixelRatioF();
-            const QSize targetPx(qMax(2, qRound(target.width() * dpr)), qMax(2, qRound(target.height() * dpr)));
+            QSize targetPx(qMax(2, qRound(target.width() * dpr)), qMax(2, qRound(target.height() * dpr)));
+            if (transformed && (m_rotation % 2))
+                targetPx.transpose();
+            if (targetPx.width() > m_maxTexSize || targetPx.height() > m_maxTexSize)
+                targetPx.scale(m_maxTexSize, m_maxTexSize, Qt::KeepAspectRatio);
             const NativeSubtitleRenderer::Overlay ov = m_player->renderSubtitleOverlay(m_player->time(), targetPx);
-            if (!ov.image.isNull() && ov.normRect.isValid()) {
-                const QRectF dst(target.x() + ov.normRect.x() * target.width(),
-                                 target.y() + ov.normRect.y() * target.height(),
-                                 ov.normRect.width() * target.width(), ov.normRect.height() * target.height());
-                paintSubOverlayGL(ov.image, dst, ov.serial);
-            }
+            if (!ov.image.isNull() && ov.normRect.isValid())
+                paintSubOverlayGL(ov.image, target, ov.normRect, ov.serial, transformed);
         } else if (m_player->isNativeSubtitleActive()) {
             const QString subText = m_player->activeSubtitleText(m_player->time());
             m_lastSubText = subText;
@@ -943,7 +997,7 @@ void VideoWidget::paintGL()
             m_animRunning = false;
             m_animTimer->stop();
         } else {
-            m_animTimer->start();
+            m_animTimer->start(frameIntervalMs() + 10);
         }
     }
 

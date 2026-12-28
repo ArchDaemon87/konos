@@ -129,13 +129,17 @@ protected:
     }
     void mouseReleaseEvent(QMouseEvent *e) override
     {
-        if (e->button() == Qt::LeftButton && rect().contains(e->position().toPoint()) && activated)
-            activated();
+        if (e->button() == Qt::LeftButton && rect().contains(e->position().toPoint()) && activated) {
+            auto fn = activated;
+            fn();
+        }
     }
     void contextMenuEvent(QContextMenuEvent *e) override
     {
-        if (menuRequested)
-            menuRequested(e->globalPos());
+        if (menuRequested) {
+            auto fn = menuRequested;
+            fn(e->globalPos());
+        }
     }
     bool event(QEvent *e) override
     {
@@ -299,11 +303,15 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     m_reload.setInterval(1500);
     connect(&m_reload, &QTimer::timeout, this, &HomePage::reloadOrDefer);
     connect(&library(), &Library::favoritesChanged, this, &HomePage::reloadOrDefer);
+    connect(&library(), &Library::excludedVideosChanged, this, &HomePage::reloadOrDefer);
+    connect(&musicIndex(), &MusicIndex::changed, this, &HomePage::reloadOrDefer);
     connect(&library(), &Library::positionsChanged, this, [this] {
         if (!isVisible()) {
             m_dirty = true;
             return;
         }
+        for (HomeCard *c : std::as_const(m_favVideos->cards))
+            c->update();
         for (HomeCard *c : std::as_const(m_continue->cards))
             c->update();
         // Rebuild only when a video joins or leaves Continue Watching; a new
@@ -338,6 +346,8 @@ QStringList HomePage::continueWatching() const
 {
     QStringList videos;
     for (const QString &loc : library().recent()) {
+        if (!Library::isUrl(loc) && library().isVideoExcluded(loc))
+            continue;
         const double progress = library().progress(loc);
         if (Library::kindFor(loc) == EntryKind::Video && progress > 0.01 && progress < 0.95 && videos.size() < 12)
             videos << loc;
@@ -371,10 +381,14 @@ void HomePage::reload()
             card->title = f.name;
             card->subtitle = f.detail;
             card->path = f.target;
-            QString art = f.art;
+            const MusicIndex::Field altField =
+                artistField == MusicIndex::Artist ? MusicIndex::AlbumArtist : MusicIndex::Artist;
+            QString art = (!f.art.isEmpty() && QFile::exists(f.art)) ? f.art : QString();
             if (useArtistPics) {
+                QList<MusicIndex::Track> tracks = musicIndex().tracksIn(artistField, f.target);
+                if (tracks.isEmpty())
+                    tracks = musicIndex().tracksIn(altField, f.target);
                 QStringList sample;
-                const QList<MusicIndex::Track> tracks = musicIndex().tracksIn(artistField, f.target);
                 for (int i = 0; i < qMin<qsizetype>(tracks.size(), 6); ++i)
                     sample << tracks.at(i).path;
                 const QString pic = ArtistImages::instance().image(f.target, sample);
@@ -383,7 +397,9 @@ void HomePage::reload()
                 else if (art.isEmpty() && !tracks.isEmpty())
                     art = tracks.first().path;
             } else {
-                const QString trackCover = musicIndex().firstTrackPathIn(artistField, f.target);
+                QString trackCover = musicIndex().firstTrackPathIn(artistField, f.target);
+                if (trackCover.isEmpty())
+                    trackCover = musicIndex().firstTrackPathIn(altField, f.target);
                 if (!trackCover.isEmpty())
                     art = trackCover;
             }
@@ -401,6 +417,8 @@ void HomePage::reload()
             card->activated = [this, key = f.target] { emit albumRequested(key); };
             card->menuRequested = [this, f](const QPoint &pos) { showFavoriteMenu(f, pos); };
         } else {
+            if (!Library::isUrl(f.target) && library().isVideoExcluded(f.target))
+                continue;
             HomeCard *card = m_favVideos->add();
             card->kind = EntryKind::Video;
             card->title = f.name;
@@ -485,7 +503,7 @@ int HomePage::itemCount() const
     return n;
 }
 
-void HomePage::showFavoriteMenu(const Library::Favorite &fav, const QPoint &globalPos)
+void HomePage::showFavoriteMenu(Library::Favorite fav, const QPoint &globalPos)
 {
     const QColor accent = theme().accent();
     QMenu menu(this);
@@ -551,7 +569,7 @@ void HomePage::showFavoriteMenu(const Library::Favorite &fav, const QPoint &glob
     menu.exec(globalPos);
 }
 
-void HomePage::showMenu(const QString &path, EntryKind kind, const QPoint &globalPos)
+void HomePage::showMenu(QString path, EntryKind kind, const QPoint &globalPos)
 {
     const QColor accent = theme().accent();
     QMenu menu(this);

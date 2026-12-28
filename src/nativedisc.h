@@ -59,15 +59,15 @@ public:
     void seek(qint64 ms);
 
     void setVolume(int percent);
-    int volume() const { return m_volume; }
+    int volume() const { return m_volume.load(std::memory_order_relaxed); }
     void setMuted(bool muted);
-    bool isMuted() const { return m_muted; }
+    bool isMuted() const { return m_muted.load(std::memory_order_relaxed); }
     void setRate(float rate);
     float rate() const { return m_rate; }
     void setAudioDelay(qint64 ms);
     qint64 audioDelay() const { return m_audioDelayMs; }
     void setStereoMode(int mode);
-    int stereoMode() const { return m_stereoMode; }
+    int stereoMode() const { return m_stereoMode.load(std::memory_order_relaxed); }
     void setAudioDevice(const QString &id);
     QString audioDevice() const { return m_deviceId; }
     void setDeinterlace(const QString &mode);
@@ -124,7 +124,7 @@ signals:
 
 private:
     class Session;
-    void stopSession();
+    void stopSession(bool waitSync = false);
     void setState(State s);
     void setInMenu(bool inMenu);
     void applyOutputGain();
@@ -142,11 +142,11 @@ private:
     std::atomic<bool> m_allow10Bit{true};
     std::atomic<bool> m_dummyOutput{false};
 
-    int m_volume = 80;
-    bool m_muted = false;
+    std::atomic<int> m_volume{80};
+    std::atomic<bool> m_muted{false};
     float m_rate = 1.0f;
     qint64 m_audioDelayMs = 0;
-    int m_stereoMode = 1;
+    std::atomic<int> m_stereoMode{1};
     QString m_deviceId;
     QString m_deinterlace = QStringLiteral("auto");
     bool m_deferredPlay = false;
@@ -166,6 +166,7 @@ private:
     PipeWireOut::PcmTap m_pcmTap;
     NativeSubtitleRenderer m_subRenderer;
 
-    quint64 m_sessionGen = 0;
+    std::atomic<quint64> m_sessionGen{0};
     Session *m_session = nullptr;
+    QList<Session *> m_retiring;
 };

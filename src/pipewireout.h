@@ -93,14 +93,18 @@ private:
     std::atomic<uint32_t> m_read{0};
     std::atomic<uint32_t> m_write{0};
 
-    // Coordinated flush: producer sets flushSeq, consumer resets read=write.
+    // Coordinated flush: producer sets flushSeq + pendingBaseFrames, consumer resets read=write.
     std::atomic<uint64_t> m_flushReq{0};
     std::atomic<uint64_t> m_flushAck{0};
+    std::atomic<qint64> m_pendingBaseFrames{0};
     std::atomic<qint64> m_baseFrames{0};
     std::atomic<qint64> m_consumedFrames{0};
     std::atomic<qint64> m_hwDelayFrames{0};
     std::atomic<qint64> m_lastProcessNs{0};
     std::atomic<bool> m_lastProcessHadAudio{false};
+    // Packs (flushGen & 0xFFFFFF) << 40 | (frames & 0xFFFFFFFFFF) so a preempted
+    // playedFrames() reader can never clobber a newer backward seek flush.
+    mutable std::atomic<uint64_t> m_lastReportedFrames{0};
 
     // RT audio controls.
     std::atomic<float> m_targetGain{0.8f};
@@ -111,6 +115,7 @@ private:
 
     mutable QMutex m_tapMutex;
     PcmTap m_tap;
+    std::atomic<int> m_tapInFlight{0};
     std::vector<float> m_monoScratch;
     std::vector<float> m_dummyScratch;
 

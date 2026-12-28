@@ -103,6 +103,8 @@ bool Database::initSchema()
     int schemaVer = 0;
     {
         Statement ver(*this, "PRAGMA user_version;");
+        if (!ver.ok())
+            return false;
         if (ver.stepRow())
             schemaVer = ver.integer(0);
     }

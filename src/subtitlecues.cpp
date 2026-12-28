@@ -74,8 +74,12 @@ QByteArray serializeSrt(const QList<SubtitleCue> &cues)
     QString out;
     out.reserve(cues.size() * 64);
     int n = 0;
-    for (const SubtitleCue &c : cues)
-        out += QString("%1\n%2 --> %3\n%4\n\n").arg(++n).arg(stamp(c.start), stamp(c.end), c.text);
+    for (const SubtitleCue &c : cues) {
+        QString escaped = c.text;
+        escaped.replace('&', QLatin1String("&amp;"));
+        escaped.replace('<', QLatin1String("&lt;"));
+        out += QString("%1\n%2 --> %3\n%4\n\n").arg(++n).arg(stamp(c.start), stamp(c.end), escaped);
+    }
     return out.toUtf8();
 }
 
@@ -90,8 +94,14 @@ SubtitleCues &SubtitleCues::instance()
 
 SubtitleCues::SubtitleCues()
 {
-    if (QCoreApplication *app = QCoreApplication::instance())
-        connect(app, &QCoreApplication::aboutToQuit, this, [this] { m_cancel.store(true, std::memory_order_relaxed); });
+    if (QCoreApplication *app = QCoreApplication::instance()) {
+        connect(app, &QCoreApplication::aboutToQuit, this, [this] {
+            m_cancel.store(true, std::memory_order_relaxed);
+            for (const auto &tok : std::as_const(m_jobCancels))
+                tok->store(true, std::memory_order_relaxed);
+            m_jobCancels.clear();
+        });
+    }
 }
 
 QString SubtitleCues::embeddedKey(const QString &video, int index)
@@ -329,18 +339,32 @@ void SubtitleCues::extract(const QString &key)
         m_failures.insert(key, tr("Timing is only available for files on this computer."));
         return;
     }
+    // Cancel any in-flight embedded extraction for a different file so switching videos
+    // doesn't waste disk/CPU finishing an obsolete full-file demux.
+    for (auto it = m_jobCancels.begin(); it != m_jobCancels.end();) {
+        if (it.key() != key && it.key().section(':', 2) != rawVideo) {
+            it.value()->store(true, std::memory_order_relaxed);
+            m_loading.remove(it.key());
+            it = m_jobCancels.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto jobCancel = std::make_shared<std::atomic<bool>>(false);
+    m_jobCancels.insert(key, jobCancel);
     m_loading.insert(key);
-    QThreadPool::globalInstance()->start([this, key, video, index, cached] {
-        const QList<Cue> cues = extractEmbeddedCues(video, index, &m_cancel);
-        if (m_cancel.load(std::memory_order_relaxed))
+    QThreadPool::globalInstance()->start([this, key, video, index, cached, jobCancel] {
+        const QList<Cue> cues = extractEmbeddedCues(video, index, jobCancel.get());
+        if (m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed))
             return;
         if (!cues.isEmpty()) {
             QDir().mkpath(QFileInfo(cached).absolutePath());
             DataFile::write(cached, serializeSrt(cues));
         }
-        QMetaObject::invokeMethod(this, [this, key, cues] {
-            if (m_cancel.load(std::memory_order_relaxed))
+        QMetaObject::invokeMethod(this, [this, key, cues, jobCancel] {
+            if (m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed))
                 return;
+            m_jobCancels.remove(key);
             m_loading.remove(key);
             if (cues.isEmpty())
                 m_failures.insert(key, tr("No timing available for this track (it may be picture-based)."));

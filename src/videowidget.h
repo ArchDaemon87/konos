@@ -84,7 +84,8 @@ private:
     void paintVinyl(class QPainter &p, const QRectF &art) const;
     void paintSpectrum(class QPainter &p) const;
     void paintSubtitles(class QPainter &p, const QString &text) const;
-    void paintSubOverlayGL(const QImage &img, const QRectF &dst, quint64 serial);
+    void paintSubOverlayGL(const QImage &img, const QRectF &target, const QRectF &normRect, quint64 serial,
+                           bool applyTransform);
     bool paintVideo();
     void releaseGL();
     void paintAudio(class QPainter &p);
@@ -93,6 +94,7 @@ private:
     QRectF sourceRect(const QSize &frame) const;
     QSizeF orientedSize(const QSizeF &source) const; // width and height swap at 90° and 270°
     QPointF sourceCorner(QPointF screen) const;      // see the .cpp
+    QPointF screenFromSource(QPointF src) const;
 
     Player *m_player;
     QString m_aspect = "Auto";
@@ -154,6 +156,7 @@ private:
     class QTimer *m_animTimer = nullptr;
     QElapsedTimer m_animClock;
     bool m_animRunning = false;
+    qint64 m_lastAnimSwapNs = 0;
     qreal m_vinylOut = 0.0;   // 0: behind the cover, 1: half out
     qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
     qint64 m_vinylStepNs = 0; // monotonic ns of the last presented vinyl step
@@ -171,6 +174,9 @@ private:
     QOpenGLBuffer m_subVbo{QOpenGLBuffer::VertexBuffer};
     GLfloat m_lastVerts[16]{};
     bool m_vertsValid = false;
+    GLfloat m_lastSubVerts[16]{};
+    bool m_subVertsValid = false;
+    int m_maxTexSize = 4096;
     QMetaObject::Connection m_glDestroyConn;
     int m_locScaleY = -1, m_locScaleC = -1, m_locCoef = -1, m_locHdr = -1;
     int m_locAdj1 = -1, m_locAdj2 = -1, m_locTexelY = -1, m_locPixMode = -1, m_locTexSizeY = -1;

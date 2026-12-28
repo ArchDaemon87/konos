@@ -153,6 +153,7 @@ private:
     class QTimer *m_animTimer = nullptr;
     QElapsedTimer m_animClock;
     bool m_animRunning = false;
+    qint64 m_lastAnimSwapNs = 0;
     qreal m_vinylOut = 0.0;   // 0: behind the cover, 1: half out
     qreal m_vinylAngle = 0.0; // degrees, 33⅓ rpm while playing
     qint64 m_vinylStepNs = 0; // monotonic ns of the last presented vinyl step

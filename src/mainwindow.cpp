@@ -273,7 +273,10 @@ void MainWindow::restoreResizeCursor()
 
 void MainWindow::showNotice(const QString &message, const QString &action, std::function<void()> cb, int ms)
 {
-    Toast *target = (m_view == View::Player) ? m_toast : m_updateToast;
+    const bool overlayOpen = (m_settings && m_settings->isVisible());
+    Toast *target = (m_view == View::Player && !overlayOpen) ? m_toast : m_updateToast;
+    if (target == m_updateToast && m_updateToast)
+        m_updateToast->raise();
     target->show(message, action, std::move(cb), ms);
 }
 
@@ -1456,9 +1459,9 @@ void MainWindow::rescanLibrary()
 {
     musicIndex().rescan();
     if (m_library)
-        m_library->refresh();
+        m_library->refreshDeferred();
     if (m_side)
-        m_side->refresh();
+        m_side->refreshDeferred();
     showNotice(tr("Rescanning library…"), {}, {}, 2000);
 }
 

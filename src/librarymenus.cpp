@@ -3,6 +3,7 @@
 
 #include "libraryview.h"
 #include "disc.h"
+#include "drives.h"
 #include "libraryroles.h"
 #include "albumpanel.h"
 #include "musicindex.h"
@@ -420,7 +421,32 @@ void LibraryView::addPinAction(QMenu &menu, const QModelIndex &index)
 void LibraryView::openPin(const Library::Pin &pin)
 {
     if (pin.kind == "folder") {
-        navigate({Section(pin.section), pin.target, {}});
+        QString videosView;
+        if (Section(pin.section) == Section::Videos) {
+            const QString cleanTarget = QDir::cleanPath(pin.target);
+            bool underVideoRoot = false;
+            for (const QString &r : prefs().list("library/videoFolders")) {
+                if (r.isEmpty())
+                    continue;
+                const QString cr = QDir::cleanPath(r);
+                if (cleanTarget == cr || cleanTarget.startsWith(cr + QLatin1Char('/'))) {
+                    underVideoRoot = true;
+                    break;
+                }
+            }
+            bool underMountedDrive = false;
+            if (!underVideoRoot) {
+                for (const MountedDrive &d : Drives::mountedDrives()) {
+                    const QString cd = QDir::cleanPath(d.path);
+                    if (!cd.isEmpty() && (cleanTarget == cd || cleanTarget.startsWith(cd + QLatin1Char('/')))) {
+                        underMountedDrive = true;
+                        break;
+                    }
+                }
+            }
+            videosView = underMountedDrive ? QStringLiteral("drives") : QStringLiteral("videos");
+        }
+        navigate({Section(pin.section), pin.target, {}, {}, {}, {}, videosView});
     } else if (pin.kind == "playlist") {
         navigate({Section::Playlists, {}, pin.target});
     } else if (pin.kind == "music") {
@@ -621,10 +647,17 @@ void LibraryView::removeVideoFoldersFromLibrary(const QStringList &folders, cons
     if (removed == 0)
         return;
 
-    if (!m_loc.path.isEmpty() && drop.contains(QDir::cleanPath(m_loc.path)))
-        m_loc.path.clear();
+    if (!m_loc.path.isEmpty()) {
+        const QString cleanCur = QDir::cleanPath(m_loc.path);
+        for (const QString &d : drop) {
+            if (cleanCur == d || cleanCur.startsWith(d + QLatin1Char('/'))) {
+                m_loc.path.clear();
+                break;
+            }
+        }
+    }
+    library().forgetLocations(drop.values());
     prefs().set("library/videoFolders", remaining);
-    reload();
 
     const QString msg = !label.isEmpty()
                             ? tr("Removed “%1” from library").arg(label)
@@ -650,12 +683,10 @@ void LibraryView::removeVideosFromLibrary(const QStringList &paths, const QStrin
     if (cleanPaths.isEmpty())
         return;
 
-    if (!mediaFiles.isEmpty()) {
+    if (!mediaFiles.isEmpty())
         emit filesRemoved(mediaFiles);
-        library().forgetLocations(mediaFiles);
-    }
+    library().forgetLocations(mediaFiles + cleanPaths);
     library().excludeVideoPaths(cleanPaths);
-    reload();
 
     const QString msg = !label.isEmpty()
                             ? tr("Removed “%1” from library").arg(label)
@@ -1184,13 +1215,11 @@ void LibraryView::showContextMenu(const QPoint &pos)
             } else {
                 menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
                                [this, path, folderLabel] { removeVideosFromLibrary({path}, folderLabel); });
-                const QStringList vids = videoFilesInFolderRecursive(path);
-                if (!vids.isEmpty()) {
-                    QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()),
-                                                  tr("Delete Permanently"), this,
-                                                  [this, vids, folderLabel] { deleteVideosPermanently(vids, folderLabel); });
-                    del->setProperty("destructive", true);
-                }
+                QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"),
+                                              this, [this, path, folderLabel] {
+                                                  deleteVideosPermanently(videoFilesInFolderRecursive(path), folderLabel);
+                                              });
+                del->setProperty("destructive", true);
             }
         }
         menu.exec(menuAt);

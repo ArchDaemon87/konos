@@ -206,6 +206,7 @@ void MusicIndex::ensureLoaded()
 
 void MusicIndex::reloadFromStorage()
 {
+    const bool wasScanning = m_scanning;
     ++m_scanGen;
     m_save.stop();
     m_rescanAgain = false;
@@ -223,6 +224,8 @@ void MusicIndex::reloadFromStorage()
     m_scanned = false;
     m_loaded = true;
     load();
+    if (wasScanning)
+        emit scanStateChanged();
 }
 
 void MusicIndex::ensureScanned()
@@ -799,6 +802,13 @@ bool MusicIndex::isExcluded(const QString &path) const
     if (!m_loaded)
         const_cast<MusicIndex *>(this)->ensureLoaded();
     return !m_excluded.isEmpty() && m_excluded.contains(QDir::cleanPath(path));
+}
+
+int MusicIndex::excludedCount() const
+{
+    if (!m_loaded)
+        const_cast<MusicIndex *>(this)->ensureLoaded();
+    return int(m_excluded.size());
 }
 
 void MusicIndex::clearExcluded()

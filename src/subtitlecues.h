@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QSet>
 #include <atomic>
+#include <memory>
 
 // When each line of a subtitle track is on screen, for native subtitle
 // rendering and the subtitle timeline. Subtitle files (.srt, .vtt, .ass/.ssa)
@@ -62,5 +63,6 @@ private:
     QHash<QString, FileStamp> m_fileStamps;
     QHash<QString, QString> m_failures;
     QSet<QString> m_loading;
+    QHash<QString, std::shared_ptr<std::atomic<bool>>> m_jobCancels;
     std::atomic<bool> m_cancel{false};
 };

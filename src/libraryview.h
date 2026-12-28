@@ -71,9 +71,14 @@ public:
 
 private:
     void paintQueueRow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
-    void paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index,
-                      const QList<QPair<Column, QRectF>> &cols) const;
+    void paintDetails(QPainter *p, const QFont &baseFont, const QModelIndex &index,
+                      const QList<QPair<Column, QRectF>> &cols, double progress) const;
     QPixmap thumbnail(const QModelIndex &index) const;
+
+    mutable QList<Column> m_cachedCols;
+    mutable double m_cachedRowLeft = 0.0;
+    mutable double m_cachedRowWidth = -1.0;
+    mutable QList<QPair<Column, QRectF>> m_cachedColRects;
 };
 
 // Media library browser: breadcrumbs, sort/view/search, grid or list.
@@ -108,6 +113,7 @@ public:
     void setQueue(const QStringList &items, int current);
     void setNowPlaying(const QString &location);
     void refresh();
+    void refreshDeferred();
     void openPin(const Library::Pin &pin);
     // Dev hooks and tests: the view mode (0 grid, 1 list, 2 details) and sort.
     void setViewMode(int mode);
@@ -213,6 +219,8 @@ private:
     QList<QStandardItem *> m_nowPlayingItems;
     QHash<QString, QList<QStandardItem *>> m_itemsByPath;
     QHash<QString, QList<QStandardItem *>> m_itemsByThumb;
+    QStringList m_prevVideoRoots;
+    QStringList m_prevMusicRoots;
     bool m_dirtyReload = false;
     bool m_gridUpdatePending = false;
 

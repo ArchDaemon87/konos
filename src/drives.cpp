@@ -82,10 +82,12 @@ QList<MountedDrive> mountedDrives()
     QSet<QString> seenPaths;
 
     for (const QStorageInfo &vol : QStorageInfo::mountedVolumes()) {
-        if (!vol.isValid() || !vol.isReady())
+        if (!vol.isValid())
             continue;
         const QString path = vol.rootPath();
         if (!isUserMountedDrive(path, vol.device(), vol.fileSystemType(), rootDev, homeDev))
+            continue;
+        if (!vol.isReady())
             continue;
         if (isVideoDiscMount(path, vol.device(), videoDiscs))
             continue;

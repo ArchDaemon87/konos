@@ -85,7 +85,7 @@ public:
     // Drop tracks that were deleted from disk.
     void removeTracks(const QStringList &paths);
     bool isExcluded(const QString &path) const;
-    int excludedCount() const { return int(m_excluded.size()); }
+    int excludedCount() const;
     void clearExcluded();
 
     // Permanently deletes local files from disk and removes any now-empty

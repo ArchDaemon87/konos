@@ -324,6 +324,17 @@ QString EntryDelegate::columnTitle(Column c)
 
 QList<QPair<Column, QRectF>> EntryDelegate::columnRects(const QRectF &row) const
 {
+    if (columns.isEmpty())
+        return {};
+    if (m_cachedCols == columns && qFuzzyCompare(m_cachedRowLeft, row.left()) &&
+        qFuzzyCompare(m_cachedRowWidth, row.width())) {
+        QList<QPair<Column, QRectF>> out = m_cachedColRects;
+        for (auto &pair : out) {
+            pair.second.setTop(row.top());
+            pair.second.setHeight(row.height());
+        }
+        return out;
+    }
     auto fixedWidth = [](Column c) {
         switch (c) {
         case Column::Year: return 56;
@@ -345,12 +356,17 @@ QList<QPair<Column, QRectF>> EntryDelegate::columnRects(const QRectF &row) const
     const double inner = row.width() - 12; // a little room on the right
     const double flexible = qMax(80.0, inner - fixed - gap * (columns.size() - 1));
     QList<QPair<Column, QRectF>> out;
+    out.reserve(columns.size());
     double x = row.left();
     for (Column c : columns) {
         const double w = fixedWidth(c) ? fixedWidth(c) : flexible * weight(c) / qMax(1.0, weights);
         out << qMakePair(c, QRectF(x, row.top(), w, row.height()));
         x += w + gap;
     }
+    m_cachedCols = columns;
+    m_cachedRowLeft = row.left();
+    m_cachedRowWidth = row.width();
+    m_cachedColRects = out;
     return out;
 }
 
@@ -458,11 +474,8 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
         }
         p->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                     QFontMetrics(f).elidedText(name, Qt::ElideRight, int(textRect.width())));
-        if (cols.size() > 1) {
-            QStyleOptionViewItem shifted = option;
-            shifted.rect = option.rect.adjusted(0, band, 0, 0);
-            paintDetails(p, shifted, index, cols);
-        }
+        if (cols.size() > 1)
+            paintDetails(p, option.font, index, cols, progress);
         p->restore();
         return;
     }
@@ -577,14 +590,13 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
 }
 
 // The columns after the name in a details row.
-void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index,
-                                 const QList<QPair<Column, QRectF>> &cols) const
+void EntryDelegate::paintDetails(QPainter *p, const QFont &baseFont, const QModelIndex &index,
+                                 const QList<QPair<Column, QRectF>> &cols, double progress) const
 {
     const Palette &c = theme().pal();
     const auto kind = EntryKind(index.data(KindRole).toInt());
     const bool media = kind == EntryKind::Video || kind == EntryKind::Audio;
-    const QString path = index.data(PathRole).toString();
-    QFont f = option.font;
+    QFont f = baseFont;
     f.setPixelSize(13);
     p->setFont(f);
     const QFontMetrics fm(f);
@@ -623,18 +635,18 @@ void EntryDelegate::paintDetails(QPainter *p, const QStyleOptionViewItem &option
         case Column::Progress: {
             if (kind != EntryKind::Video)
                 break;
-            const double pr = library().progress(path);
-            if (pr >= 0.95) {
+            if (progress >= 0.95) {
                 text = QObject::tr("Watched");
-            } else if (pr > 0.01) {
+            } else if (progress > 0.01) {
                 const QRectF track(rect.left(), rect.center().y() - 2, 64, 4);
                 p->setPen(Qt::NoPen);
                 p->setBrush(c.hover);
                 p->drawRoundedRect(track, 2, 2);
                 p->setBrush(theme().accent());
-                p->drawRoundedRect(QRectF(track.left(), track.top(), track.width() * pr, track.height()), 2, 2);
+                p->drawRoundedRect(QRectF(track.left(), track.top(), track.width() * progress, track.height()), 2, 2);
                 p->setPen(c.textMuted);
-                p->drawText(rect.adjusted(72, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, QString("%1%").arg(int(pr * 100)));
+                p->drawText(rect.adjusted(72, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                            QString("%1%").arg(int(progress * 100)));
             }
             break;
         }

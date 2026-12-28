@@ -132,10 +132,12 @@ qint64 Durations::probeDurationMs(const QString &path)
 
 qint64 Durations::duration(const QString &location)
 {
-    if (const MusicIndex::Track *t = musicIndex().track(location); t && t->duration > 0)
-        return t->duration;
     if (location.isEmpty() || Library::isUrl(location))
         return 0; // streams have no fixed length
+    if (Library::isAudioFile(location)) {
+        if (const MusicIndex::Track *t = musicIndex().track(location); t && t->duration > 0)
+            return t->duration;
+    }
     if (const auto it = m_byPath.constFind(location); it != m_byPath.cend())
         return it->ms;
     if (m_failedPaths.contains(location))

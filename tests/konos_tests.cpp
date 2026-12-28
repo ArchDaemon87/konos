@@ -2039,8 +2039,19 @@ void KonosTests::videosMenuExclusionAndPersistence()
     QVERIFY(QDir().mkpath(subDir));
     const QString keepVid = vidRoot + QStringLiteral("/keep.mkv");
     const QString hideVid = vidRoot + QStringLiteral("/hide.mkv");
+    const QString nestedVid = subDir + QStringLiteral("/ep01.mkv");
     QVERIFY(writeBytes(keepVid, "dummy"));
     QVERIFY(writeBytes(hideVid, "dummy"));
+    QVERIFY(writeBytes(nestedVid, "dummy"));
+
+    // Removing a video must not wipe Favorite Albums / Favorite Artists when MusicIndex is empty.
+    library().addFavorite({QStringLiteral("album"), QStringLiteral("Paranoid\nBlack Sabbath"),
+                           QStringLiteral("Paranoid"), QStringLiteral("Black Sabbath"), {}});
+    library().addFavorite({QStringLiteral("artist"), QStringLiteral("Black Sabbath"),
+                           QStringLiteral("Black Sabbath"), {}, {}});
+    library().forgetLocations({hideVid});
+    QVERIFY(library().isFavorite(QStringLiteral("album"), QStringLiteral("Paranoid\nBlack Sabbath")));
+    QVERIFY(library().isFavorite(QStringLiteral("artist"), QStringLiteral("Black Sabbath")));
 
     QCOMPARE(library().listFolder(vidRoot, 0).size(), 3);
 
@@ -2048,6 +2059,8 @@ void KonosTests::videosMenuExclusionAndPersistence()
     QCOMPARE(library().excludedVideoCount(), 2);
     QVERIFY(library().isVideoExcluded(subDir));
     QVERIFY(library().isVideoExcluded(hideVid));
+    QVERIFY(library().isVideoExcluded(nestedVid));
+    QCOMPARE(library().listFolder(subDir, 0).size(), 0);
     QVERIFY(QFileInfo::exists(subDir));
     QVERIFY(QFileInfo::exists(hideVid));
 
@@ -2074,6 +2087,8 @@ void KonosTests::videoFolderBoxArtAndQueryCleanup()
              QStringLiteral("The Matrix"));
     QCOMPARE(ArtSources::cleanVideoQuery(QStringLiteral("Cowboy_Bebop_Complete")),
              QStringLiteral("Cowboy Bebop"));
+    QCOMPARE(ArtSources::cleanVideoQuery(QStringLiteral("Blade Runner - 1080p BluRay")),
+             QStringLiteral("Blade Runner"));
     QVERIFY(ArtSources::videoSources().contains(ArtSources::ITunes));
     QVERIFY(ArtSources::videoSources().contains(ArtSources::TvMaze));
 

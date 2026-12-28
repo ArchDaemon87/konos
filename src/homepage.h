@@ -34,8 +34,8 @@ protected:
 
 private:
     void reloadOrDefer();
-    void showMenu(const QString &path, EntryKind kind, const QPoint &globalPos);
-    void showFavoriteMenu(const Library::Favorite &fav, const QPoint &globalPos);
+    void showMenu(QString path, EntryKind kind, const QPoint &globalPos);
+    void showFavoriteMenu(Library::Favorite fav, const QPoint &globalPos);
 
     HomeRow *m_favArtists, *m_favAlbums, *m_favVideos, *m_continue, *m_listen, *m_folders;
     QLabel *m_empty;

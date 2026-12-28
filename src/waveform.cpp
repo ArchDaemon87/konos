@@ -239,11 +239,12 @@ QVector<float> Waveform::peaks(const QString &path)
         }
     }
     if (m_current != path) {
-        // LIFO priority: cancel any in-flight decode of a skipped track so the
-        // active track gets immediate disk/CPU priority.
+        // LIFO priority: cancel any in-flight decode of a skipped track and keep
+        // m_running = true until that worker unwinds so rapid skipping never
+        // spawns concurrent heavy FFmpeg decoders on the global thread pool.
+        // Clear m_current so re-requesting the cancelled track (A -> B -> A) queues it again.
         if (m_running && m_jobCancel) {
             m_jobCancel->store(true, std::memory_order_relaxed);
-            m_running = false;
             m_current.clear();
         }
         m_queue.removeAll(path);
@@ -333,6 +334,7 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
         buckets.reserve(qsizetype(est));
     }
 
+    constexpr qsizetype kMaxBuckets = 4000000;
     double inBucket = 0.0;
     float current = 0.0f;
     auto consumeFrame = [&] {
@@ -341,7 +343,7 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
         const int channels = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : ctx->ch_layout.nb_channels;
         const double per = std::max(1.0, double(rate) / 100.0); // exact 10 ms bucket (avoids drift on 22050/11025 Hz)
         int pos = 0;
-        while (pos < frame->nb_samples) {
+        while (pos < frame->nb_samples && buckets.size() < kMaxBuckets) {
             if (inBucket >= per) {
                 buckets.append(current);
                 current = 0.0f;
@@ -353,16 +355,24 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
             pos += take;
             inBucket += double(take);
         }
-        if (inBucket >= per) {
+        if (inBucket >= per && buckets.size() < kMaxBuckets) {
             buckets.append(current);
             current = 0.0f;
             inBucket -= per;
         }
     };
 
-    while (!cancelled() && av_read_frame(fmt, pkt) >= 0) {
+    while (!cancelled() && buckets.size() < kMaxBuckets && av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == streamIdx) {
-            if (avcodec_send_packet(ctx, pkt) == 0) {
+            int rc = avcodec_send_packet(ctx, pkt);
+            if (rc == AVERROR(EAGAIN)) {
+                while (avcodec_receive_frame(ctx, frame) == 0) {
+                    consumeFrame();
+                    av_frame_unref(frame);
+                }
+                rc = avcodec_send_packet(ctx, pkt);
+            }
+            if (rc == 0) {
                 while (avcodec_receive_frame(ctx, frame) == 0) {
                     consumeFrame();
                     av_frame_unref(frame);
@@ -373,13 +383,13 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
     }
     if (cancelled())
         return {};
-    if (avcodec_send_packet(ctx, nullptr) == 0) {
-        while (avcodec_receive_frame(ctx, frame) == 0) {
+    if (buckets.size() < kMaxBuckets && avcodec_send_packet(ctx, nullptr) == 0) {
+        while (buckets.size() < kMaxBuckets && avcodec_receive_frame(ctx, frame) == 0) {
             consumeFrame();
             av_frame_unref(frame);
         }
     }
-    if (inBucket > 0)
+    if (inBucket > 0 && buckets.size() < kMaxBuckets)
         buckets.append(current);
     return buckets;
 }
@@ -398,11 +408,11 @@ void Waveform::start()
     m_jobCancel = jobCancel;
     QThreadPool::globalInstance()->start([this, path, binFile, hiFile, jobGen, jobCancel] {
         const QVector<float> b = decodeBuckets(path, jobCancel.get());
-        if (m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed))
-            return;
+        const bool wasCancelled =
+            m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed);
         QVector<float> out;
         QVector<float> detailOut;
-        if (b.size() >= 10) {
+        if (!wasCancelled && b.size() >= 10) {
             out.fill(0.0f, kBins);
             for (int i = 0; i < kBins; ++i) {
                 const qsizetype from = qsizetype(double(i) * b.size() / kBins);
@@ -436,9 +446,15 @@ void Waveform::start()
         }
         QMetaObject::invokeMethod(
             this,
-            [this, path, jobGen, out = std::move(out), detailOut = std::move(detailOut)]() mutable {
-                if (jobGen != m_jobGen)
+            [this, path, jobGen, wasCancelled, out = std::move(out), detailOut = std::move(detailOut)]() mutable {
+                if (m_cancel.load(std::memory_order_relaxed))
                     return;
+                if (wasCancelled || jobGen != m_jobGen) {
+                    m_running = false;
+                    m_current.clear();
+                    start();
+                    return;
+                }
                 finish(path, std::move(out), std::move(detailOut));
             },
             Qt::QueuedConnection);

@@ -405,10 +405,19 @@ void MainWindow::buildUi()
         showLibrary(m_side->section());
     });
     connect(m_side, &LibraryView::sectionShown, this, [this](Section s) {
+        if (m_view != View::Player)
+            return;
         m_rail->setCurrent(s, m_sidePanel);
         m_title->setLocation(s);
+        if (m_navHolder->isVisible()) {
+            m_nav->setCurrent(s, m_sidePanel);
+            m_nav->setMusicView(s == Section::Music ? m_side->musicView() : QString());
+            m_nav->setVideoView(s == Section::Videos ? m_side->videoView() : QString());
+        }
     });
     connect(m_library, &LibraryView::sectionShown, this, [this](Section s) {
+        if (m_view != View::Library)
+            return;
         m_nav->setCurrent(s);
         m_nav->setMusicView(s == Section::Music ? m_library->musicView() : QString());
         m_nav->setVideoView(s == Section::Videos ? m_library->videoView() : QString());

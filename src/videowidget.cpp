@@ -206,14 +206,16 @@ void VideoWidget::updateAnimTimer()
     if (rendered && (wantSpecAnim || m_spectrumVisible || wantVinylAnim)) {
         if (!m_animRunning) {
             m_animRunning = true;
+            m_lastAnimSwapNs = 0;
             m_vinylStepNs = 0;
             m_spectrumStepNs = 0;
-            m_animTimer->start();
+            m_animTimer->start(frameIntervalMs() + 10);
             update();
         }
     } else {
         m_animRunning = false;
         m_animTimer->stop();
+        m_lastAnimSwapNs = 0;
         m_vinylStepNs = 0;
         m_spectrumStepNs = 0;
     }
@@ -221,9 +223,18 @@ void VideoWidget::updateAnimTimer()
 
 void VideoWidget::onFrameSwapped()
 {
-    if (m_animRunning && isRendered()) {
-        m_animTimer->start();
+    if (!m_animRunning || !isRendered())
+        return;
+    const qint64 minIntervalNs = m_spectrumVisible ? 7'500'000LL : 14'000'000LL;
+    const qint64 nowNs = m_animClock.nsecsElapsed();
+    const qint64 elapsedNs = m_lastAnimSwapNs > 0 ? (nowNs - m_lastAnimSwapNs) : minIntervalNs;
+    if (elapsedNs >= minIntervalNs) {
+        m_lastAnimSwapNs = nowNs;
+        m_animTimer->start(frameIntervalMs() + 10);
         QMetaObject::invokeMethod(this, qOverload<>(&QWidget::update), Qt::QueuedConnection);
+    } else {
+        const int waitMs = qMax(1, int((minIntervalNs - elapsedNs + 999'999LL) / 1'000'000LL));
+        m_animTimer->start(waitMs);
     }
 }
 
@@ -811,7 +822,7 @@ void VideoWidget::paintGL()
             m_animRunning = false;
             m_animTimer->stop();
         } else {
-            m_animTimer->start();
+            m_animTimer->start(frameIntervalMs() + 10);
         }
     }
 

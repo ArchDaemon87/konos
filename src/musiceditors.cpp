@@ -871,9 +871,11 @@ void AlbumEditorOverlay::save()
     // A cell still being typed in counts, Enter pressed or not.
     for (QLineEdit *editor : m_table->viewport()->findChildren<QLineEdit *>(Qt::FindDirectChildrenOnly))
         QMetaObject::invokeMethod(m_table, "commitData", Q_ARG(QWidget *, editor));
+    QPointer<AlbumEditorOverlay> self(this);
     if (!confirmOverwrite(window(), tr("Edit Metadata"),
                           m_embedCover->isChecked() ? tr("these tags and the cover") : tr("these tags"),
-                          int(m_tracks.size())))
+                          int(m_tracks.size())) ||
+        !self)
         return;
     m_save->setEnabled(false);
     m_status->setText(tr("Writing tags…"));
@@ -903,7 +905,6 @@ void AlbumEditorOverlay::save()
     const QString releaseId = m_releaseId;
     const bool wantCover = m_embedCover->isChecked() && !releaseId.isEmpty();
     const QStringList tracks = m_tracks;
-    QPointer<AlbumEditorOverlay> self(this);
 
     QThreadPool::globalInstance()->start([self, edits, shared, releaseId, wantCover, tracks] {
         QStringList failed;
@@ -955,7 +956,9 @@ void AlbumEditorOverlay::save()
                 musicIndex().rescan();
                 return;
             }
-            auto finish = [self, failed] {
+            auto needRescanOnClose = std::make_shared<bool>(true);
+            auto finish = [self, failed, needRescanOnClose] {
+                *needRescanOnClose = false;
                 musicIndex().rescan(); // the files changed, so they're read again
                 if (!self)
                     return;
@@ -972,13 +975,24 @@ void AlbumEditorOverlay::save()
                 return;
             }
             self->m_status->setText(tr("Downloading the cover…"));
-            ArtSources::download(self, "https://coverartarchive.org/release/" + releaseId + "/front",
-                                 [self, finish, tracks](const QByteArray &image, const QString &error) mutable {
-                if (!self) {
+            // Tags are already written to disk; trigger rescan once if the overlay closes mid-download.
+            connect(self, &QObject::destroyed, qApp, [needRescanOnClose] {
+                if (*needRescanOnClose && !QCoreApplication::closingDown()) {
+                    *needRescanOnClose = false;
                     musicIndex().rescan();
+                }
+            });
+            ArtSources::download(self, "https://coverartarchive.org/release/" + releaseId + "/front",
+                                 [self, finish, tracks, needRescanOnClose](const QByteArray &image, const QString &error) mutable {
+                if (!self) {
+                    if (*needRescanOnClose && !QCoreApplication::closingDown()) {
+                        *needRescanOnClose = false;
+                        musicIndex().rescan();
+                    }
                     return;
                 }
                 if (!error.isEmpty()) {
+                    *needRescanOnClose = false;
                     musicIndex().rescan(); // tags were already saved to disk
                     self->m_save->setEnabled(true);
                     self->m_status->setText(error);
@@ -986,15 +1000,19 @@ void AlbumEditorOverlay::save()
                 }
                 self->m_status->setText(tr("Embedding…"));
                 const EmbedPlan plan = collectEmbedPlan(tracks);
-                QThreadPool::globalInstance()->start([self, finish, tracks, image, plan]() mutable {
+                QThreadPool::globalInstance()->start([self, finish, tracks, image, plan, needRescanOnClose]() mutable {
                     const QString embedErr = embedAlbumArtWorker(tracks, image, false, plan);
-                    QMetaObject::invokeMethod(qApp, [self, finish, tracks, folders = plan.folders, embedErr]() mutable {
+                    QMetaObject::invokeMethod(qApp, [self, finish, tracks, folders = plan.folders, embedErr, needRescanOnClose]() mutable {
                         finishEmbedOnGuiThread(tracks, folders, false);
                         if (!self) {
-                            musicIndex().rescan();
+                            if (*needRescanOnClose && !QCoreApplication::closingDown()) {
+                                *needRescanOnClose = false;
+                                musicIndex().rescan();
+                            }
                             return;
                         }
                         if (!embedErr.isEmpty()) {
+                            *needRescanOnClose = false;
                             musicIndex().rescan();
                             self->m_save->setEnabled(true);
                             self->m_status->setText(embedErr);
@@ -1111,12 +1129,13 @@ void AlbumArtOverlay::search()
 
 void AlbumArtOverlay::apply(const QString &urlOrFile)
 {
-    if (m_busy || urlOrFile.isEmpty() ||
-        !confirmOverwrite(window(), tr("Download Album Art"), tr("this cover"), int(m_tracks.size())))
+    if (m_busy || urlOrFile.isEmpty())
+        return;
+    QPointer<AlbumArtOverlay> self(this);
+    if (!confirmOverwrite(window(), tr("Download Album Art"), tr("this cover"), int(m_tracks.size())) || !self)
         return;
     m_busy = true;
     m_use->setEnabled(false);
-    QPointer<AlbumArtOverlay> self(this);
     auto embed = [self](const QByteArray &image) {
         if (!self)
             return;

@@ -150,7 +150,7 @@ NetFeeds::Feed NetFeeds::feed(const QString &key)
     const bool cooledDown = !failed.isValid() || failed.secsTo(now) > 20;
     if (!f.loading && cooledDown && (!f.loaded || !when.isValid() || when.secsTo(now) > 3600))
         fetch(key);
-    return f;
+    return m_feeds.value(key);
 }
 
 void NetFeeds::refresh(const QString &key)

@@ -99,11 +99,24 @@ bool Database::initSchema()
     exec("PRAGMA mmap_size = 33554432;");
     exec("PRAGMA journal_size_limit = 16777216;");
 
-    // Fast path: skip 17 DDL statements + write transaction when schema is already current.
+    // Fast path: skip DDL statements + write transaction when schema is already current.
+    int schemaVer = 0;
     {
         Statement ver(*this, "PRAGMA user_version;");
-        if (ver.stepRow() && ver.integer(0) >= 1)
-            return true;
+        if (ver.stepRow())
+            schemaVer = ver.integer(0);
+    }
+    if (schemaVer >= 2)
+        return true;
+
+    if (schemaVer == 1) {
+        Transaction tx(*this);
+        if (!tx.active())
+            return false;
+        if (!exec("CREATE TABLE IF NOT EXISTS video_excluded (path TEXT PRIMARY KEY);") ||
+            !exec("PRAGMA user_version = 2;"))
+            return false;
+        return tx.commit();
     }
 
     static constexpr const char *kSchema = R"sql(
@@ -204,12 +217,16 @@ bool Database::initSchema()
             detail TEXT NOT NULL DEFAULT '',
             art TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS video_excluded (
+            path TEXT PRIMARY KEY
+        );
     )sql";
 
     Transaction tx(*this);
     if (!tx.active())
         return false;
-    if (!exec(kSchema) || !exec("PRAGMA user_version = 1;"))
+    if (!exec(kSchema) || !exec("PRAGMA user_version = 2;"))
         return false;
     return tx.commit();
 }

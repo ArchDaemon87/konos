@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QVector>
 #include <atomic>
+#include <memory>
 
 // Loudness outline of an audio (or video) file for the seek bar and the
 // subtitle timeline. Decodes the audio stream directly with libavformat and
@@ -39,6 +40,8 @@ private:
 
     bool m_running = false;
     std::atomic<bool> m_cancel{false};
+    std::shared_ptr<std::atomic<bool>> m_jobCancel;
+    quint64 m_jobGen = 0;
     QString m_current;
     QQueue<QString> m_queue;
     QCache<QString, QVector<float>> m_memory;

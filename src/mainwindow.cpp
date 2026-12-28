@@ -381,7 +381,7 @@ void MainWindow::showPlayer()
 void MainWindow::setView(View view)
 {
     m_view = view;
-    if (view == View::Player)
+    if (view == View::Player && !m_sidePanel && !m_panelOpen)
         Thumbnailer::trimScaledCache();
     if (m_fullscreen && view == View::Library)
         setFullscreen(false);
@@ -1410,6 +1410,16 @@ void MainWindow::dropEvent(QDropEvent *e)
 // ---------------------------------------------------------------------------
 // Misc features
 
+void MainWindow::rescanLibrary()
+{
+    musicIndex().rescan();
+    if (m_library)
+        m_library->refresh();
+    if (m_side)
+        m_side->refresh();
+    showNotice(tr("Rescanning library…"), {}, {}, 2000);
+}
+
 void MainWindow::takeSnapshot()
 {
     QImage img = m_video->snapshot();
@@ -1574,6 +1584,7 @@ QMenu *MainWindow::buildMainMenu()
     plugins->addAction(theme().icon("puzzle", a), tr("Plugins…"), this, [this] { (new PluginsOverlay(this))->open(); });
     plugins->addAction(theme().icon("tune", a), tr("Audio and Video Filters…"), this,
                        [this] { settings()->open(SettingsOverlay::Extensions); });
+    menu->addAction(theme().icon("refresh", a), tr("Rescan Library"), this, &MainWindow::rescanLibrary);
     menu->addAction(m_actSettings);
     menu->addAction(m_actAbout);
     menu->addSeparator();

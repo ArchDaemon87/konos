@@ -92,6 +92,7 @@ private:
     void playDisc(const Disc::Drive &drive);
     void addDiscEntries(QMenu *menu);
     void openSubtitle();
+    void rescanLibrary();
     void takeSnapshot();
     void toggleRecording();
     void setSleepTimer(int minutes);

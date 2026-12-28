@@ -10,6 +10,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <atomic>
+#include <functional>
 
 #include "locations.h"
 
@@ -112,20 +113,26 @@ public:
     void unpin(const QString &kind, const QString &target);
     void movePin(int from, int to);
 
-    // Home's Favorites row: an album (by its music-index key) or a video (by
-    // path), starred from the right-click menu.
+    // Home's Favorites rows: an artist, an album (by its music-index key), or a
+    // video (by path), starred from the right-click menu.
     struct Favorite {
-        QString kind;   // "album" or "video"
-        QString target; // the album key, or the file path
+        QString kind;   // "artist", "album", or "video"
+        QString target; // the artist key, album key, or the file path
         QString name;
-        QString detail; // the album artist, or the video's folder
-        QString art;    // album: a track whose cover stands for it
+        QString detail; // album artist, video's folder, or artist detail
+        QString art;    // artist/album: cover track or image path
         bool operator==(const Favorite &o) const { return kind == o.kind && target == o.target; }
     };
     QList<Favorite> favorites() const { return m_favorites; }
     bool isFavorite(const QString &kind, const QString &target) const;
     void addFavorite(const Favorite &favorite);
     void removeFavorite(const QString &kind, const QString &target);
+
+    // Hide videos or subfolders from the Videos library without deleting files.
+    void excludeVideoPaths(const QStringList &paths);
+    bool isVideoExcluded(const QString &path) const;
+    int excludedVideoCount() const { return int(m_excludedVideos.size()); }
+    void clearExcludedVideos();
 
     void flush();
     void reloadFromStorage();
@@ -137,19 +144,21 @@ signals:
     void streamsChanged();
     void pinsChanged();
     void favoritesChanged();
+    void excludedVideosChanged();
 
 private:
     enum DirtyFlag : unsigned {
-        DirtyNone      = 0,
-        DirtyRecent    = 1u << 0,
-        DirtyPositions = 1u << 1,
-        DirtyPlaylists = 1u << 2,
-        DirtyStreams   = 1u << 3,
-        DirtyPins      = 1u << 4,
-        DirtyFavorites = 1u << 5,
-        DirtyMeta      = 1u << 6,
-        DirtyFolders   = 1u << 7,
-        DirtyAll       = 0xFFu
+        DirtyNone           = 0,
+        DirtyRecent         = 1u << 0,
+        DirtyPositions      = 1u << 1,
+        DirtyPlaylists      = 1u << 2,
+        DirtyStreams        = 1u << 3,
+        DirtyPins           = 1u << 4,
+        DirtyFavorites      = 1u << 5,
+        DirtyMeta           = 1u << 6,
+        DirtyFolders        = 1u << 7,
+        DirtyExcludedVideos = 1u << 8,
+        DirtyAll            = 0x1FFu
     };
 
     Library();
@@ -169,6 +178,7 @@ private:
     QStringList m_podcasts;
     QList<Pin> m_pins;
     QList<Favorite> m_favorites;
+    QSet<QString> m_excludedVideos;
     QHash<QString, Meta> m_meta;
     QHash<QString, int> m_folderVisits;
 
@@ -207,6 +217,13 @@ public:
     void forget(const QString &path);
     void clearCache();
     static void trimScaledCache();
+
+    // User-chosen box art for folders (stored in <CacheLocation>/folderart/).
+    static QString folderArtCacheFile(const QString &folderPath);
+    static bool hasCustomFolderArt(const QString &folderPath);
+    void setFolderArt(const QString &folderPath, const QByteArray &imageData, bool saveLocalPoster,
+                      std::function<void(const QString &error)> done);
+    void clearFolderArt(const QString &folderPath);
 
 signals:
     void ready(const QString &path);

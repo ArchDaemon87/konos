@@ -1,5 +1,6 @@
 #include "quicksettings.h"
 #include "audiospectrum.h"
+#include "pipewireout.h"
 #include "showpresets.h"
 #include "effects.h"
 #include "fxpanels.h"
@@ -24,6 +25,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <cmath>
@@ -351,7 +353,8 @@ void QuickSettings::showEvent(QShowEvent *e)
         m_suppressShowRefresh = false;
     } else {
         refreshTracks();
-        refreshDevices();
+        if (m_stack->currentIndex() == AudioTab)
+            refreshDevices();
     }
     refreshValues();
     if (m_eqPreset) {
@@ -1264,11 +1267,22 @@ void QuickSettings::refreshDevices()
 {
     if (!m_deviceList)
         return;
-    const QString current = m_player->audioDevice();
-    QList<QPair<QString, QVariant>> items;
-    for (const auto &d : m_player->audioDevices())
-        items.append({d.name.isEmpty() ? d.id : d.name, d.id});
-    m_deviceList->setItems(items, current);
+    const quint64 gen = ++m_deviceRefreshGen;
+    QThreadPool::globalInstance()->start([this, gen] {
+        const auto rawDevices = PipeWireOut::listDevices();
+        QList<QPair<QString, QVariant>> items;
+        items.append({tr("Automatic"), QString()});
+        for (const auto &d : rawDevices)
+            items.append({d.second.isEmpty() ? d.first : d.second, d.first});
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, items = std::move(items)] {
+                if (gen != m_deviceRefreshGen || !m_deviceList)
+                    return;
+                m_deviceList->setItems(items, m_player->audioDevice());
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void QuickSettings::refreshValues()

@@ -465,6 +465,8 @@ QString label(const QString &source)
         return QStringLiteral("Fanart.tv");
     if (source == Discogs)
         return QStringLiteral("Discogs");
+    if (source == TvMaze)
+        return QStringLiteral("TVMaze");
     return source;
 }
 
@@ -474,7 +476,7 @@ bool enabled(const QString &source)
         return prefs().flag("art/fanart") && !fanartKey().isEmpty();
     if (source == Discogs)
         return prefs().flag("art/discogs") && !discogsToken().isEmpty();
-    return source == Deezer || source == ITunes || source == AudioDb || source == MusicBrainz;
+    return source == Deezer || source == ITunes || source == AudioDb || source == MusicBrainz || source == TvMaze;
 }
 
 QStringList artistSources()
@@ -493,6 +495,93 @@ QStringList albumSources()
         if (enabled(s))
             out << s;
     return out;
+}
+
+QStringList videoSources()
+{
+    QStringList out;
+    for (const QString &s : {ITunes, TvMaze})
+        if (enabled(s))
+            out << s;
+    return out;
+}
+
+QString cleanVideoQuery(const QString &folderName)
+{
+    QString s = folderName.trimmed();
+    if (s.isEmpty())
+        return {};
+    static const QRegularExpression brackets(QStringLiteral("\\[[^\\]]*\\]|\\([^)]*\\)"));
+    s.remove(brackets);
+    s.replace('.', ' ');
+    s.replace('_', ' ');
+    static const QRegularExpression releaseNoise(
+        QStringLiteral("\\b(2160p|1080p|720p|480p|4k|uhd|hdr10?|bluray|blu-ray|bdrip|brrip|web-dl|webrip|dvdrip|"
+                       "remux|x264|x265|h264|h265|hevc|av1|aac|dts|ac3|complete|season\\s*\\d+|s\\d{1,2}(?:e\\d{1,2})?)\\b.*$"),
+        QRegularExpression::CaseInsensitiveOption);
+    s.remove(releaseNoise);
+    static const QRegularExpression trailingYear(QStringLiteral("(?:\\s+-)?\\s+(19|20)\\d{2}\\s*$"));
+    s.remove(trailingYear);
+    static const QRegularExpression spaces(QStringLiteral("\\s+"));
+    s = s.simplified().replace(spaces, QStringLiteral(" "));
+    return s.isEmpty() ? folderName.trimmed() : s;
+}
+
+static void iTunesVideos(QObject *context, const QString &query, Done done)
+{
+    getJson(context, ITunes,
+            request(withQuery("https://itunes.apple.com/search",
+                              {{"term", query}, {"entity", "movie,tvSeason"}, {"limit", "24"}})),
+            [done](const QJsonDocument &doc, const QString &error) {
+        QList<Result> out;
+        for (const QJsonValue &v : doc.object().value("results").toArray()) {
+            const QJsonObject o = v.toObject();
+            QString art = o.value("artworkUrl100").toString();
+            if (!art.contains("100x100"))
+                continue;
+            QString thumb = art, full = art;
+            thumb.replace("100x100bb", "300x300bb");
+            full.replace("100x100bb", "1200x1200bb");
+            const bool isMovie = o.value("kind").toString() == QLatin1String("feature-movie") ||
+                                 o.value("wrapperType").toString() == QLatin1String("track");
+            QString title = isMovie ? o.value("trackName").toString() : o.value("collectionName").toString();
+            if (title.isEmpty())
+                title = o.value("artistName").toString();
+            const QString type = isMovie ? QObject::tr("Movie") : QObject::tr("TV Show");
+            out << Result{ITunes, title, joined({type, year(o.value("releaseDate").toString())}), thumb, full};
+        }
+        done(out, error);
+    });
+}
+
+static void tvMazeShows(QObject *context, const QString &query, Done done)
+{
+    getJson(context, TvMaze, request(withQuery("https://api.tvmaze.com/search/shows", {{"q", query}})),
+            [done](const QJsonDocument &doc, const QString &error) {
+        QList<Result> out;
+        for (const QJsonValue &v : doc.array()) {
+            const QJsonObject show = v.toObject().value("show").toObject();
+            const QJsonObject image = show.value("image").toObject();
+            const QString thumb = image.value("medium").toString();
+            const QString full = image.value("original").toString();
+            if (thumb.isEmpty() && full.isEmpty())
+                continue;
+            out << Result{TvMaze, show.value("name").toString(),
+                          joined({QObject::tr("TV Show"), year(show.value("premiered").toString())}),
+                          thumb.isEmpty() ? full : thumb, full.isEmpty() ? thumb : full};
+        }
+        done(out, error);
+    });
+}
+
+void searchVideos(QObject *context, const QString &source, const QString &query, Done done)
+{
+    if (source == ITunes)
+        iTunesVideos(context, query, done);
+    else if (source == TvMaze)
+        tvMazeShows(context, query, done);
+    else
+        done({}, QString());
 }
 
 void searchArtists(QObject *context, const QString &source, const QString &query, Done done)

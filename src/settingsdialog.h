@@ -24,6 +24,7 @@ public:
 signals:
     void openUrlRequested(const QString &url);
     void recordToggled();
+    void rescanLibraryRequested();
     void shortcutsRequested();
     void pluginsRequested();
 

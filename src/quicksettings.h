@@ -75,6 +75,7 @@ private:
     bool m_tabBuilt[4] = {false, false, false, false};
     bool m_refreshing = false;
     bool m_suppressShowRefresh = false;
+    quint64 m_deviceRefreshGen = 0;
     QElapsedTimer m_closedAt;
     bool contains(QObject *obj) const;
 };

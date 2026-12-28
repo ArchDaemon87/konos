@@ -83,6 +83,7 @@ private:
     };
 
     void destroyAssTrackLocked();
+    void ensureAssLibOnlyLocked();
     void ensureAssLibraryLocked();
     Overlay renderAssLocked(qint64 timeMs, QSize targetPx);
     Overlay renderBitmapLocked(qint64 timeMs);

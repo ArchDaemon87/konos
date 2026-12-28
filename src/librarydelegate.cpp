@@ -488,10 +488,19 @@ void EntryDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
         const QSizeF fs = fit.deviceIndependentSize();
         p->drawPixmap(QPointF(thumb.center().x() - fs.width() / 2, thumb.center().y() - fs.height() / 2), fit);
     } else if (!pm.isNull()) {
-        // Cover the tile (crop to fill).
-        const QPixmap cover = Thumbnailer::scaled(pm, thumb.size().toSize(), p->device()->devicePixelRatioF(),
-                                                  Qt::KeepAspectRatioByExpanding);
-        p->drawPixmap(thumb.topLeft(), cover);
+        if (kind == EntryKind::Folder && !square && pm.height() > pm.width() * 1.15) {
+            // Portrait box art (movie/TV posters) in a 16:9 Videos tile: fit the full poster
+            // centered instead of cropping off the top and bottom title.
+            const QPixmap fit = Thumbnailer::scaled(pm, thumb.size().toSize(), p->device()->devicePixelRatioF(),
+                                                    Qt::KeepAspectRatio);
+            const QSizeF fs = fit.deviceIndependentSize();
+            p->drawPixmap(QPointF(thumb.center().x() - fs.width() / 2, thumb.center().y() - fs.height() / 2), fit);
+        } else {
+            // Cover the tile (crop to fill).
+            const QPixmap cover = Thumbnailer::scaled(pm, thumb.size().toSize(), p->device()->devicePixelRatioF(),
+                                                      Qt::KeepAspectRatioByExpanding);
+            p->drawPixmap(thumb.topLeft(), cover);
+        }
     } else {
         const int s = qMin(48, int(thumb.height() / 3));
         const QColor ic = kind == EntryKind::Action ? c.textDim : c.textMuted;

@@ -2,9 +2,11 @@
 
 #include "pipewireout.h"
 
+#include <QList>
 #include <QMutex>
 #include <QObject>
 #include <QString>
+#include <QThread>
 
 #include <atomic>
 
@@ -84,7 +86,7 @@ signals:
 
 private:
     class Worker;
-    void stopWorker();
+    void stopWorker(bool waitSync = false);
     void setState(State s);
     void applyOutputGain();
     void pushFilterSpecToWorker();
@@ -110,6 +112,7 @@ private:
     mutable QMutex m_tapMutex;
     PipeWireOut::PcmTap m_pcmTap;
 
-    quint64 m_sessionGen = 0;
+    std::atomic<quint64> m_sessionGen{0};
     Worker *m_worker = nullptr;
+    QList<QThread *> m_retiring;
 };

@@ -42,6 +42,7 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(player, &Player::mediaChanged, this, [this] {
         m_subCache.image = QImage();
         m_subCache.text.clear();
+        m_uploadedSubSerial = 0;
         m_audioText.width = 0;
         m_norm16FallbackQueued = false;
         loadArtwork();
@@ -100,7 +101,9 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
         if (!isVisible() || !m_player->isNativeSubtitleActive())
             return;
         if (m_player->hasSubtitleOverlay()) {
-            update();
+            // While video is actively playing, frameReady already repaints at video FPS.
+            if (!m_player->hasVideo() || !m_player->isPlaying())
+                update();
             return;
         }
         const QString text = m_player->activeSubtitleText(ms);
@@ -449,6 +452,17 @@ void main()
     gl_FragColor = vec4(rgb, 1.0);
 })";
 
+static const char *subFragmentShader = R"(
+#ifdef GL_ES
+precision mediump float;
+#endif
+varying vec2 uv;
+uniform sampler2D subTex;
+void main()
+{
+    gl_FragColor = texture2D(subTex, uv).bgra;
+})";
+
 void VideoWidget::initializeGL()
 {
     initializeOpenGLFunctions();
@@ -483,6 +497,33 @@ void VideoWidget::initializeGL()
     m_vbo.bind();
     m_vbo.allocate(16 * int(sizeof(GLfloat)));
     m_vbo.release();
+
+    m_subProgram = new QOpenGLShaderProgram;
+    m_subProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShader);
+    m_subProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, subFragmentShader);
+    m_subProgram->bindAttributeLocation("position", 0);
+    m_subProgram->bindAttributeLocation("texcoord", 1);
+    if (m_subProgram->link()) {
+        m_subProgram->bind();
+        m_subProgram->setUniformValue("subTex", 0);
+        m_subProgram->release();
+        m_subVbo.create();
+        m_subVbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
+        m_subVbo.bind();
+        m_subVbo.allocate(16 * int(sizeof(GLfloat)));
+        m_subVbo.release();
+        glGenTextures(1, &m_subTex);
+        glBindTexture(GL_TEXTURE_2D, m_subTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    } else {
+        delete m_subProgram;
+        m_subProgram = nullptr;
+    }
+    m_subTexSize = QSize();
+    m_uploadedSubSerial = 0;
 
     glGenTextures(3, m_textures);
     for (GLuint t : m_textures) {
@@ -525,12 +566,21 @@ void VideoWidget::releaseGL()
     if (hasCtx && (m_pbos[0] || m_pbos[1] || m_pbos[2]))
         glDeleteBuffers(3, m_pbos);
     m_pbos[0] = m_pbos[1] = m_pbos[2] = 0;
+    if (hasCtx && m_subTex)
+        glDeleteTextures(1, &m_subTex);
+    m_subTex = 0;
+    m_subTexSize = QSize();
+    m_uploadedSubSerial = 0;
     m_pboSupported = false;
     m_vertsValid = false;
     if (hasCtx && m_vbo.isCreated())
         m_vbo.destroy();
+    if (hasCtx && m_subVbo.isCreated())
+        m_subVbo.destroy();
     delete m_program;
     m_program = nullptr;
+    delete m_subProgram;
+    m_subProgram = nullptr;
     for (int i = 0; i < 3; ++i) {
         m_planeSizes[i] = QSize();
         m_planeFormats[i] = 0;
@@ -789,6 +839,64 @@ std::optional<QPointF> VideoWidget::framePoint(const QPoint &pos) const
     return QPointF(src.x() + s.x() * src.width(), src.y() + s.y() * src.height());
 }
 
+void VideoWidget::paintSubOverlayGL(const QImage &img, const QRectF &dst, quint64 serial)
+{
+    if (img.isNull() || dst.width() <= 0 || dst.height() <= 0 || width() <= 0 || height() <= 0)
+        return;
+    if (!m_subProgram || !m_subTex || !m_subVbo.isCreated() || img.format() != QImage::Format_ARGB32_Premultiplied) {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glEnable(GL_BLEND);
+        QPainter p(this);
+        p.setClipRect(rect());
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        p.drawImage(dst, img);
+        return;
+    }
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_subTex);
+    if (serial == 0 || serial != m_uploadedSubSerial || img.size() != m_subTexSize) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (img.size() != m_subTexSize) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         img.constBits());
+            m_subTexSize = img.size();
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width(), img.height(), GL_RGBA, GL_UNSIGNED_BYTE,
+                            img.constBits());
+        }
+        m_uploadedSubSerial = serial;
+    }
+
+    const qreal w = width(), h = height();
+    const GLfloat l = GLfloat(2 * dst.left() / w - 1);
+    const GLfloat r = GLfloat(2 * dst.right() / w - 1);
+    const GLfloat t = GLfloat(1 - 2 * dst.top() / h);
+    const GLfloat b = GLfloat(1 - 2 * dst.bottom() / h);
+    const GLfloat verts[16] = {
+        l, t, 0.0f, 0.0f,
+        r, t, 1.0f, 0.0f,
+        l, b, 0.0f, 1.0f,
+        r, b, 1.0f, 1.0f,
+    };
+
+    m_subProgram->bind();
+    m_subVbo.bind();
+    m_subVbo.write(0, verts, int(sizeof(verts)));
+    m_subProgram->enableAttributeArray(0);
+    m_subProgram->enableAttributeArray(1);
+    m_subProgram->setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * int(sizeof(GLfloat)));
+    m_subProgram->setAttributeBuffer(1, GL_FLOAT, 2 * int(sizeof(GLfloat)), 2, 4 * int(sizeof(GLfloat)));
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    m_subProgram->disableAttributeArray(0);
+    m_subProgram->disableAttributeArray(1);
+    m_subVbo.release();
+    m_subProgram->release();
+}
+
 void VideoWidget::paintGL()
 {
     // Fullscreen: pure black around a video, theme backdrop for music & visualizer.
@@ -806,15 +914,10 @@ void VideoWidget::paintGL()
             const QSize targetPx(qMax(2, qRound(target.width() * dpr)), qMax(2, qRound(target.height() * dpr)));
             const NativeSubtitleRenderer::Overlay ov = m_player->renderSubtitleOverlay(m_player->time(), targetPx);
             if (!ov.image.isNull() && ov.normRect.isValid()) {
-                glBindTexture(GL_TEXTURE_2D, 0);
-                glEnable(GL_BLEND);
-                QPainter p(this);
-                p.setClipRect(rect());
-                p.setRenderHint(QPainter::SmoothPixmapTransform);
                 const QRectF dst(target.x() + ov.normRect.x() * target.width(),
                                  target.y() + ov.normRect.y() * target.height(),
                                  ov.normRect.width() * target.width(), ov.normRect.height() * target.height());
-                p.drawImage(dst, ov.image);
+                paintSubOverlayGL(ov.image, dst, ov.serial);
             }
         } else if (m_player->isNativeSubtitleActive()) {
             const QString subText = m_player->activeSubtitleText(m_player->time());

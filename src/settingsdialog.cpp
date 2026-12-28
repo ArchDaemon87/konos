@@ -988,20 +988,39 @@ QWidget *SettingsOverlay::pageLibrary()
     v->addWidget(note(tr("Folders are browsed live; nothing is imported or copied. Video thumbnails are generated "
                          "automatically in the background.")));
 
+    auto *rescanBtn = new QPushButton;
+    rescanBtn->setCursor(Qt::PointingHandCursor);
+    rescanBtn->setFixedHeight(36);
+    auto syncScanning = [rescanBtn] {
+        const bool busy = musicIndex().isScanning();
+        rescanBtn->setEnabled(!busy);
+        rescanBtn->setText(busy ? tr("Scanning…") : tr("Rescan Library"));
+    };
+    syncScanning();
+    connect(&musicIndex(), &MusicIndex::scanStateChanged, rescanBtn, syncScanning);
+    connect(rescanBtn, &QPushButton::clicked, this, [this] { emit rescanLibraryRequested(); });
+    v->addSpacing(8);
+    v->addWidget(settingRow(tr("Rescan library"), rescanBtn,
+                            tr("Scan music and video folders for new, changed, or removed files.")));
+
     auto *restoreRemoved = new QPushButton;
     restoreRemoved->setCursor(Qt::PointingHandCursor);
     restoreRemoved->setFixedHeight(36);
     auto syncRemoved = [restoreRemoved] {
-        const int n = musicIndex().excludedCount();
+        const int n = musicIndex().excludedCount() + library().excludedVideoCount();
         restoreRemoved->setEnabled(n > 0);
-        restoreRemoved->setText(n == 0 ? tr("None") : n == 1 ? tr("Restore 1 song") : tr("Restore %1 songs").arg(n));
+        restoreRemoved->setText(n == 0 ? tr("None") : n == 1 ? tr("Restore 1 item") : tr("Restore %1 items").arg(n));
     };
     syncRemoved();
     connect(&musicIndex(), &MusicIndex::changed, restoreRemoved, syncRemoved);
-    connect(restoreRemoved, &QPushButton::clicked, this, [] { musicIndex().clearExcluded(); });
+    connect(&library(), &Library::excludedVideosChanged, restoreRemoved, syncRemoved);
+    connect(restoreRemoved, &QPushButton::clicked, this, [] {
+        musicIndex().clearExcluded();
+        library().clearExcludedVideos();
+    });
     v->addSpacing(8);
     v->addWidget(settingRow(tr("Removed from library"), restoreRemoved,
-                            tr("Songs hidden with “Remove from Library” stay on your drive and can be restored anytime.")));
+                            tr("Items hidden with “Remove from Library” stay on your drive and can be restored anytime.")));
 
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Artwork sources")));

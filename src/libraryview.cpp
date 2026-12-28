@@ -8,6 +8,7 @@
 #include "musicindex.h"
 #include "durations.h"
 #include "artistimages.h"
+#include "musiceditors.h"
 #include "librarydialogs.h"
 #include "filedialogs.h"
 #include "netfeeds.h"
@@ -204,7 +205,7 @@ QString LibraryView::videoLabel(const QString &view)
 {
     if (view == "drives")
         return tr("Mounted Drives");
-    return tr("Videos");
+    return tr("Local Library");
 }
 
 QList<QPair<QString, QString>> LibraryView::musicMenuEntries()
@@ -497,6 +498,8 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         connect(m_home, &HomePage::playRequested, this, &LibraryView::playRequested);
         connect(m_home, &HomePage::enqueueRequested, this, &LibraryView::enqueueRequested);
         connect(m_home, &HomePage::sectionRequested, this, [this](Section s) { navigate({s, {}, {}}); });
+        connect(m_home, &HomePage::artistRequested, this,
+                [this](const QString &key) { navigate({Section::Music, {}, {}, "artists", "g:" + key}); });
         connect(m_home, &HomePage::albumRequested, this,
                 [this](const QString &key) { navigate({Section::Music, {}, {}, "albums", "g:" + key}); });
         connect(m_home, &HomePage::folderRequested, this, [this](const QString &path) {
@@ -589,19 +592,19 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     auto repaintPath = [this](const QString &path) {
         if (!isVisible())
             return;
+        auto repaintItems = [this](const QList<QStandardItem *> &list) {
+            for (QStandardItem *it : list) {
+                const QModelIndex pidx = m_proxy->mapFromSource(it->index());
+                if (pidx.isValid())
+                    m_view->viewport()->update(m_view->visualRect(pidx));
+            }
+        };
         const auto items = m_itemsByPath.value(path);
-        if (items.isEmpty()) {
-            // Group / album tiles key by groupKey or albumKey rather than cover track path.
-            if (m_loc.section == Section::Music &&
-                (m_loc.group.isEmpty() || (m_loc.music == "artists" && m_loc.album.isEmpty())))
-                m_view->viewport()->update();
+        const auto thumbItems = m_itemsByThumb.value(path);
+        if (items.isEmpty() && thumbItems.isEmpty())
             return;
-        }
-        for (QStandardItem *it : items) {
-            const QModelIndex pidx = m_proxy->mapFromSource(it->index());
-            if (pidx.isValid())
-                m_view->viewport()->update(m_view->visualRect(pidx));
-        }
+        repaintItems(items);
+        repaintItems(thumbItems);
     };
     connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, repaintPath);
     connect(&NetFeeds::instance(), &NetFeeds::imageReady, this, [this] {
@@ -638,8 +641,14 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
         }
         for (int i = 0; i < m_model->rowCount(); ++i) {
             QStandardItem *it = m_model->item(i);
-            if (EntryKind(it->data(KindRole).toInt()) == EntryKind::Group && it->data(ArtistRole).toString() == name)
+            if (EntryKind(it->data(KindRole).toInt()) == EntryKind::Group && it->data(ArtistRole).toString() == name) {
+                const QString oldThumb = it->data(ThumbRole).toString();
+                if (!oldThumb.isEmpty() && oldThumb != file)
+                    m_itemsByThumb[oldThumb].removeAll(it);
                 it->setData(file, ThumbRole);
+                if (!file.isEmpty() && !m_itemsByThumb[file].contains(it))
+                    m_itemsByThumb[file] << it;
+            }
         }
         if (isVisible())
             m_view->viewport()->update(); // same file name when a picture is replaced
@@ -664,6 +673,10 @@ LibraryView::LibraryView(Mode mode, QWidget *parent) : QWidget(parent), m_mode(m
     });
     connect(&library(), &Library::streamsChanged, this, [this] {
         if (m_loc.section == Section::Network && !m_loc.path.startsWith("radio"))
+            reloadOrDefer();
+    });
+    connect(&library(), &Library::excludedVideosChanged, this, [this] {
+        if (m_loc.section == Section::Videos && m_loc.videos != "drives")
             reloadOrDefer();
     });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
@@ -775,14 +788,27 @@ bool LibraryView::isMusicQueue() const
 
 void LibraryView::setQueue(const QStringList &items, int current)
 {
-    m_queue = items;
-    m_queueSet = QSet<QString>(items.cbegin(), items.cend());
+    const bool sameItems = (items == m_queue);
+    if (sameItems && current == m_queueCurrent)
+        return;
+    if (!sameItems) {
+        m_queue = items;
+        m_queueSet = QSet<QString>(items.cbegin(), items.cend());
+    }
     m_queueCurrent = current;
     if (m_loc.section == Section::Queue) {
-        if (isVisible())
-            reload();
-        else
+        if (!isVisible()) {
             m_dirtyReload = true;
+            return;
+        }
+        // Fast path: when only the current index moved in a non-music queue,
+        // update the highlighted row in place without rebuilding the model.
+        if (sameItems && !m_delegate->musicQueue.on && !isMusicQueue()) {
+            setNowPlaying(m_nowPlaying);
+            m_view->viewport()->update();
+            return;
+        }
+        reload();
     }
 }
 
@@ -889,6 +915,7 @@ void LibraryView::reload()
     m_proxy->setSourceModel(nullptr);
     m_nowPlayingItems.clear();
     m_itemsByPath.clear();
+    m_itemsByThumb.clear();
     QSignalBlocker modelBlocker(m_model);
     m_model->clear();
     {
@@ -1246,6 +1273,8 @@ void LibraryView::reloadMusic(int &order, QString &empty)
         QStandardItem *item = addEntry(e, order++);
         item->setData(icon, IconRole);
         item->setData(g.cover, ThumbRole);
+        if (!g.cover.isEmpty())
+            m_itemsByThumb[g.cover] << item;
         item->setData(g.year, YearRole);
         QStringList detail;
         if (icon == "album") {
@@ -1284,8 +1313,10 @@ void LibraryView::reloadMusic(int &order, QString &empty)
             if (pictures) {
                 // The artist's picture, or the album cover until (unless) there is one.
                 const QString picture = ArtistImages::instance().image(g.key, samples.value(g.key));
-                if (!picture.isEmpty())
+                if (!picture.isEmpty()) {
                     item->setData(picture, ThumbRole);
+                    m_itemsByThumb[picture] << item;
+                }
                 item->setData(g.key, ArtistRole);
             }
         }
@@ -1745,6 +1776,26 @@ bool LibraryView::eventFilter(QObject *obj, QEvent *event)
             m_backBtn->click();
             return true;
         }
+        if (ke->key() == Qt::Key_Delete && ke->modifiers() == Qt::NoModifier &&
+            m_loc.section == Section::Videos && m_loc.videos != "drives") {
+            const QModelIndexList sel = selectedRows();
+            if (!sel.isEmpty()) {
+                QStringList paths;
+                for (const QModelIndex &i : sel) {
+                    const auto k = EntryKind(i.data(KindRole).toInt());
+                    if (k == EntryKind::Folder || k == EntryKind::Video)
+                        paths << i.data(PathRole).toString();
+                }
+                if (!paths.isEmpty()) {
+                    const QString label = paths.size() == 1 ? sel.first().data(Qt::DisplayRole).toString() : QString();
+                    if (m_loc.path.isEmpty())
+                        removeVideoFoldersFromLibrary(paths, label);
+                    else
+                        removeVideosFromLibrary(paths, label);
+                    return true;
+                }
+            }
+        }
         if ((ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) && ke->modifiers() == Qt::NoModifier) {
             const QModelIndexList sel = selectedRows();
             if (sel.size() > 1 && m_loc.section != Section::Queue)
@@ -2195,10 +2246,12 @@ void LibraryView::showMoreMenu()
             });
     }
 
-    // The folder's own subtitle and audio settings (shows, mostly).
+    // The folder's own box art, subtitle and audio settings (shows, mostly).
     if (folder && m_loc.section == Section::Videos) {
         menu.addSeparator();
         const QString dir = m_loc.path;
+        menu.addAction(theme().icon("save-down", accent), tr("Choose Box Art…"), this,
+                       [this, dir] { (new FolderArtOverlay(dir, window()))->open(); });
         menu.addAction(theme().icon("subtitles", accent), tr("Edit Subtitle Tracks…"), this,
                        [this, dir] { (new FolderTracksOverlay(dir, true, window()))->open(); });
         menu.addAction(theme().icon("audio", accent), tr("Edit Audio Tracks…"), this,
@@ -2206,6 +2259,35 @@ void LibraryView::showMoreMenu()
     }
 
     menu.addSeparator();
+    // Favorite toggle for the current artist or album page.
+    if (m_loc.section == Section::Music && m_loc.music == "artists" && !m_loc.group.isEmpty() && m_loc.album.isEmpty()) {
+        const QString key = m_loc.group.mid(2);
+        const QString name = musicIndex().groupName(musicField("artists"), key);
+        const bool on = library().isFavorite(QStringLiteral("artist"), key);
+        QString art = musicIndex().firstTrackPathIn(musicField("artists"), key);
+        menu.addAction(theme().icon(on ? "star-fill" : "star", accent),
+                       on ? tr("Remove from Favorites") : tr("Add to Favorites"), this, [key, name, art, on] {
+                           if (on)
+                               library().removeFavorite(QStringLiteral("artist"), key);
+                           else
+                               library().addFavorite({QStringLiteral("artist"), key, name, {}, art});
+                       });
+    } else if (m_loc.section == Section::Music &&
+               ((m_loc.music == "albums" && !m_loc.group.isEmpty()) ||
+                (m_loc.music == "artists" && !m_loc.album.isEmpty()))) {
+        const QString key = !m_loc.album.isEmpty() ? m_loc.album.mid(2) : m_loc.group.mid(2);
+        const QString name = musicIndex().groupName(MusicIndex::Album, key);
+        const QString artist = key.section('\n', 1);
+        const QString art = musicIndex().firstTrackPathIn(MusicIndex::Album, key);
+        const bool on = library().isFavorite(QStringLiteral("album"), key);
+        menu.addAction(theme().icon(on ? "star-fill" : "star", accent),
+                       on ? tr("Remove from Favorites") : tr("Add to Favorites"), this, [key, name, artist, art, on] {
+                           if (on)
+                               library().removeFavorite(QStringLiteral("album"), key);
+                           else
+                               library().addFavorite({QStringLiteral("album"), key, name, artist, art});
+                       });
+    }
     const Library::Pin here = pinForHere();
     if (!here.kind.isEmpty()) {
         if (library().isPinned(here.kind, here.target))
@@ -2213,6 +2295,22 @@ void LibraryView::showMoreMenu()
                            [here] { library().unpin(here.kind, here.target); });
         else
             menu.addAction(theme().icon("pin", accent), tr("Pin to Sidebar"), this, [here] { library().pin(here); });
+    }
+    if (folder && m_loc.section == Section::Videos && m_loc.videos != "drives") {
+        const QString cleanHere = QDir::cleanPath(m_loc.path);
+        bool isRoot = false;
+        for (const QString &r : prefs().list("library/videoFolders")) {
+            if (!r.isEmpty() && QDir::cleanPath(r) == cleanHere) {
+                isRoot = true;
+                break;
+            }
+        }
+        if (isRoot) {
+            const QString dir = m_loc.path;
+            const QString label = QFileInfo(dir).fileName();
+            menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                           [this, dir, label] { removeVideoFoldersFromLibrary({dir}, label); });
+        }
     }
     menu.addAction(theme().icon("refresh", accent), tr("Resync"), this, &LibraryView::resync)
         ->setToolTip(tr("Look at the files again: new and removed media, thumbnails, tags"));

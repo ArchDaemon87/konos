@@ -429,7 +429,7 @@ protected:
         out.setVolume(PipeWireOut::volumePercentToGain(initVolume) * rgLinear);
         out.setMuted(initMuted);
         out.setStereoMode(initStereoMode);
-        {
+        if (gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
             QMutexLocker lock(&owner->m_tapMutex);
             out.setPcmTap(owner->m_pcmTap);
         }
@@ -523,7 +523,7 @@ protected:
                     out.drainDummy(std::max(512, written));
                 if (offset < frames) {
                     QMutexLocker lock(&wakeMutex);
-                    wakeCond.wait(&wakeMutex, 6);
+                    wakeCond.wait(&wakeMutex, 18);
                 }
             }
             return !abort.load(std::memory_order_acquire) && !out.hasError();
@@ -753,17 +753,37 @@ NativeAudioPlayer::NativeAudioPlayer(QObject *parent) : QObject(parent)
 
 NativeAudioPlayer::~NativeAudioPlayer()
 {
-    stopWorker();
+    stopWorker(true);
+    const QList<QThread *> retiring = m_retiring;
+    m_retiring.clear();
+    for (QThread *t : retiring) {
+        if (!t)
+            continue;
+        t->disconnect(this);
+        t->wait();
+        delete t;
+    }
 }
 
-void NativeAudioPlayer::stopWorker()
+void NativeAudioPlayer::stopWorker(bool waitSync)
 {
-    ++m_sessionGen;
+    m_sessionGen.fetch_add(1, std::memory_order_acq_rel);
     if (m_worker) {
-        m_worker->requestAbort();
-        m_worker->wait();
-        delete m_worker;
+        Worker *w = m_worker;
         m_worker = nullptr;
+        w->out.setMuted(true);
+        w->out.setPcmTap({});
+        w->requestAbort();
+        if (waitSync || w->isFinished()) {
+            w->wait();
+            delete w;
+        } else {
+            m_retiring.append(w);
+            connect(w, &QThread::finished, this, [this, w] {
+                m_retiring.removeAll(w);
+                w->deleteLater();
+            });
+        }
     }
 }
 

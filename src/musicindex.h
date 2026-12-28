@@ -101,6 +101,7 @@ public:
 
 signals:
     void changed();
+    void scanStateChanged();
 
 private:
     MusicIndex();

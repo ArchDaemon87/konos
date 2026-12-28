@@ -1,6 +1,7 @@
 #include "pipewireout.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -129,7 +130,7 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
     m_format = clean;
 
     m_ring.assign(size_t(kCapacityFrames) * size_t(clean.channels), 0.0f);
-    m_monoScratch.resize(4096, 0.0f);
+    m_monoScratch.resize(8192, 0.0f);
     m_read.store(0, std::memory_order_relaxed);
     m_write.store(0, std::memory_order_relaxed);
     m_flushReq.store(0, std::memory_order_relaxed);
@@ -137,6 +138,8 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
     m_baseFrames.store(0, std::memory_order_relaxed);
     m_consumedFrames.store(0, std::memory_order_relaxed);
     m_hwDelayFrames.store(0, std::memory_order_relaxed);
+    m_lastProcessNs.store(0, std::memory_order_relaxed);
+    m_lastProcessHadAudio.store(false, std::memory_order_relaxed);
     m_paused.store(false, std::memory_order_relaxed);
     m_eof.store(false, std::memory_order_relaxed);
     m_drained.store(false, std::memory_order_relaxed);
@@ -238,6 +241,8 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
 void PipeWireOut::close()
 {
     m_open.store(false, std::memory_order_release);
+    m_lastProcessNs.store(0, std::memory_order_relaxed);
+    m_lastProcessHadAudio.store(false, std::memory_order_relaxed);
 #ifdef KONOS_HAS_PIPEWIRE
     Impl *impl = nullptr;
     {
@@ -313,6 +318,8 @@ void PipeWireOut::setPaused(bool paused)
     const bool prev = m_paused.exchange(paused, std::memory_order_acq_rel);
     if (prev == paused)
         return;
+    m_lastProcessHadAudio.store(false, std::memory_order_release);
+    m_lastProcessNs.store(0, std::memory_order_release);
 #ifdef KONOS_HAS_PIPEWIRE
     QMutexLocker lock(&m_implMutex);
     if (m_impl && m_impl->loop && m_impl->stream) {
@@ -327,6 +334,8 @@ void PipeWireOut::flush(qint64 newBaseFrames)
 {
     m_eof.store(false, std::memory_order_relaxed);
     m_drained.store(false, std::memory_order_relaxed);
+    m_lastProcessHadAudio.store(false, std::memory_order_release);
+    m_lastProcessNs.store(0, std::memory_order_release);
     m_baseFrames.store(newBaseFrames, std::memory_order_relaxed);
     m_consumedFrames.store(0, std::memory_order_relaxed);
     const uint64_t seq = m_flushReq.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -391,7 +400,19 @@ qint64 PipeWireOut::playedFrames() const
     const qint64 base = m_baseFrames.load(std::memory_order_relaxed);
     const qint64 consumed = m_consumedFrames.load(std::memory_order_acquire);
     const qint64 delay = m_dummy ? 0 : m_hwDelayFrames.load(std::memory_order_relaxed);
-    return base + std::max<qint64>(0, consumed - delay);
+    qint64 frames = base + std::max<qint64>(0, consumed - delay);
+    if (!m_dummy && m_open.load(std::memory_order_acquire) && !m_paused.load(std::memory_order_acquire) &&
+        !m_drained.load(std::memory_order_acquire) && m_lastProcessHadAudio.load(std::memory_order_acquire)) {
+        const qint64 lastNs = m_lastProcessNs.load(std::memory_order_acquire);
+        if (lastNs > 0) {
+            const qint64 nowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            const qint64 dtNs = std::clamp<qint64>(nowNs - lastNs, 0, 60000000LL);
+            frames += (dtNs * qint64(m_format.sampleRate)) / 1000000000LL;
+        }
+    }
+    return frames;
 }
 
 qint64 PipeWireOut::playedTimeMs() const
@@ -406,6 +427,8 @@ void PipeWireOut::applyFlushIfPending()
     if (req != m_flushAck.load(std::memory_order_relaxed)) {
         m_read.store(m_write.load(std::memory_order_acquire), std::memory_order_release);
         m_consumedFrames.store(0, std::memory_order_release);
+        m_lastProcessNs.store(0, std::memory_order_relaxed);
+        m_lastProcessHadAudio.store(false, std::memory_order_relaxed);
         m_pauseRamp = 0.0f;
         m_flushAck.store(req, std::memory_order_release);
     }
@@ -420,6 +443,7 @@ void PipeWireOut::processFrames(float *dst, int frames)
 
     if (m_paused.load(std::memory_order_acquire)) {
         std::memset(dst, 0, totalSamples * sizeof(float));
+        m_lastProcessHadAudio.store(false, std::memory_order_release);
         m_pauseRamp = 0.0f;
         return;
     }
@@ -439,6 +463,15 @@ void PipeWireOut::processFrames(float *dst, int frames)
         }
         m_read.store((r + toRead) & kCapacityMask, std::memory_order_release);
         m_consumedFrames.fetch_add(qint64(toRead), std::memory_order_release);
+        if (!m_dummy) {
+            const qint64 nowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            m_lastProcessNs.store(nowNs, std::memory_order_release);
+            m_lastProcessHadAudio.store(true, std::memory_order_release);
+        }
+    } else if (!m_dummy) {
+        m_lastProcessHadAudio.store(false, std::memory_order_release);
     }
 
     if (int(toRead) < frames) {

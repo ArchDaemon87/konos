@@ -62,9 +62,11 @@ private:
     float m_agcPeak = 0.5f;
     float m_wavePeak = 0.25f;
 
-    mutable QMutex m_ringMutex;
-    std::array<float, kFftSize> m_ring{};
-    int m_ringPos = 0;
+    // Lock-free SPSC ring buffer (RT audio thread writes, GUI thread reads).
+    static constexpr uint32_t kRingCap = 8192; // 4x kFftSize, power of two
+    static constexpr uint32_t kRingMask = kRingCap - 1;
+    std::array<float, kRingCap> m_ring{};
+    std::atomic<uint32_t> m_ringWrite{0};
     std::atomic<quint64> m_ringSeq{0};
     quint64 m_lastBandSeq = 0;
     quint64 m_lastWaveSeq = 0;

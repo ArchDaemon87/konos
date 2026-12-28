@@ -1157,3 +1157,153 @@ void AlbumArtOverlay::apply(const QString &urlOrFile)
         embed(image);
     });
 }
+
+// ---------------------------------------------------------------------------
+// FolderArtOverlay
+
+FolderArtOverlay::FolderArtOverlay(const QString &folderPath, QWidget *window)
+    : PanelOverlay(tr("Box Art — %1").arg(QFileInfo(QDir::cleanPath(folderPath)).fileName()), {940, 720}, window),
+      m_folderPath(QDir::cleanPath(folderPath)),
+      m_folderName(QFileInfo(QDir::cleanPath(folderPath)).fileName())
+{
+    auto *bar = new QHBoxLayout;
+    m_source = sourcePicker(ArtSources::videoSources(), "art/videoSource");
+    m_query = field(tr("Movie or show title"));
+    m_query->setText(ArtSources::cleanVideoQuery(m_folderName));
+    auto *find = button(tr("Search"));
+    bar->addWidget(m_source);
+    bar->addWidget(m_query, 1);
+    bar->addWidget(find);
+    body()->addLayout(bar);
+
+    m_results = new QListWidget;
+    m_results->setViewMode(QListView::IconMode);
+    m_results->setIconSize({140, 200});
+    m_results->setGridSize({172, 256});
+    m_results->setResizeMode(QListView::Adjust);
+    m_results->setMovement(QListView::Static);
+    m_results->setWordWrap(true);
+    m_results->setUniformItemSizes(true);
+    body()->addWidget(m_results, 1);
+    QPushButton *useLink;
+    body()->addLayout(linkRow(m_link, useLink));
+
+    m_folderCopy = new QCheckBox(tr("Also save as poster.jpg in the folder"));
+    m_folderCopy->setChecked(QFile::exists(m_folderPath + QStringLiteral("/poster.jpg")));
+    body()->addWidget(m_folderCopy);
+
+    auto *foot = new QHBoxLayout;
+    auto *fromFile = button(tr("From File…"));
+    foot->addWidget(fromFile);
+    if (Thumbnailer::hasCustomFolderArt(m_folderPath)) {
+        auto *reset = button(tr("Reset"));
+        reset->setToolTip(tr("Remove the custom box art for this folder"));
+        connect(reset, &QPushButton::clicked, this, [this] {
+            Thumbnailer::instance().clearFolderArt(m_folderPath);
+            dismiss();
+        });
+        foot->addWidget(reset);
+    }
+    m_status = new QLabel;
+    m_status->setProperty("role", "dim");
+    m_status->setWordWrap(true);
+    foot->addWidget(m_status, 1);
+    m_use = button(tr("Use Picture"), true);
+    m_use->setEnabled(false);
+    foot->addWidget(m_use);
+    body()->addLayout(foot);
+
+    connect(find, &QPushButton::clicked, this, &FolderArtOverlay::search);
+    connect(m_query, &QLineEdit::returnPressed, this, &FolderArtOverlay::search);
+    connect(m_source, &QComboBox::currentIndexChanged, this, &FolderArtOverlay::search);
+    auto pasted = [this] {
+        if (isLink(m_link->text().trimmed()))
+            apply(m_link->text().trimmed());
+    };
+    connect(useLink, &QPushButton::clicked, this, pasted);
+    connect(m_link, &QLineEdit::returnPressed, this, pasted);
+    connect(m_results, &QListWidget::currentItemChanged, this,
+            [this](QListWidgetItem *item) { m_use->setEnabled(item && !item->isHidden()); });
+    connect(m_results, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem *item) { apply(item->data(Qt::UserRole).toString()); });
+    connect(m_use, &QPushButton::clicked, this, [this] {
+        if (QListWidgetItem *item = m_results->currentItem())
+            apply(item->data(Qt::UserRole).toString());
+    });
+    connect(fromFile, &QPushButton::clicked, this, [this] {
+        const QPointer<FolderArtOverlay> self(this);
+        const QString file = FileDialogs::openFile(parentWidget(), tr("Choose box art for %1").arg(m_folderName),
+                                                   m_folderPath, tr("Images (*.jpg *.jpeg *.png *.webp *.bmp)"));
+        if (self && !file.isEmpty())
+            apply(file);
+    });
+    if (!m_query->text().isEmpty())
+        QTimer::singleShot(0, this, &FolderArtOverlay::search);
+}
+
+void FolderArtOverlay::search()
+{
+    const QString text = m_query->text().trimmed();
+    if (text.isEmpty())
+        return;
+    const int generation = ++m_generation;
+    m_use->setEnabled(false);
+    QPointer<FolderArtOverlay> self(this);
+    searchSources(this, m_results, m_status, chosenSources(m_source, ArtSources::videoSources()),
+                  [self, generation] { return !self || generation != self->m_generation; },
+                  [this, text](const QString &source, ArtSources::Done done) {
+                      ArtSources::searchVideos(this, source, text, done);
+                  },
+                  tr("Pick the right picture."),
+                  tr("No pictures found. Try another spelling or source, paste a link, or use a file."));
+}
+
+void FolderArtOverlay::apply(const QString &urlOrFile)
+{
+    if (m_busy || urlOrFile.isEmpty())
+        return;
+    m_busy = true;
+    m_use->setEnabled(false);
+    QPointer<FolderArtOverlay> self(this);
+    auto save = [self](const QByteArray &image) {
+        if (!self)
+            return;
+        self->m_status->setText(tr("Saving…"));
+        Thumbnailer::instance().setFolderArt(
+            self->m_folderPath, image, self->m_folderCopy->isChecked(), [self](const QString &error) {
+                if (!self)
+                    return;
+                self->m_busy = false;
+                if (error.isEmpty()) {
+                    self->dismiss();
+                    return;
+                }
+                self->m_status->setText(error);
+                self->m_use->setEnabled(self->m_results->currentItem());
+            });
+    };
+    if (!isLink(urlOrFile)) {
+        QFile f(urlOrFile);
+        constexpr qint64 kMaxArt = 16 << 20;
+        if (!f.open(QIODevice::ReadOnly) || f.size() > kMaxArt) {
+            m_busy = false;
+            m_status->setText(tr("Couldn't read %1.").arg(QFileInfo(urlOrFile).fileName()));
+            m_use->setEnabled(m_results->currentItem());
+            return;
+        }
+        save(f.read(kMaxArt));
+        return;
+    }
+    m_status->setText(tr("Downloading the cover…"));
+    ArtSources::download(this, urlOrFile, [self, save](const QByteArray &image, const QString &error) {
+        if (!self)
+            return;
+        if (!error.isEmpty()) {
+            self->m_busy = false;
+            self->m_status->setText(error);
+            self->m_use->setEnabled(self->m_results->currentItem());
+            return;
+        }
+        save(image);
+    });
+}

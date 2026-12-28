@@ -471,18 +471,23 @@ static QString seriesFolderFor(const QString &file)
     return here;
 }
 
-void LibraryView::addFavoriteAction(QMenu &menu, const QModelIndex &index, bool isAlbum)
+void LibraryView::addFavoriteAction(QMenu &menu, const QModelIndex &index, const QString &favKind)
 {
     const QString path = index.data(PathRole).toString();
     Library::Favorite fav;
-    if (isAlbum) {
-        fav.kind = "album";
+    if (favKind == QLatin1String("artist")) {
+        fav.kind = QStringLiteral("artist");
+        fav.target = path.mid(2); // "g:" + the artist key
+        fav.name = index.data(Qt::DisplayRole).toString();
+        fav.art = index.data(ThumbRole).toString();
+    } else if (favKind == QLatin1String("album")) {
+        fav.kind = QStringLiteral("album");
         fav.target = path.mid(2); // "g:" / "a:" + the album key
         fav.name = index.data(Qt::DisplayRole).toString();
         fav.detail = index.data(ArtistRole).toString();
         fav.art = index.data(ThumbRole).toString();
     } else if (!path.isEmpty() && !Library::isUrl(path)) {
-        fav.kind = "video";
+        fav.kind = QStringLiteral("video");
         fav.target = path;
         fav.name = index.data(Qt::DisplayRole).toString();
         fav.detail = QFileInfo(QFileInfo(path).absolutePath()).fileName();
@@ -545,6 +550,193 @@ static QStringList audioFilesInFolderRecursive(const QString &rootDir)
         }
     }
     return out;
+}
+
+static QStringList localVideoFiles(const QStringList &files)
+{
+    QStringList out;
+    QSet<QString> seen;
+    for (const QString &p : files) {
+        if (p.isEmpty() || Library::isUrl(p) || Disc::isDiscLocation(p) || !Library::isVideoFile(p))
+            continue;
+        const QString clean = QDir::cleanPath(p);
+        if (seen.contains(clean))
+            continue;
+        seen.insert(clean);
+        out << p;
+    }
+    return out;
+}
+
+static QStringList videoFilesInFolderRecursive(const QString &rootDir)
+{
+    QStringList out;
+    QSet<QString> visitedDirs;
+    QQueue<QString> pending;
+    const QString rootCanon = QFileInfo(rootDir).canonicalFilePath();
+    if (rootCanon.isEmpty())
+        return out;
+    visitedDirs.insert(rootCanon);
+    pending.enqueue(rootDir);
+    while (!pending.isEmpty()) {
+        QDir dir(pending.dequeue());
+        const QFileInfoList entries =
+            dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable);
+        for (const QFileInfo &fi : entries) {
+            if (fi.isDir()) {
+                const QString canon = fi.canonicalFilePath();
+                if (!canon.isEmpty() && !visitedDirs.contains(canon)) {
+                    visitedDirs.insert(canon);
+                    pending.enqueue(fi.absoluteFilePath());
+                }
+            } else {
+                const QString p = fi.absoluteFilePath();
+                if (Library::isVideoFile(p))
+                    out << p;
+            }
+        }
+    }
+    return out;
+}
+
+void LibraryView::removeVideoFoldersFromLibrary(const QStringList &folders, const QString &label)
+{
+    QSet<QString> drop;
+    for (const QString &f : folders) {
+        if (!f.isEmpty())
+            drop.insert(QDir::cleanPath(f));
+    }
+    if (drop.isEmpty())
+        return;
+
+    const QStringList existing = prefs().list("library/videoFolders");
+    QStringList remaining;
+    int removed = 0;
+    for (const QString &f : existing) {
+        if (drop.contains(QDir::cleanPath(f)))
+            ++removed;
+        else
+            remaining << f;
+    }
+    if (removed == 0)
+        return;
+
+    if (!m_loc.path.isEmpty() && drop.contains(QDir::cleanPath(m_loc.path)))
+        m_loc.path.clear();
+    prefs().set("library/videoFolders", remaining);
+    reload();
+
+    const QString msg = !label.isEmpty()
+                            ? tr("Removed “%1” from library").arg(label)
+                            : (removed == 1 ? tr("Removed 1 folder from library")
+                                            : tr("Removed %1 folders from library").arg(removed));
+    emit statusMessage(msg);
+}
+
+void LibraryView::removeVideosFromLibrary(const QStringList &paths, const QString &label)
+{
+    QStringList cleanPaths;
+    QStringList mediaFiles;
+    for (const QString &p : paths) {
+        if (p.isEmpty() || Library::isUrl(p) || Disc::isDiscLocation(p))
+            continue;
+        cleanPaths << p;
+        const QFileInfo fi(p);
+        if (fi.isDir())
+            mediaFiles << videoFilesInFolderRecursive(p);
+        else if (Library::isVideoFile(p))
+            mediaFiles << p;
+    }
+    if (cleanPaths.isEmpty())
+        return;
+
+    if (!mediaFiles.isEmpty()) {
+        emit filesRemoved(mediaFiles);
+        library().forgetLocations(mediaFiles);
+    }
+    library().excludeVideoPaths(cleanPaths);
+    reload();
+
+    const QString msg = !label.isEmpty()
+                            ? tr("Removed “%1” from library").arg(label)
+                            : (cleanPaths.size() == 1 ? tr("Removed 1 item from library")
+                                                      : tr("Removed %1 items from library").arg(cleanPaths.size()));
+    emit statusMessage(msg);
+}
+
+void LibraryView::deleteVideosPermanently(const QStringList &files, const QString &label)
+{
+    const QStringList local = localVideoFiles(files);
+    if (local.isEmpty())
+        return;
+
+    QString question;
+    if (local.size() == 1) {
+        const QString name = label.isEmpty() ? QFileInfo(local.first()).fileName() : label;
+        question = tr("Permanently delete “%1” from your drive?").arg(name);
+    } else if (!label.isEmpty()) {
+        question = tr("Permanently delete “%1” (%2 videos) from your drive?").arg(label).arg(local.size());
+    } else {
+        question = tr("Permanently delete %1 videos from your drive?").arg(local.size());
+    }
+
+    QMessageBox box(window());
+    box.setWindowTitle(tr("Delete Permanently"));
+    box.setIcon(QMessageBox::Warning);
+    box.setText(question);
+    box.setInformativeText(
+        local.size() == 1
+            ? tr("This permanently deletes the file from your drive and cannot be undone. Use “Remove from Library” "
+                 "to hide it without deleting the file.")
+            : tr("This permanently deletes the files from your drive and cannot be undone. Use “Remove from Library” "
+                 "to hide them without deleting the files."));
+    QPushButton *cancelBtn = box.addButton(QMessageBox::Cancel);
+    QPushButton *deleteBtn = box.addButton(tr("Delete Permanently"), QMessageBox::DestructiveRole);
+    deleteBtn->setProperty("role", "danger");
+    deleteBtn->setCursor(Qt::PointingHandCursor);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+    box.setDefaultButton(cancelBtn);
+    box.setEscapeButton(cancelBtn);
+    box.exec();
+    if (box.clickedButton() != deleteBtn)
+        return;
+
+    emit filesRemoved(local);
+
+    const QStringList protectedRoots = prefs().list("library/musicFolders") + prefs().list("library/videoFolders");
+    const MusicIndex::DeleteResult result = MusicIndex::deleteFilesFromDrive(local, protectedRoots);
+    if (!result.deleted.isEmpty()) {
+        for (const QString &p : result.deleted)
+            Thumbnailer::instance().forget(p);
+        library().forgetLocations(result.deleted);
+    }
+    reload();
+
+    if (!result.failed.isEmpty()) {
+        if (result.failed.size() == 1) {
+            QMessageBox::warning(window(), tr("Could Not Delete Files"),
+                                 tr("Could not delete “%1”. Check file permissions and try again.")
+                                     .arg(QFileInfo(result.failed.first()).fileName()));
+        } else {
+            QStringList names;
+            for (int i = 0; i < qMin<qsizetype>(result.failed.size(), 5); ++i)
+                names << QFileInfo(result.failed.at(i)).fileName();
+            if (result.failed.size() > 5)
+                names << QStringLiteral("…");
+            QMessageBox::warning(window(), tr("Could Not Delete Files"),
+                                 tr("Could not delete %1 files:\n%2").arg(result.failed.size()).arg(names.join('\n')));
+        }
+    }
+    if (!result.deleted.isEmpty()) {
+        const QString msg = !result.failed.isEmpty()
+                                ? tr("Deleted %1 of %2 videos permanently").arg(result.deleted.size()).arg(local.size())
+                                : (!label.isEmpty()
+                                       ? tr("Deleted “%1” permanently").arg(label)
+                                       : (result.deleted.size() == 1
+                                              ? tr("Deleted 1 video permanently")
+                                              : tr("Deleted %1 videos permanently").arg(result.deleted.size())));
+        emit statusMessage(msg);
+    }
 }
 
 void LibraryView::addLibraryRemovalActions(QMenu &menu, const QStringList &files, const QString &label, bool isArtist,
@@ -742,7 +934,7 @@ void LibraryView::showContextMenu(const QPoint &pos)
         menu.addAction(theme().icon("play-fill", accent), tr("Play from beginning"), this,
                        [this, path] { emit playFromRequested(path, 0); });
         menu.addSeparator();
-        addFavoriteAction(menu, index, false);
+        addFavoriteAction(menu, index, QStringLiteral("video"));
         menu.addSeparator();
     }
 
@@ -799,6 +991,43 @@ void LibraryView::showContextMenu(const QPoint &pos)
                                           });
             del->setProperty("destructive", true);
         }
+        if (m_loc.section == Section::Videos && m_loc.videos != "drives") {
+            QStringList videoItems;
+            QStringList videoFolders;
+            for (const QModelIndex &i : sel) {
+                const auto k = EntryKind(i.data(KindRole).toInt());
+                const QString p = i.data(PathRole).toString();
+                if (k == EntryKind::Folder) {
+                    videoFolders << p;
+                    videoItems << p;
+                } else if (k == EntryKind::Video && !Library::isUrl(p)) {
+                    videoItems << p;
+                }
+            }
+            if (!videoItems.isEmpty()) {
+                menu.addSeparator();
+                if (m_loc.path.isEmpty()) {
+                    menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                                   [this, videoFolders] { removeVideoFoldersFromLibrary(videoFolders); });
+                } else {
+                    menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                                   [this, videoItems] { removeVideosFromLibrary(videoItems); });
+                    QAction *del = menu.addAction(
+                        theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                        [this, videoItems] {
+                            QStringList all;
+                            for (const QString &p : videoItems) {
+                                if (QFileInfo(p).isDir())
+                                    all << videoFilesInFolderRecursive(p);
+                                else
+                                    all << p;
+                            }
+                            deleteVideosPermanently(all);
+                        });
+                    del->setProperty("destructive", true);
+                }
+            }
+        }
         menu.exec(menuAt);
         return;
     }
@@ -810,7 +1039,9 @@ void LibraryView::showContextMenu(const QPoint &pos)
         const bool artist = m_loc.music == "artists" && m_loc.group.isEmpty();
         addPinAction(menu, index);
         if (album)
-            addFavoriteAction(menu, index, true);
+            addFavoriteAction(menu, index, QStringLiteral("album"));
+        else if (artist)
+            addFavoriteAction(menu, index, QStringLiteral("artist"));
         addPlaylistMenu(menu, items, name);
         menu.addSeparator();
         const QString quoted = QFontMetrics(menu.font()).elidedText(name, Qt::ElideRight, 260);
@@ -921,6 +1152,9 @@ void LibraryView::showContextMenu(const QPoint &pos)
                        [this, path] { emit enqueueRequested(library().mediaInFolder(path, filterForSection())); });
         menu.addSeparator();
         if (m_loc.section != Section::Music) {
+            if (m_loc.section == Section::Videos)
+                menu.addAction(theme().icon("save-down", accent), tr("Choose Box Art…"), this,
+                               [this, path] { (new FolderArtOverlay(path, window()))->open(); });
             menu.addAction(theme().icon("subtitles", accent), tr("Edit Subtitle Tracks…"), this,
                            [this, path] { (new FolderTracksOverlay(path, true, window()))->open(); });
             menu.addAction(theme().icon("audio", accent), tr("Edit Audio Tracks…"), this,
@@ -941,6 +1175,23 @@ void LibraryView::showContextMenu(const QPoint &pos)
                                               deletePermanently(audioFilesInFolderRecursive(path), folderLabel, false, false);
                                           });
             del->setProperty("destructive", true);
+        } else if (m_loc.section == Section::Videos && m_loc.videos != "drives") {
+            const QString folderLabel = index.data(Qt::DisplayRole).toString();
+            menu.addSeparator();
+            if (m_loc.path.isEmpty()) {
+                menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                               [this, path, folderLabel] { removeVideoFoldersFromLibrary({path}, folderLabel); });
+            } else {
+                menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                               [this, path, folderLabel] { removeVideosFromLibrary({path}, folderLabel); });
+                const QStringList vids = videoFilesInFolderRecursive(path);
+                if (!vids.isEmpty()) {
+                    QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()),
+                                                  tr("Delete Permanently"), this,
+                                                  [this, vids, folderLabel] { deleteVideosPermanently(vids, folderLabel); });
+                    del->setProperty("destructive", true);
+                }
+            }
         }
         menu.exec(menuAt);
         return;
@@ -1002,6 +1253,18 @@ void LibraryView::showContextMenu(const QPoint &pos)
                        [path] { library().removeStream(path); });
     if (kind == EntryKind::Audio)
         addLibraryRemovalActions(menu, {path}, index.data(Qt::DisplayRole).toString());
+    else if (kind == EntryKind::Video && m_loc.section == Section::Videos && m_loc.videos != "drives" &&
+             !Library::isUrl(path)) {
+        const QString videoLabel = index.data(Qt::DisplayRole).toString();
+        const auto actions = menu.actions();
+        if (!actions.isEmpty() && !actions.last()->isSeparator())
+            menu.addSeparator();
+        menu.addAction(theme().icon("eye-off", accent), tr("Remove from Library"), this,
+                       [this, path, videoLabel] { removeVideosFromLibrary({path}, videoLabel); });
+        QAction *del = menu.addAction(theme().icon("trash", theme().dangerColor()), tr("Delete Permanently"), this,
+                                      [this, path, videoLabel] { deleteVideosPermanently({path}, videoLabel); });
+        del->setProperty("destructive", true);
+    }
     menu.exec(menuAt);
 }
 

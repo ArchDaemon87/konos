@@ -206,6 +206,8 @@ Waveform::Waveform()
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
             m_cancel.store(true, std::memory_order_relaxed);
+            if (m_jobCancel)
+                m_jobCancel->store(true, std::memory_order_relaxed);
             m_queue.clear();
         });
     }
@@ -237,11 +239,16 @@ QVector<float> Waveform::peaks(const QString &path)
         }
     }
     if (m_current != path) {
-        // LIFO priority: active track always decodes ahead of skipped items.
+        // LIFO priority: cancel any in-flight decode of a skipped track so the
+        // active track gets immediate disk/CPU priority.
+        if (m_running && m_jobCancel) {
+            m_jobCancel->store(true, std::memory_order_relaxed);
+            m_running = false;
+            m_current.clear();
+        }
         m_queue.removeAll(path);
         m_queue.prepend(path);
-        if (!m_running)
-            start();
+        start();
     }
     return {};
 }
@@ -386,9 +393,12 @@ void Waveform::start()
     const QString path = m_current;
     const QString binFile = cacheFile(path);
     const QString hiFile = cacheFile(path, ".hi");
-    QThreadPool::globalInstance()->start([this, path, binFile, hiFile] {
-        const QVector<float> b = decodeBuckets(path, &m_cancel);
-        if (m_cancel.load(std::memory_order_relaxed))
+    const quint64 jobGen = ++m_jobGen;
+    auto jobCancel = std::make_shared<std::atomic<bool>>(false);
+    m_jobCancel = jobCancel;
+    QThreadPool::globalInstance()->start([this, path, binFile, hiFile, jobGen, jobCancel] {
+        const QVector<float> b = decodeBuckets(path, jobCancel.get());
+        if (m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed))
             return;
         QVector<float> out;
         QVector<float> detailOut;
@@ -426,7 +436,9 @@ void Waveform::start()
         }
         QMetaObject::invokeMethod(
             this,
-            [this, path, out = std::move(out), detailOut = std::move(detailOut)]() mutable {
+            [this, path, jobGen, out = std::move(out), detailOut = std::move(detailOut)]() mutable {
+                if (jobGen != m_jobGen)
+                    return;
                 finish(path, std::move(out), std::move(detailOut));
             },
             Qt::QueuedConnection);

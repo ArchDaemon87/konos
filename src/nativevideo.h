@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QSize>
 #include <QString>
+#include <QThread>
 
 #include <atomic>
 #include <cstdint>
@@ -128,7 +129,7 @@ signals:
 
 private:
     class Session;
-    void stopSession();
+    void stopSession(bool waitSync = false);
     void setState(State s);
     void applyOutputGain();
     void pushFilterSpecToSession();
@@ -166,6 +167,7 @@ private:
     PipeWireOut::PcmTap m_pcmTap;
     NativeSubtitleRenderer m_subRenderer;
 
-    quint64 m_sessionGen = 0;
+    std::atomic<quint64> m_sessionGen{0};
     Session *m_session = nullptr;
+    QList<QThread *> m_retiring;
 };

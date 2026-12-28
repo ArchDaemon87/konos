@@ -147,7 +147,7 @@ NativeSubtitleRenderer::Mode NativeSubtitleRenderer::mode() const
     return m_mode;
 }
 
-void NativeSubtitleRenderer::ensureAssLibraryLocked()
+void NativeSubtitleRenderer::ensureAssLibOnlyLocked()
 {
 #ifdef KONOS_HAS_LIBASS
     if (!m_assLib) {
@@ -157,6 +157,13 @@ void NativeSubtitleRenderer::ensureAssLibraryLocked()
             ass_set_extract_fonts(m_assLib, 1);
         }
     }
+#endif
+}
+
+void NativeSubtitleRenderer::ensureAssLibraryLocked()
+{
+#ifdef KONOS_HAS_LIBASS
+    ensureAssLibOnlyLocked();
     if (m_assLib && !m_assRenderer) {
         m_assRenderer = ass_renderer_init(m_assLib);
         if (m_assRenderer) {
@@ -258,7 +265,7 @@ void NativeSubtitleRenderer::addFontAttachment(const QString &name, const QByteA
         return;
 #ifdef KONOS_HAS_LIBASS
     QMutexLocker lock(&m_mutex);
-    ensureAssLibraryLocked();
+    ensureAssLibOnlyLocked();
     if (!m_assLib)
         return;
     const QByteArray fname = (name.isEmpty() ? QStringLiteral("embedded.ttf") : name).toUtf8();

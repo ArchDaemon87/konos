@@ -99,6 +99,8 @@ private:
     std::atomic<qint64> m_baseFrames{0};
     std::atomic<qint64> m_consumedFrames{0};
     std::atomic<qint64> m_hwDelayFrames{0};
+    std::atomic<qint64> m_lastProcessNs{0};
+    std::atomic<bool> m_lastProcessHadAudio{false};
 
     // RT audio controls.
     std::atomic<float> m_targetGain{0.8f};

@@ -317,14 +317,10 @@ void AudioSpectrum::setPlaying(bool playing)
 
 void AudioSpectrum::clearRing()
 {
-    {
-        QMutexLocker lock(&m_ringMutex);
-        m_ring.fill(0.0f);
-        m_ringPos = 0;
-    }
     m_lastAudioMs.store(-1000, std::memory_order_relaxed);
-    m_lastBandSeq = 0;
-    m_lastWaveSeq = 0;
+    const quint64 seq = m_ringSeq.load(std::memory_order_acquire);
+    m_lastBandSeq = seq;
+    m_lastWaveSeq = seq;
     m_lastTargets.fill(0.0f);
     m_lastWaveTarget.fill(0.0f);
 }
@@ -333,17 +329,18 @@ void AudioSpectrum::pushSamples(const float *samples, int count)
 {
     if (!samples || count <= 0)
         return;
-    QMutexLocker lock(&m_ringMutex);
-    if (count >= kFftSize) {
-        std::memcpy(m_ring.data(), samples + (count - kFftSize), size_t(kFftSize) * sizeof(float));
-        m_ringPos = 0;
-    } else {
-        const int first = qMin(count, kFftSize - m_ringPos);
-        std::memcpy(m_ring.data() + m_ringPos, samples, size_t(first) * sizeof(float));
-        if (count > first)
-            std::memcpy(m_ring.data(), samples + first, size_t(count - first) * sizeof(float));
-        m_ringPos = (m_ringPos + count) % kFftSize;
+    // Lock-free SPSC append: safe to call directly from PipeWire's RT thread.
+    if (count > int(kRingCap)) {
+        samples += (count - int(kRingCap));
+        count = int(kRingCap);
     }
+    uint32_t w = m_ringWrite.load(std::memory_order_relaxed);
+    const uint32_t pos = w & kRingMask;
+    const uint32_t first = std::min(uint32_t(count), kRingCap - pos);
+    std::memcpy(m_ring.data() + pos, samples, size_t(first) * sizeof(float));
+    if (uint32_t(count) > first)
+        std::memcpy(m_ring.data(), samples + first, size_t(uint32_t(count) - first) * sizeof(float));
+    m_ringWrite.store(w + uint32_t(count), std::memory_order_release);
     m_ringSeq.fetch_add(1, std::memory_order_release);
     m_lastAudioMs.store(m_clock.elapsed(), std::memory_order_relaxed);
 }
@@ -376,11 +373,12 @@ bool AudioSpectrum::step(float dt, const QString &mode)
         const bool computeBands = needBands && seq != m_lastBandSeq;
         std::array<float, kFftSize> linear{};
         if (computeWave || computeBands) {
-            QMutexLocker lock(&m_ringMutex);
-            const int tail = kFftSize - m_ringPos;
-            std::memcpy(linear.data(), m_ring.data() + m_ringPos, size_t(tail) * sizeof(float));
-            if (m_ringPos > 0)
-                std::memcpy(linear.data() + tail, m_ring.data(), size_t(m_ringPos) * sizeof(float));
+            const uint32_t w = m_ringWrite.load(std::memory_order_acquire);
+            const uint32_t start = (w - uint32_t(kFftSize)) & kRingMask;
+            const uint32_t first = std::min(uint32_t(kFftSize), kRingCap - start);
+            std::memcpy(linear.data(), m_ring.data() + start, size_t(first) * sizeof(float));
+            if (uint32_t(kFftSize) > first)
+                std::memcpy(linear.data() + first, m_ring.data(), size_t(uint32_t(kFftSize) - first) * sizeof(float));
         }
 
         if (computeWave) {

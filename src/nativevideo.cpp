@@ -793,31 +793,33 @@ protected:
         }
 
         // Extract embedded font attachments (TTF/OTF in MKV/MP4) for libass rendering.
-        owner->m_subRenderer.clearFonts();
-        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
-            const AVStream *st = fmt->streams[i];
-            if (st->codecpar->codec_type != AVMEDIA_TYPE_ATTACHMENT)
-                continue;
-            if (!st->codecpar->extradata || st->codecpar->extradata_size <= 0)
-                continue;
-            const QString fname = dictVal(st->metadata, {"filename", "FILENAME"});
-            const QString mime = dictVal(st->metadata, {"mimetype", "MIMETYPE"}).toLower();
-            const bool isFont = st->codecpar->codec_id == AV_CODEC_ID_TTF || st->codecpar->codec_id == AV_CODEC_ID_OTF ||
-                                mime.contains(QLatin1String("font")) || mime.contains(QLatin1String("truetype")) ||
-                                mime.contains(QLatin1String("opentype")) ||
-                                fname.endsWith(QLatin1String(".ttf"), Qt::CaseInsensitive) ||
-                                fname.endsWith(QLatin1String(".otf"), Qt::CaseInsensitive) ||
-                                fname.endsWith(QLatin1String(".ttc"), Qt::CaseInsensitive);
-            if (isFont) {
-                owner->m_subRenderer.addFontAttachment(
-                    fname, QByteArray(reinterpret_cast<const char *>(st->codecpar->extradata),
-                                      st->codecpar->extradata_size));
+        if (gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
+            owner->m_subRenderer.clearFonts();
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                const AVStream *st = fmt->streams[i];
+                if (st->codecpar->codec_type != AVMEDIA_TYPE_ATTACHMENT)
+                    continue;
+                if (!st->codecpar->extradata || st->codecpar->extradata_size <= 0)
+                    continue;
+                const QString fname = dictVal(st->metadata, {"filename", "FILENAME"});
+                const QString mime = dictVal(st->metadata, {"mimetype", "MIMETYPE"}).toLower();
+                const bool isFont = st->codecpar->codec_id == AV_CODEC_ID_TTF || st->codecpar->codec_id == AV_CODEC_ID_OTF ||
+                                    mime.contains(QLatin1String("font")) || mime.contains(QLatin1String("truetype")) ||
+                                    mime.contains(QLatin1String("opentype")) ||
+                                    fname.endsWith(QLatin1String(".ttf"), Qt::CaseInsensitive) ||
+                                    fname.endsWith(QLatin1String(".otf"), Qt::CaseInsensitive) ||
+                                    fname.endsWith(QLatin1String(".ttc"), Qt::CaseInsensitive);
+                if (isFont) {
+                    owner->m_subRenderer.addFontAttachment(
+                        fname, QByteArray(reinterpret_cast<const char *>(st->codecpar->extradata),
+                                          st->codecpar->extradata_size));
+                }
             }
-        }
-        if (bestVideo >= 0 && fmt->streams[bestVideo]->codecpar->width > 0 &&
-            fmt->streams[bestVideo]->codecpar->height > 0) {
-            owner->m_subRenderer.setVideoStorageSize(
-                QSize(fmt->streams[bestVideo]->codecpar->width, fmt->streams[bestVideo]->codecpar->height));
+            if (bestVideo >= 0 && fmt->streams[bestVideo]->codecpar->width > 0 &&
+                fmt->streams[bestVideo]->codecpar->height > 0) {
+                owner->m_subRenderer.setVideoStorageSize(
+                    QSize(fmt->streams[bestVideo]->codecpar->width, fmt->streams[bestVideo]->codecpar->height));
+            }
         }
 
         const int64_t containerStartUs = fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time : 0;
@@ -891,6 +893,8 @@ protected:
 
         // Open audio output if there is an audio stream.
         if (activeAudio >= 0) {
+            if (abort.load(std::memory_order_acquire) || gen != owner->m_sessionGen.load(std::memory_order_acquire))
+                return;
             if (!out.open({kOutSampleRate, kOutChannels}, deviceId, dummyOutput)) {
                 // Fall back to dummy output if audio server unavailable so video still plays.
                 out.open({kOutSampleRate, kOutChannels}, {}, true);
@@ -899,7 +903,7 @@ protected:
                           owner->m_replayGainLinear.load(std::memory_order_relaxed));
             out.setMuted(owner->isMuted());
             out.setStereoMode(owner->stereoMode());
-            {
+            if (gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
                 QMutexLocker lock(&owner->m_cbMutex);
                 out.setPcmTap(owner->m_pcmTap);
             }
@@ -1035,7 +1039,7 @@ protected:
                             wakeCond.wait(&wakeMutex, 4);
                         } else if (off < frames) {
                             QMutexLocker lock(&wakeMutex);
-                            wakeCond.wait(&wakeMutex, 6);
+                            wakeCond.wait(&wakeMutex, 16);
                         }
                     }
                     return !abort.load(std::memory_order_acquire);
@@ -1215,9 +1219,22 @@ protected:
                         closeVideo();
                         return false;
                     }
-                    // Attempt VA-API hardware decode when enabled and render node exists.
-                    if (wantHwDecode && codecSupportsVaapi(dec) && QFileInfo::exists(QStringLiteral("/dev/dri/renderD128"))) {
-                        if (av_hwdevice_ctx_create(&hwDevCtx, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0) == 0) {
+                    // Attempt VA-API hardware decode: try available /dev/dri/renderD* nodes (auto-detect first).
+                    if (wantHwDecode && codecSupportsVaapi(dec)) {
+                        QStringList renderNodes;
+                        const QDir driDir(QStringLiteral("/dev/dri"));
+                        for (const QString &entry : driDir.entryList({QStringLiteral("renderD*")}, QDir::System | QDir::Readable, QDir::Name))
+                            renderNodes << driDir.filePath(entry);
+                        for (const QString &node : renderNodes) {
+                            const QByteArray enc = QFile::encodeName(node);
+                            if (av_hwdevice_ctx_create(&hwDevCtx, AV_HWDEVICE_TYPE_VAAPI, enc.constData(), nullptr, 0) == 0) {
+                                vCtx->hw_device_ctx = av_buffer_ref(hwDevCtx);
+                                vCtx->get_format = &selectVaapiFormat;
+                                usingVaapi = true;
+                                break;
+                            }
+                        }
+                        if (!usingVaapi && av_hwdevice_ctx_create(&hwDevCtx, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0) == 0) {
                             vCtx->hw_device_ctx = av_buffer_ref(hwDevCtx);
                             vCtx->get_format = &selectVaapiFormat;
                             usingVaapi = true;
@@ -1259,7 +1276,8 @@ protected:
                         }
                     }
                     openedStream = idx;
-                    owner->m_hwDecode.store(usingVaapi, std::memory_order_relaxed);
+                    if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                        owner->m_hwDecode.store(usingVaapi, std::memory_order_relaxed);
                     return true;
                 };
 
@@ -1370,6 +1388,8 @@ protected:
                         fd.linesize[p] = ready->linesize[p];
                     }
 
+                    if (gen != owner->m_sessionGen.load(std::memory_order_acquire))
+                        return;
                     FrameCallback cb;
                     {
                         QMutexLocker lock(&owner->m_cbMutex);
@@ -1381,20 +1401,29 @@ protected:
 
                 QString cachedDeintMode;
                 auto presentFrame = [&](AVFrame *srcFrame, const AVStream *st, quint64 pktSerial) {
-                    // Drop clearly late frames BEFORE expensive VA-API GPU->CPU readback and yadif!
-                    if (!dummyOutput && dropLateFrames && !showSeekFrame.load(std::memory_order_acquire) &&
-                        !paused.load(std::memory_order_acquire) && st->time_base.den > 0) {
-                        const int64_t rawPts =
-                            srcFrame->best_effort_timestamp != AV_NOPTS_VALUE ? srcFrame->best_effort_timestamp : srcFrame->pts;
-                        if (rawPts != AV_NOPTS_VALUE) {
-                            const double srcSec =
-                                std::max(0.0, double(rawPts) * av_q2d(st->time_base) - double(containerStartUs) * 1e-6);
-                            const double master =
-                                masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
-                            const double r = std::max(0.25, double(rate.load(std::memory_order_acquire)));
-                            if ((srcSec - master) / r < -0.090)
-                                return;
+                    if (abort.load(std::memory_order_acquire) || videoQ.currentSerial() != pktSerial)
+                        return;
+                    const int64_t rawPts =
+                        srcFrame->best_effort_timestamp != AV_NOPTS_VALUE ? srcFrame->best_effort_timestamp : srcFrame->pts;
+                    const bool havePts = rawPts != AV_NOPTS_VALUE && st->time_base.den > 0;
+                    const double srcSec =
+                        havePts ? std::max(0.0, double(rawPts) * av_q2d(st->time_base) - double(containerStartUs) * 1e-6)
+                                : 0.0;
+
+                    // Fast-skip pre-target seek frames BEFORE expensive VA-API GPU->CPU readback and yadif!
+                    if (showSeekFrame.load(std::memory_order_acquire)) {
+                        if (havePts && skippedSeekFrames < 300 &&
+                            srcSec + 0.08 < seekTargetSec.load(std::memory_order_relaxed)) {
+                            ++skippedSeekFrames;
+                            return;
                         }
+                    } else if (!dummyOutput && dropLateFrames && !paused.load(std::memory_order_acquire) && havePts) {
+                        // Drop clearly late frames BEFORE expensive VA-API GPU->CPU readback and yadif!
+                        const double master =
+                            masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
+                        const double r = std::max(0.25, double(rate.load(std::memory_order_acquire)));
+                        if ((srcSec - master) / r < -0.090)
+                            return;
                     }
 
                     // Transfer VA-API GPU surface to system NV12/P010 planes.
@@ -1601,7 +1630,8 @@ protected:
                 canvasSize = QSize(fmt->streams[activeVideo]->codecpar->width, fmt->streams[activeVideo]->codecpar->height);
 
             if (activeSubIsBitmap) {
-                owner->m_subRenderer.initBitmapMode(canvasSize);
+                if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                    owner->m_subRenderer.initBitmapMode(canvasSize);
             } else {
                 QByteArray header;
                 if (subCtx->subtitle_header && subCtx->subtitle_header_size > 0)
@@ -1610,7 +1640,8 @@ protected:
                 else if (st->codecpar->extradata && st->codecpar->extradata_size > 0)
                     header = QByteArray(reinterpret_cast<const char *>(st->codecpar->extradata),
                                         st->codecpar->extradata_size);
-                owner->m_subRenderer.initAssStream(header);
+                if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                    owner->m_subRenderer.initAssStream(header);
             }
         };
 
@@ -1679,6 +1710,8 @@ protected:
                 const qint64 endMs = (sub.end_display_time > sub.start_display_time && sub.end_display_time < 600000u)
                                          ? (baseMs + qint64(sub.end_display_time))
                                          : (startMs + (durMs > 0 ? durMs : 10000));
+                if (gen != owner->m_sessionGen.load(std::memory_order_acquire))
+                    return;
                 owner->m_subRenderer.pushBitmapCue(startMs, endMs, std::move(rects), canvasSize);
                 QMetaObject::invokeMethod(
                     owner,
@@ -1689,6 +1722,8 @@ protected:
                     Qt::QueuedConnection);
             } else {
                 bool fed = false;
+                if (gen != owner->m_sessionGen.load(std::memory_order_acquire))
+                    return;
                 for (unsigned i = 0; i < sub.num_rects; ++i) {
                     const AVSubtitleRect *r = sub.rects[i];
                     if (r && r->type == SUBTITLE_ASS && r->ass && *r->ass) {
@@ -1756,7 +1791,8 @@ protected:
                 curVideoIdx.store(activeVideo, std::memory_order_release);
                 updateStreamDiscard(activeVideo, activeAudio, activeSub);
                 if (activeVideo >= 0 && unsigned(activeVideo) < fmt->nb_streams &&
-                    fmt->streams[activeVideo]->codecpar->width > 0 && fmt->streams[activeVideo]->codecpar->height > 0) {
+                    fmt->streams[activeVideo]->codecpar->width > 0 && fmt->streams[activeVideo]->codecpar->height > 0 &&
+                    gen == owner->m_sessionGen.load(std::memory_order_acquire)) {
                     owner->m_subRenderer.setVideoStorageSize(
                         QSize(fmt->streams[activeVideo]->codecpar->width, fmt->streams[activeVideo]->codecpar->height));
                 }
@@ -1797,7 +1833,8 @@ protected:
                     audioQ.flush();
                     if (subCtx)
                         avcodec_flush_buffers(subCtx);
-                    owner->m_subRenderer.clearDynamicCues();
+                    if (gen == owner->m_sessionGen.load(std::memory_order_acquire))
+                        owner->m_subRenderer.clearDynamicCues();
                     if (activeAudio >= 0) {
                         out.flush((clampedSeek * kOutSampleRate) / 1000);
                         anchorAudioClock(sec);
@@ -1914,7 +1951,16 @@ NativeVideoPlayer::NativeVideoPlayer(QObject *parent) : QObject(parent)
 
 NativeVideoPlayer::~NativeVideoPlayer()
 {
-    stopSession();
+    stopSession(true);
+    const QList<QThread *> retiring = m_retiring;
+    m_retiring.clear();
+    for (QThread *t : retiring) {
+        if (!t)
+            continue;
+        t->disconnect(this);
+        t->wait();
+        delete t;
+    }
 }
 
 void NativeVideoPlayer::setFrameCallback(FrameCallback cb)
@@ -1933,14 +1979,25 @@ void NativeVideoPlayer::setPcmTap(PipeWireOut::PcmTap tap)
         m_session->out.setPcmTap(std::move(tap));
 }
 
-void NativeVideoPlayer::stopSession()
+void NativeVideoPlayer::stopSession(bool waitSync)
 {
-    ++m_sessionGen;
+    m_sessionGen.fetch_add(1, std::memory_order_acq_rel);
     if (m_session) {
-        m_session->requestAbort();
-        m_session->wait();
-        delete m_session;
+        Session *s = m_session;
         m_session = nullptr;
+        s->out.setMuted(true);
+        s->out.setPcmTap({});
+        s->requestAbort();
+        if (waitSync || s->isFinished()) {
+            s->wait();
+            delete s;
+        } else {
+            m_retiring.append(s);
+            connect(s, &QThread::finished, this, [this, s] {
+                m_retiring.removeAll(s);
+                s->deleteLater();
+            });
+        }
     }
     m_hwDecode.store(false, std::memory_order_relaxed);
 }

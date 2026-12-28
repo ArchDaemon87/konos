@@ -84,6 +84,7 @@ private:
     void paintVinyl(class QPainter &p, const QRectF &art) const;
     void paintSpectrum(class QPainter &p) const;
     void paintSubtitles(class QPainter &p, const QString &text) const;
+    void paintSubOverlayGL(const QImage &img, const QRectF &dst, quint64 serial);
     bool paintVideo();
     void releaseGL();
     void paintAudio(class QPainter &p);
@@ -165,7 +166,9 @@ private:
     QMetaObject::Connection m_screenConn;
 
     QOpenGLShaderProgram *m_program = nullptr;
+    QOpenGLShaderProgram *m_subProgram = nullptr;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
+    QOpenGLBuffer m_subVbo{QOpenGLBuffer::VertexBuffer};
     GLfloat m_lastVerts[16]{};
     bool m_vertsValid = false;
     QMetaObject::Connection m_glDestroyConn;
@@ -173,6 +176,9 @@ private:
     int m_locAdj1 = -1, m_locAdj2 = -1, m_locTexelY = -1, m_locPixMode = -1, m_locTexSizeY = -1;
     GLuint m_textures[3] = {0, 0, 0};
     GLuint m_pbos[3] = {0, 0, 0};
+    GLuint m_subTex = 0;
+    QSize m_subTexSize;
+    quint64 m_uploadedSubSerial = 0;
     bool m_pboSupported = false;
     bool m_norm16Supported = true;
     bool m_norm16FallbackQueued = false;

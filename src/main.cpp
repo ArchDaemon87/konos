@@ -96,7 +96,7 @@ int main(int argc, char *argv[])
     });
 
     QCommandLineParser parser;
-    parser.setApplicationDescription("Konos Media Player: a media player built on libVLC");
+    parser.setApplicationDescription("Konos Media Player: a native FFmpeg and PipeWire media player");
     parser.addHelpOption();
     parser.addVersionOption();
     QCommandLineOption enqueue("enqueue", "Add the given media to the play queue instead of playing it.");

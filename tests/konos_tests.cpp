@@ -218,7 +218,7 @@ public:
 // Unit tests for the parts of Konos that are plain logic: version ordering
 // (which decides whether an update is offered), subtitle parsing (SRT, WebVTT
 // and SSA/ASS), which files count as what, and where a library request lands.
-// None of it needs a window, libVLC or a network.
+// None of it needs a window or a network.
 class KonosTests : public QObject
 {
     Q_OBJECT
@@ -290,6 +290,7 @@ private slots:
     void nativeVideoRoutesNetworkAndAdaptiveStreams();
     void nativeDiscCapabilitiesRoutingAndUrlParsing();
     void nativeDiscDvdClutAndMenuHighlightOverlay();
+    void nativeEngineModulesAndStreamArgs();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -2608,6 +2609,43 @@ void KonosTests::nativeDiscDvdClutAndMenuHighlightOverlay()
 
     renderer.setMenuHighlight({}, false);
     QVERIFY(!renderer.hasMenuHighlight());
+}
+
+void KonosTests::nativeEngineModulesAndStreamArgs()
+{
+    const QString summary = Player::engineSummary();
+    QVERIFY(summary.contains(QStringLiteral("FFmpeg")));
+    QVERIFY(!summary.contains(QStringLiteral("VLC"), Qt::CaseInsensitive));
+
+    const auto audioFilters = Player::filterModules(true);
+    const auto videoFilters = Player::filterModules(false);
+    auto hasFilter = [](const QList<QPair<QString, QString>> &list, const QString &name) {
+        for (const auto &p : list) {
+            if (p.first == name)
+                return true;
+        }
+        return false;
+    };
+    QVERIFY(hasFilter(audioFilters, QStringLiteral("acompressor")));
+    QVERIFY(hasFilter(audioFilters, QStringLiteral("equalizer")));
+    QVERIFY(hasFilter(videoFilters, QStringLiteral("yadif")));
+
+    const auto modules = Player::engineModules();
+    QVERIFY(modules.size() > 50);
+
+    const QStringList transcodeArgs = SoutJob::ffmpegStreamArgs(QStringLiteral("/tmp/movie.mkv"), 8080, true);
+    QVERIFY(transcodeArgs.contains(QStringLiteral("-c:v")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("libx264")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("-listen")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("1")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("-f")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("mpegts")));
+    QVERIFY(transcodeArgs.contains(QStringLiteral("http://0.0.0.0:8080/stream")));
+
+    const QStringList copyArgs = SoutJob::ffmpegStreamArgs(QStringLiteral("/tmp/movie.mkv"), 9090, false);
+    QVERIFY(copyArgs.contains(QStringLiteral("-c")));
+    QVERIFY(copyArgs.contains(QStringLiteral("copy")));
+    QVERIFY(copyArgs.contains(QStringLiteral("http://0.0.0.0:9090/stream")));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

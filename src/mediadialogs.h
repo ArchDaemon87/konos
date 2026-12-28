@@ -3,29 +3,23 @@
 #include "musiceditors.h" // PanelOverlay
 
 #include <QProcess>
-#include <atomic>
 #include <functional>
 
-struct libvlc_event_t;
-struct libvlc_instance_t;
-struct libvlc_media_player_t;
-struct libvlc_renderer_discoverer_t;
-struct libvlc_renderer_item_t;
 class Dropdown;
 class Player;
 class QProgressBar;
 class SegmentedControl;
 
-// Runs one item through a VLC stream-output chain ("sout") for HTTP network
-// streaming, reusing the application's single libVLC instance (event-driven).
+// Runs an asynchronous FFmpeg HTTP MPEG-TS stream server on the local network.
 class SoutJob : public QObject {
     Q_OBJECT
 public:
     explicit SoutJob(QObject *parent = nullptr);
     ~SoutJob() override;
-    bool start(libvlc_instance_t *vlc, const QString &location, const QString &sout, const QStringList &options = {});
+    static QStringList ffmpegStreamArgs(const QString &location, int port, bool transcode);
+    bool start(const QString &location, int port, bool transcode);
     void stop();
-    bool isRunning() const { return m_mp != nullptr; }
+    bool isRunning() const { return m_proc != nullptr; }
     QString location() const { return m_location; }
     int port() const { return m_port; }
     void setPort(int port) { m_port = port; }
@@ -34,12 +28,11 @@ signals:
     void finished(bool ok, const QString &error);
 
 private:
-    static void onEvent(const libvlc_event_t *event, void *opaque);
     void release();
-    libvlc_media_player_t *m_mp = nullptr;
+    QProcess *m_proc = nullptr;
     QString m_location;
     int m_port = 0;
-    std::atomic<quint64> m_gen{0};
+    bool m_stopping = false;
 };
 
 // Main menu → "Open Capture Device": a camera or a sound input.
@@ -135,8 +128,8 @@ private:
     QString m_dest;
 };
 
-// Main menu → "Stream": send what's playing (or a file) to another device,
-// over HTTP on this network, or to a Chromecast.
+// Main menu → "Stream": send what's playing (or a file) to another device
+// over HTTP on this network using FFmpeg.
 class StreamOverlay : public PanelOverlay {
     Q_OBJECT
 public:
@@ -144,25 +137,16 @@ public:
     ~StreamOverlay() override;
     static SoutJob *httpJob(); // keeps running after the dialog closes
     static QStringList addresses(int port);
-    void onRendererFound(libvlc_renderer_item_t *item);
-    void onRendererLost(libvlc_renderer_item_t *raw);
 
 private:
     void updateState();
     void startHttp();
-    void discover();
 
-    Player *m_player;
     QString m_source;
     QLabel *m_sourceLabel, *m_status;
-    SegmentedControl *m_method;
-    QWidget *m_httpBox, *m_castBox;
     QLineEdit *m_port;
     Dropdown *m_quality;
-    QListWidget *m_devices;
     QPushButton *m_go, *m_stop, *m_copy;
-    libvlc_renderer_discoverer_t *m_discoverer = nullptr;
-    QList<libvlc_renderer_item_t *> m_items;
 };
 
 // Main menu → "About Konos".
@@ -172,8 +156,8 @@ public:
     explicit AboutOverlay(QWidget *window);
 };
 
-// Main menu → Plugins & Extensions → "Plugins": every VLC plugin Konos can
-// use, searchable. Read-only: libVLC has no add-on manager or Lua extensions.
+// Main menu → Plugins & Extensions → "Plugins": native FFmpeg decoders,
+// demuxers, and audio/video filters available to Konos, searchable.
 class PluginsOverlay : public PanelOverlay {
     Q_OBJECT
 public:

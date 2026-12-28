@@ -606,7 +606,7 @@ void SubtitleOverlay::chooseFiles()
             emit message(tr("Subtitle added"));
             dismiss();
         } else {
-            m_status->setText(tr("libVLC couldn't add that file."));
+            m_status->setText(tr("Konos couldn't add that subtitle file."));
         }
         return;
     }

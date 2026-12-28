@@ -25,7 +25,7 @@
 // TagLib::FileRef(path), which iterates TagLib's global FileTypeResolver list.
 // libVLC's libtaglib_plugin.so registers a FileTypeResolver on load and does
 // not unregister it cleanly before dlclose(), causing a SIGSEGV in
-// TagLib::FileRef::parse() after any libvlc_release().
+// Thread-safe helper for TagLib::FileRef::parse() across worker threads.
 inline TagLib::FileRef openTagLibFile(const QString &path, bool readAudioProperties = true)
 {
     const QByteArray encoded = QFile::encodeName(path);

@@ -28,7 +28,6 @@
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QVBoxLayout>
-#include <vlc/vlc.h>
 
 namespace {
 
@@ -453,9 +452,9 @@ QWidget *SettingsOverlay::pageGeneral()
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Diagnostics")));
     v->addWidget(settingRow(tr("Developer mode"), prefToggle("diag/developer", this),
-                            tr("Print libVLC's messages to the terminal")));
+                            tr("Print FFmpeg engine messages to the terminal")));
     v->addWidget(settingRow(tr("Save a log"), prefToggle("diag/saveLog", this),
-                            tr("Write libVLC's messages to a log file")));
+                            tr("Write playback engine messages to a log file")));
     v->addWidget(settingRow(tr("Log file"), pathRow("diag/logFile", false, page), tr("Where the log is written")));
     v->addWidget(settingRow(tr("Log details"),
                             prefDropdown("diag/logLevel",
@@ -463,19 +462,6 @@ QWidget *SettingsOverlay::pageGeneral()
                                           {tr("Everything (debug)"), 3}},
                                          this),
                             tr("How much detail goes into the log")));
-
-    QVBoxLayout *advLay = advancedSection(v);
-    auto *args = new QLineEdit(prefs().string("advanced/args"));
-    args->setPlaceholderText("--no-audio-time-stretch --aout=pulse");
-    args->setFixedHeight(40);
-    auto *apply = new QPushButton(tr("Apply and restart engine"));
-    apply->setCursor(Qt::PointingHandCursor);
-    advLay->addWidget(settingRow(tr("Extra libVLC options"), nullptr,
-                                 tr("Passed straight to libVLC. Invalid options are ignored.")));
-    advLay->addWidget(args);
-    advLay->addWidget(apply, 0, Qt::AlignLeft);
-    advLay->addWidget(note(tr("These are the same options the vlc command line accepts (see vlc --longhelp).")));
-    connect(apply, &QPushButton::clicked, this, [args] { prefs().set("advanced/args", args->text().trimmed()); });
     return page;
 }
 
@@ -555,7 +541,7 @@ QWidget *SettingsOverlay::pagePrivacy()
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Network")));
     v->addWidget(settingRow(tr("Fetch artwork and metadata online"), prefToggle("privacy/metaNetwork", this),
-                            tr("Lets libVLC look up album art on the internet")));
+                            tr("Allows Konos to look up album art and metadata online")));
     v->addSpacing(16);
     v->addWidget(sectionHeading(tr("Clear data")));
     auto *row = new QHBoxLayout;
@@ -755,7 +741,7 @@ QWidget *SettingsOverlay::pageAudio()
         const QSignalBlocker b(preset);
         preset->setCurrentIndex(fx().data().eqPreset + 1);
     });
-    v->addWidget(settingRow(tr("Equalizer preset"), preset, tr("Start from one of VLC's built-in curves")));
+    v->addWidget(settingRow(tr("Equalizer preset"), preset, tr("Start from one of the built-in equalizer curves")));
     v->addWidget(FxPanels::equalizerVertical(page));
     v->addWidget(settingRow(tr("Two-pass"), fxToggle(&EffectsData::eqTwoPass, Effects::Equalizer, this),
                             tr("Filter the audio twice for a stronger effect")));
@@ -1190,28 +1176,13 @@ QWidget *SettingsOverlay::pageExtensions()
     page->setObjectName("ExtensionsContent");
     v->addWidget(sectionHeading(tr("About")));
     v->addWidget(note(tr("Konos Media Player %1").arg(QStringLiteral(KONOS_VERSION_LABEL " · " KONOS_EDITION))));
-    v->addWidget(note(tr("libVLC %1 · %2").arg(QString::fromUtf8(libvlc_get_version()),
-                                                QString::fromUtf8(libvlc_get_compiler()))));
-    v->addWidget(note(tr("The filter modules below come from VLC's plugin folder and power the audio and "
-                         "video effects.")));
+    v->addWidget(note(Player::engineSummary()));
+    v->addWidget(note(tr("The native audio and video filter modules below come from FFmpeg and power Konos's effects.")));
 
     auto *all = new QPushButton(tr("Show All Plugins…"));
     all->setCursor(Qt::PointingHandCursor);
     connect(all, &QPushButton::clicked, this, &SettingsOverlay::pluginsRequested);
     v->addWidget(all, 0, Qt::AlignLeft);
 
-    // The lists are added below this when the page first opens, so the
-    // advanced options get their own holder that stays last.
-    auto *advHolder = new QWidget;
-    advHolder->setObjectName("ExtensionsAdvanced");
-    auto *ah = new QVBoxLayout(advHolder);
-    ah->setContentsMargins(0, 0, 0, 0);
-    QVBoxLayout *adv = advancedSection(ah);
-    const QString pluginDir = qEnvironmentVariable("VLC_PLUGIN_PATH", "/usr/lib/vlc/plugins");
-    auto *open = new QPushButton(tr("Open Folder"));
-    open->setCursor(Qt::PointingHandCursor);
-    connect(open, &QPushButton::clicked, this, [pluginDir] { QDesktopServices::openUrl(QUrl::fromLocalFile(pluginDir)); });
-    adv->addWidget(settingRow(tr("VLC plugin folder"), open, pluginDir));
-    v->addWidget(advHolder);
     return page;
 }

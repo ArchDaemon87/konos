@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0 — 2026-12-27
+
+### Added
+- **Independent native playback engine (zero libVLC dependency).** Replaced libVLC 3 and all VLC plugins with Konos's own C++17 engine built on FFmpeg 9, VA-API, PipeWire 1.6, `libass`, `libdvdnav`, `libbluray`, and `libcdio`.
+- **Native PipeWire audio engine (`PipeWireOut` & `NativeAudioPlayer`).** Lock-free SPSC ring buffer, hardware-delay sample clock, click-free gain/pause ramps, stereo routing, ReplayGain, ICY metadata, and direct in-process PCM tap feeding the 60 FPS FFT visualizer with zero loopback latency.
+- **Native VA-API video engine (`NativeVideoPlayer`).** Multi-threaded FFmpeg 9 demux/decode with VA-API GPU acceleration (`NV12`, 10-bit `P010`/`I0AL`, `I420`), automatic software fallback, on-demand `yadif` deinterlacing, live track switching, container chapters, HLS/DASH/RTSP/radio streaming, `v4l2`/`pulse` capture devices, and live zero-reencode MPEG-TS recording.
+- **Native `libass` & bitmap subtitle compositing (`NativeSubtitleRenderer`).** Styled ASS/SSA rendering with embedded MKV/MP4 font attachments plus Blu-ray PGS and DVD VobSub bitmap overlays composited directly in OpenGL while keeping VA-API hardware decoding active.
+- **Full native `libavfilter` audio DSP (`NativeAudioDsp`).** Live 10-band ISO EQ, dynamic range compressor, stereo widening, headphone binaural crossfeed (`bs2b`), room reverb spatializer, dynamic loudness normalization, and pitch-preserving playback speed without restarting playback.
+- **Native optical disc engine (`NativeDiscPlayer`).** Audio CD playback via `libcdio_paranoia`, interactive DVD menus/highlights/titles/chapters via `libdvdnav`, and Blu-ray playback via `libbluray`.
+
+### Removed
+- Removed `libvlc`, `libvlccore`, `vlcvars`, and all VLC plugin dependencies from the codebase and build system.
+
 ## 1.0.1 — 2026-12-27
 
 ### Fixed

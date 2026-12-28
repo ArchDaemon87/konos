@@ -1,7 +1,7 @@
 #pragma once
 
 // Single source of the app version.
-#define KONOS_VERSION "1.0.1"
+#define KONOS_VERSION "2.0.0"
 #define KONOS_CHANNEL ""
 #define KONOS_VERSION_LABEL KONOS_VERSION
 

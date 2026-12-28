@@ -5,7 +5,6 @@
 #include "player.h"
 #include "theme.h"
 #include "version.h"
-#include "vlcvars.h"
 #include "widgets.h"
 
 #include <QApplication>
@@ -30,7 +29,6 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <memory>
-#include <vlc/vlc.h>
 
 using Dialog::button;
 using Dialog::caption;
@@ -71,7 +69,7 @@ QProgressBar *progressBar()
 } // namespace
 
 // ---------------------------------------------------------------------------
-// SoutJob (event-driven HTTP stream job on the shared libVLC instance)
+// SoutJob (native FFmpeg HTTP MPEG-TS stream server)
 
 SoutJob::SoutJob(QObject *parent) : QObject(parent)
 {
@@ -84,50 +82,63 @@ SoutJob::~SoutJob()
     release();
 }
 
-void SoutJob::onEvent(const libvlc_event_t *event, void *opaque)
+QStringList SoutJob::ffmpegStreamArgs(const QString &location, int port, bool transcode)
 {
-    auto *self = static_cast<SoutJob *>(opaque);
-    const quint64 gen = self->m_gen.load(std::memory_order_acquire);
-    const int type = event->type;
-    QMetaObject::invokeMethod(self, [self, gen, type] {
-        if (gen != self->m_gen.load(std::memory_order_acquire) || !self->m_mp)
-            return;
-        if (type == libvlc_MediaPlayerEndReached || type == libvlc_MediaPlayerEncounteredError) {
-            const bool ok = type == libvlc_MediaPlayerEndReached;
-            self->release();
-            emit self->finished(ok, ok ? QString() : tr("Couldn't stream this item."));
-        }
-    }, Qt::QueuedConnection);
+    const QUrl url(location);
+    const QString input = (url.isValid() && url.isLocalFile()) ? url.toLocalFile() : location;
+    QStringList args = {QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                        QStringLiteral("-re"), QStringLiteral("-i"), input};
+    if (transcode) {
+        args << QStringLiteral("-c:v") << QStringLiteral("libx264")
+             << QStringLiteral("-preset") << QStringLiteral("veryfast")
+             << QStringLiteral("-tune") << QStringLiteral("zerolatency")
+             << QStringLiteral("-g") << QStringLiteral("50")
+             << QStringLiteral("-b:v") << QStringLiteral("4000k")
+             << QStringLiteral("-c:a") << QStringLiteral("aac")
+             << QStringLiteral("-b:a") << QStringLiteral("192k")
+             << QStringLiteral("-ac") << QStringLiteral("2")
+             << QStringLiteral("-ar") << QStringLiteral("48000")
+             << QStringLiteral("-sn");
+    } else {
+        args << QStringLiteral("-c") << QStringLiteral("copy") << QStringLiteral("-sn");
+    }
+    args << QStringLiteral("-listen") << QStringLiteral("1")
+         << QStringLiteral("-f") << QStringLiteral("mpegts")
+         << QStringLiteral("http://0.0.0.0:%1/stream").arg(qBound(1, port, 65535));
+    return args;
 }
 
-bool SoutJob::start(libvlc_instance_t *vlc, const QString &location, const QString &sout, const QStringList &options)
+bool SoutJob::start(const QString &location, int port, bool transcode)
 {
     release();
-    if (!vlc)
-        return false;
     const QUrl url(location);
     const bool isUrl = url.isValid() && url.scheme().size() > 1;
     if ((!isUrl || url.isLocalFile()) && !QFileInfo::exists(isUrl ? url.toLocalFile() : location))
-        return false; // VLC would "finish" a missing file without complaint
-    libvlc_media_t *media =
-        isUrl && !url.isLocalFile() ? libvlc_media_new_location(vlc, location.toUtf8().constData())
-                                    : libvlc_media_new_path(vlc, (isUrl ? url.toLocalFile() : location).toUtf8().constData());
-    if (!media)
         return false;
-    libvlc_media_add_option(media, (":sout=" + sout).toUtf8().constData());
-    libvlc_media_add_option(media, ":sout-keep");
-    for (const QString &o : options)
-        libvlc_media_add_option(media, o.toUtf8().constData());
-    m_mp = libvlc_media_player_new_from_media(media);
-    libvlc_media_release(media);
-    if (!m_mp)
+    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty())
         return false;
-    m_gen.fetch_add(1, std::memory_order_acq_rel);
-    libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-    libvlc_event_attach(em, libvlc_MediaPlayerEndReached, onEvent, this);
-    libvlc_event_attach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
+
+    m_stopping = false;
     m_location = location;
-    if (libvlc_media_player_play(m_mp) != 0) {
+    m_port = qBound(1, port, 65535);
+    m_proc = new QProcess(this);
+    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus status) {
+                const bool wasStopping = m_stopping;
+                const bool ok = (status == QProcess::NormalExit && code == 0);
+                release();
+                if (!wasStopping)
+                    emit finished(ok, ok ? QString() : tr("Couldn't stream this item."));
+            });
+    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (m_stopping || !m_proc)
+            return;
+        release();
+        emit finished(false, tr("Couldn't stream this item."));
+    });
+    m_proc->start(ffmpeg, ffmpegStreamArgs(location, m_port, transcode));
+    if (!m_proc->waitForStarted(2000)) {
         release();
         return false;
     }
@@ -136,20 +147,25 @@ bool SoutJob::start(libvlc_instance_t *vlc, const QString &location, const QStri
 
 void SoutJob::stop()
 {
+    m_stopping = true;
     release();
 }
 
 void SoutJob::release()
 {
-    m_gen.fetch_add(1, std::memory_order_acq_rel);
     m_location.clear();
-    if (m_mp) {
-        libvlc_event_manager_t *em = libvlc_media_player_event_manager(m_mp);
-        libvlc_event_detach(em, libvlc_MediaPlayerEndReached, onEvent, this);
-        libvlc_event_detach(em, libvlc_MediaPlayerEncounteredError, onEvent, this);
-        libvlc_media_player_stop(m_mp);
-        libvlc_media_player_release(m_mp);
-        m_mp = nullptr;
+    if (m_proc) {
+        QProcess *p = m_proc;
+        m_proc = nullptr;
+        p->disconnect(this);
+        if (p->state() != QProcess::NotRunning) {
+            p->terminate();
+            if (!p->waitForFinished(1500)) {
+                p->kill();
+                p->waitForFinished(500);
+            }
+        }
+        p->deleteLater();
     }
 }
 
@@ -707,8 +723,8 @@ QStringList StreamOverlay::addresses(int port)
     return out;
 }
 
-StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *window, bool cast)
-    : PanelOverlay(tr("Stream"), {680, 560}, window), m_player(player), m_source(current)
+StreamOverlay::StreamOverlay(Player *, const QString &current, QWidget *window, bool)
+    : PanelOverlay(tr("Stream"), {640, 440}, window), m_source(current)
 {
     auto *src = new QWidget;
     auto *sl = new QHBoxLayout(src);
@@ -720,33 +736,16 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     sl->addWidget(choose);
     body()->addWidget(settingRow(tr("What to stream"), src));
 
-    m_method = new SegmentedControl({tr("This Network"), tr("Chromecast")});
-    m_method->setFixedWidth(330);
-    body()->addWidget(settingRow(tr("Send to"), m_method));
-
-    QVBoxLayout *lay;
-    m_httpBox = box(lay);
     m_port = new QLineEdit("8080");
     m_port->setFixedSize(120, 36);
     m_port->setInputMask("00000");
-    lay->addWidget(settingRow(tr("Port"), m_port));
+    body()->addWidget(settingRow(tr("Port"), m_port));
     m_quality = dropdown();
     m_quality->addItem(tr("H.264 + AAC (plays anywhere)"), true);
     m_quality->addItem(tr("Original (no re-encoding)"), false);
-    lay->addWidget(settingRow(tr("Format"), m_quality));
-    lay->addWidget(caption(tr("Other devices on your network open the address below, in VLC or a browser. "
-                              "A firewall may need the port opened.")));
-    body()->addWidget(m_httpBox);
-
-    m_castBox = box(lay);
-    m_devices = new QListWidget;
-    m_devices->setMinimumHeight(140);
-    m_devices->setStyleSheet(QString("QListWidget { background: %1; border-radius: 8px; padding: 6px; }")
-                                 .arg(theme().pal().input.name()));
-    lay->addWidget(m_devices, 1);
-    lay->addWidget(caption(tr("What's playing moves to the device; the controls here keep working. "
-                              "Chromecasts are found on your network automatically.")));
-    body()->addWidget(m_castBox, 1);
+    body()->addWidget(settingRow(tr("Format"), m_quality));
+    body()->addWidget(caption(tr("Other devices on your network open the address below, in a media player or a browser. "
+                                 "A firewall may need the port opened.")));
 
     m_status = caption(QString());
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -754,8 +753,7 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     body()->addStretch();
     auto *foot = new QHBoxLayout;
     m_copy = button(tr("Copy Address"));
-    auto *copy = m_copy;
-    foot->addWidget(copy);
+    foot->addWidget(m_copy);
     foot->addStretch();
     m_stop = button(tr("Stop Streaming"));
     m_go = button(tr("Start"), true);
@@ -772,16 +770,10 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
                                                 mediaFilter());
         if (self && !f.isEmpty()) {
             m_source = f;
-            m_method->setCurrentIndex(0); // casting is for what's playing
             updateState();
         }
     });
-    connect(m_method, &SegmentedControl::currentChanged, this, [this] {
-        if (m_method->currentIndex() == 1)
-            discover();
-        updateState();
-    });
-    connect(copy, &QPushButton::clicked, this, [this] {
+    connect(m_copy, &QPushButton::clicked, this, [this] {
         const int activePort = httpJob()->isRunning() && httpJob()->port() > 0 ? httpJob()->port() : m_port->text().toInt();
         const QStringList a = addresses(activePort);
         if (!a.isEmpty())
@@ -789,33 +781,14 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     });
     connect(close, &QPushButton::clicked, this, &PanelOverlay::close);
     connect(m_stop, &QPushButton::clicked, this, [this] {
-        if (m_method->currentIndex() == 1)
-            m_player->setRenderer(nullptr);
-        else
-            httpJob()->stop();
+        httpJob()->stop();
         updateState();
     });
-    connect(m_go, &QPushButton::clicked, this, [this] {
-        if (m_method->currentIndex() == 0) {
-            startHttp();
-            return;
-        }
-        const int row = m_devices->currentRow();
-        if (row < 0 || row >= m_items.size()) {
-            m_status->setText(tr("Pick a device first."));
-            return;
-        }
-        m_player->setRenderer(m_items[row]);
-        updateState();
-    });
+    connect(m_go, &QPushButton::clicked, this, &StreamOverlay::startHttp);
     connect(httpJob(), &SoutJob::finished, this, [this](bool ok, const QString &error) {
         updateState();
         m_status->setText(ok ? tr("The stream reached the end.") : error);
     });
-    connect(m_devices, &QListWidget::itemDoubleClicked, m_go, &QPushButton::click);
-    m_method->setCurrentIndex(cast || !m_player->renderer().isEmpty() ? 1 : 0);
-    if (m_method->currentIndex() == 1)
-        discover();
     if (httpJob()->isRunning()) {
         m_source = httpJob()->location();
         if (httpJob()->port() > 0)
@@ -824,77 +797,26 @@ StreamOverlay::StreamOverlay(Player *player, const QString &current, QWidget *wi
     updateState();
 }
 
-namespace {
-void onRendererAdded(const libvlc_event_t *e, void *self)
-{
-    std::shared_ptr<libvlc_renderer_item_t> guard(
-        libvlc_renderer_item_hold(e->u.renderer_discoverer_item_added.item), libvlc_renderer_item_release);
-    QMetaObject::invokeMethod(static_cast<StreamOverlay *>(self), [self, guard] {
-        auto *me = static_cast<StreamOverlay *>(self);
-        libvlc_renderer_item_t *item = libvlc_renderer_item_hold(guard.get());
-        me->onRendererFound(item);
-    }, Qt::QueuedConnection);
-}
-
-void onRendererDeleted(const libvlc_event_t *e, void *self)
-{
-    libvlc_renderer_item_t *raw = e->u.renderer_discoverer_item_deleted.item;
-    QMetaObject::invokeMethod(static_cast<StreamOverlay *>(self), [self, raw] {
-        static_cast<StreamOverlay *>(self)->onRendererLost(raw);
-    }, Qt::QueuedConnection);
-}
-} // namespace
-
-StreamOverlay::~StreamOverlay()
-{
-    if (m_discoverer) {
-        libvlc_event_manager_t *em = libvlc_renderer_discoverer_event_manager(m_discoverer);
-        libvlc_event_detach(em, libvlc_RendererDiscovererItemAdded, onRendererAdded, this);
-        libvlc_event_detach(em, libvlc_RendererDiscovererItemDeleted, onRendererDeleted, this);
-        libvlc_renderer_discoverer_stop(m_discoverer);
-        libvlc_renderer_discoverer_release(m_discoverer);
-    }
-    for (libvlc_renderer_item_t *i : m_items)
-        libvlc_renderer_item_release(i);
-}
+StreamOverlay::~StreamOverlay() = default;
 
 void StreamOverlay::updateState()
 {
-    const bool cast = m_method->currentIndex() == 1;
-    m_httpBox->setVisible(!cast);
-    m_castBox->setVisible(cast);
     m_sourceLabel->setText(m_sourceLabel->fontMetrics().elidedText(
         m_source.isEmpty() ? tr("Nothing — choose a file") : Library::displayName(m_source), Qt::ElideMiddle, 250));
     const bool streaming = httpJob()->isRunning();
-    if (!cast) {
-        m_go->setText(streaming ? tr("Restart") : tr("Start"));
-        m_go->setEnabled(!m_source.isEmpty());
-        m_stop->setVisible(streaming);
-        m_copy->setVisible(streaming);
-        if (streaming) {
-            const int activePort = httpJob()->port() > 0 ? httpJob()->port() : m_port->text().toInt();
-            const QStringList a = addresses(activePort);
-            m_status->setText(a.isEmpty() ? tr("Streaming, but this computer has no network address.")
-                                          : tr("Streaming %1 at:\n%2").arg(Library::displayName(httpJob()->location()),
-                                                                           a.join('\n')));
-        } else {
-            m_status->clear();
-        }
-        return;
-    }
-    const QString device = m_player->renderer();
-    m_copy->hide();
-    m_go->setText(tr("Cast"));
-    m_go->setEnabled(m_player->hasMedia());
-    m_stop->setVisible(!device.isEmpty());
-    if (!device.isEmpty())
-        m_status->setText(tr("Casting to %1.").arg(device));
-    else if (!m_player->hasMedia())
-        m_status->setText(tr("Play something first, then cast it."));
-    else if (m_items.isEmpty())
-        m_status->setText(tr("Looking for Chromecasts on your network…"));
-    else
+    m_go->setText(streaming ? tr("Restart") : tr("Start"));
+    m_go->setEnabled(!m_source.isEmpty());
+    m_stop->setVisible(streaming);
+    m_copy->setVisible(streaming);
+    if (streaming) {
+        const int activePort = httpJob()->port() > 0 ? httpJob()->port() : m_port->text().toInt();
+        const QStringList a = addresses(activePort);
+        m_status->setText(a.isEmpty() ? tr("Streaming, but this computer has no network address.")
+                                      : tr("Streaming %1 at:\n%2").arg(Library::displayName(httpJob()->location()),
+                                                                       a.join('\n')));
+    } else {
         m_status->clear();
+    }
 }
 
 void StreamOverlay::startHttp()
@@ -902,63 +824,15 @@ void StreamOverlay::startHttp()
     if (m_source.isEmpty())
         return;
     const int port = qBound(1, m_port->text().toInt(), 65535);
-    const QString out = QString(":http{mux=ts,dst=:%1/stream}").arg(port);
-    const QString sout = m_quality->currentData().toBool()
-                             ? // Headers at every keyframe, so a device can join mid-stream.
-                             QString("#transcode{vcodec=h264,venc=x264{preset=veryfast,tune=zerolatency,keyint=50,"
-                                     "options={repeat-headers=1}},vb=4000,"
-                                     "acodec=mp4a,ab=192,channels=2,samplerate=48000,scodec=none}" + out)
-                             : QString("#" + out.mid(1));
-    if (!httpJob()->start(m_player->instance(), m_source, sout)) {
+    if (!httpJob()->start(m_source, port, m_quality->currentData().toBool())) {
         m_status->setText(tr("Couldn't start the stream."));
         return;
     }
-    httpJob()->setPort(port);
     updateState();
-}
-
-void StreamOverlay::onRendererFound(libvlc_renderer_item_t *item)
-{
-    m_items << item;
-    m_devices->addItem(QString::fromUtf8(libvlc_renderer_item_name(item)));
-    if (m_devices->currentRow() < 0)
-        m_devices->setCurrentRow(0);
-    updateState();
-}
-
-void StreamOverlay::onRendererLost(libvlc_renderer_item_t *raw)
-{
-    const int row = m_items.indexOf(raw);
-    if (row < 0)
-        return;
-    libvlc_renderer_item_release(m_items.takeAt(row));
-    delete m_devices->takeItem(row);
-    updateState();
-}
-
-void StreamOverlay::discover()
-{
-    if (m_discoverer || !m_player->instance())
-        return;
-    // Discovery reports from VLC's own thread; hand each item over to ours
-    // wrapped in a shared_ptr so closing the overlay mid-flight never leaks it.
-    m_discoverer = libvlc_renderer_discoverer_new(m_player->instance(), "microdns_renderer");
-    if (!m_discoverer) {
-        m_status->setText(tr("Finding Chromecasts needs VLC's mDNS plugin (vlc-plugin-mdns)."));
-        return;
-    }
-    libvlc_event_manager_t *em = libvlc_renderer_discoverer_event_manager(m_discoverer);
-    libvlc_event_attach(em, libvlc_RendererDiscovererItemAdded, onRendererAdded, this);
-    libvlc_event_attach(em, libvlc_RendererDiscovererItemDeleted, onRendererDeleted, this);
-    if (libvlc_renderer_discoverer_start(m_discoverer) != 0)
-        m_status->setText(tr("Finding Chromecasts needs VLC's mDNS plugin (vlc-plugin-mdns)."));
 }
 
 // ---------------------------------------------------------------------------
 // AboutOverlay
-
-namespace {
-} // namespace
 
 AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {560, 470}, window)
 {
@@ -972,16 +846,14 @@ AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {5
     body()->addLayout(head);
 
     auto *text = new QLabel(
-        tr("<p><b>Konos is an overhaul of VLC.</b> Playback, codecs, subtitles, discs and effects come from "
-           "<a href='https://www.videolan.org/vlc/'>libVLC</a> %1, the engine inside VLC, made by VideoLAN and "
-           "the VLC contributors. Konos gives it a new interface.</p>"
-           "<p>The design is by <a href='https://www.youtube.com/@juxtopposed'>Juxtopposed</a>, from the video "
-           "<a href='https://youtu.be/ERFeOgqk324'>I Redesigned VLC After 25 Years</a>.</p>"
-           "<p>Konos is in early development: it changes often and things may break.</p>"
-           "<p>Konos's own code is MIT-licensed. libVLC is LGPL 2.1 or later; Qt 6 is LGPL 3. Konos is independent "
-           "and not affiliated with VideoLAN or Juxtopposed. “VLC” is a trademark of VideoLAN.</p>"
-           "<p><a href='" KONOS_RELEASES_URL "'>Releases and what's new</a></p>")
-            .arg(QString::fromUtf8(libvlc_get_version()).section(' ', 0, 0)));
+        tr("<p><b>Konos Media Player</b> is a modern desktop media player built for Omarchy in C++17 and Qt 6.</p>"
+           "<p><b>Native engine:</b> %1.</p>"
+           "<p>The interface design was inspired by <a href='https://www.youtube.com/@juxtopposed'>Juxtopposed</a>, "
+           "from the video <a href='https://youtu.be/ERFeOgqk324'>I Redesigned VLC After 25 Years</a>.</p>"
+           "<p>Konos's own code is MIT-licensed. FFmpeg, PipeWire, libass, and Qt 6 are licensed under their "
+           "respective open-source licenses.</p>"
+           "<p><a href='%2'>Releases and what's new</a></p>")
+            .arg(Player::engineSummary(), QStringLiteral(KONOS_RELEASES_URL)));
     text->setWordWrap(true);
     text->setTextFormat(Qt::RichText);
     text->setOpenExternalLinks(true);
@@ -1001,9 +873,7 @@ AboutOverlay::AboutOverlay(QWidget *window) : PanelOverlay(tr("About Konos"), {5
 
 PluginsOverlay::PluginsOverlay(QWidget *window) : PanelOverlay(tr("Plugins"), {900, 760}, window)
 {
-    auto *intro = caption(tr("The VLC plugins Konos plays and converts with, as installed on this computer. VLC "
-                             "picks the highest-scoring plugin that can handle a job. Konos can't install VLC "
-                             "add-ons, skins or Lua extensions: libVLC doesn't support them."));
+    auto *intro = caption(tr("Native FFmpeg decoders, demuxers, and audio/video filters available to Konos on this computer."));
     body()->addWidget(intro);
     auto *bar = new QHBoxLayout;
     m_search = new QLineEdit;
@@ -1022,25 +892,23 @@ PluginsOverlay::PluginsOverlay(QWidget *window) : PanelOverlay(tr("Plugins"), {9
 
     m_table = new QTreeWidget;
     m_table->setColumnCount(3);
-    m_table->setHeaderLabels({tr("Name"), tr("Capability"), tr("Score")});
+    m_table->setHeaderLabels({tr("Name"), tr("Capability"), tr("Description")});
     m_table->setRootIsDecorated(false);
     m_table->setUniformRowHeights(true);
     m_table->setSortingEnabled(false);
-    m_table->header()->setStretchLastSection(false);
-    m_table->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_table->header()->setStretchLastSection(true);
+    m_table->header()->setSectionResizeMode(0, QHeaderView::Interactive);
     m_table->header()->setSectionResizeMode(1, QHeaderView::Fixed);
-    m_table->header()->setSectionResizeMode(2, QHeaderView::Fixed);
-    m_table->setColumnWidth(1, 220);
-    m_table->setColumnWidth(2, 80);
+    m_table->setColumnWidth(0, 220);
+    m_table->setColumnWidth(1, 180);
     QSet<QString> capSet;
-    for (const VlcVars::Module &m : VlcVars::modules()) {
+    for (const Player::EngineModule &m : Player::engineModules()) {
         auto *item = new QTreeWidgetItem(m_table);
-        item->setText(0, m.longName.isEmpty() ? m.name : m.longName);
-        item->setText(1, m.capability);
-        item->setData(2, Qt::DisplayRole, m.score); // sorts as a number
-        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
-        item->setToolTip(0, QString("%1 (%2)").arg(m.longName, m.object));
-        capSet.insert(m.capability);
+        item->setText(0, m.name);
+        item->setText(1, m.category);
+        item->setText(2, m.description);
+        item->setToolTip(0, m.description.isEmpty() ? m.name : QString("%1 — %2").arg(m.name, m.description));
+        capSet.insert(m.category);
     }
     QStringList caps = capSet.values();
     caps.sort();

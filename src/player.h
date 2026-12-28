@@ -19,15 +19,11 @@
 #include <functional>
 #include <memory>
 
-struct libvlc_instance_t;
-struct libvlc_media_player_t;
-struct libvlc_media_t;
-struct libvlc_event_t;
-struct libvlc_renderer_item_t;
+class NativeAudioPlayer;
 
-// Wraps a libVLC instance + media player. Video is rendered into memory
-// (vmem callbacks) and painted by VideoWidget, which keeps the UI fully custom
-// on Wayland.
+// Native Konos 2.0 playback coordinator driving FFmpeg 9 + VA-API + PipeWire +
+// libass + libdvdnav/libbluray/libcdio. Decoded frames publish into a lock-free
+// aligned buffer pool rendered directly by VideoWidget's OpenGL shader.
 class Player : public QObject {
     Q_OBJECT
 public:
@@ -39,13 +35,19 @@ public:
         QString name;
     };
 
+    struct EngineModule {
+        QString name;
+        QString category;
+        QString description;
+    };
+
     explicit Player(QObject *parent = nullptr);
     ~Player() override;
 
-    bool isValid() const { return m_mp != nullptr; }
+    bool isValid() const { return true; }
     QString lastError() const { return m_error; }
 
-    // Opens a local path or URL. startMs > 0 starts from that position.
+    // Opens a local path, URL, capture device, or optical disc MRL.
     void open(const QString &location, qint64 startMs = 0, bool startPaused = false);
     void play();
     void pause();
@@ -79,16 +81,14 @@ public:
 
     QList<Track> audioTracks() const;
     QList<Track> subtitleTracks() const;
-    // Subtitle tracks split by where they come from: inside the file, or a
-    // separate subtitle file (found next to it or added).
     struct SubtitleTrack {
         int id;
         QString name;
         bool external;
-        QString file; // external: the subtitle file's local path
+        QString file;
     };
     QList<SubtitleTrack> subtitleTrackList() const;
-    // Where sound goes (speakers, headphones…). Empty id = the system default.
+
     struct AudioDevice {
         QString id, name;
     };
@@ -96,19 +96,18 @@ public:
     QString audioDevice() const;
     void setAudioDevice(const QString &id);
     QList<Track> videoTracks() const;
-    // What libVLC knows about each track of the current media: language and
-    // codec, plus picture or sound details.
+
     struct TrackInfo {
         enum Type { Audio, Video, Subtitle, Other } type = Other;
         int id = -1;
-        QString language; // ISO 639 code as tagged in the file, may be empty
-        QString codec;    // e.g. "H264", "AAC"
+        QString language;
+        QString codec;
         quint32 fourcc = 0;
         QString description;
         int width = 0, height = 0;
         double fps = 0;
         int channels = 0, sampleRate = 0;
-        quint32 bitrate = 0; // bits per second, 0 if unknown
+        quint32 bitrate = 0;
     };
     QList<TrackInfo> trackInfo() const;
     int audioTrack() const;
@@ -118,7 +117,7 @@ public:
     void setSubtitleTrack(int id);
     void setVideoTrack(int id);
     bool addSubtitleFile(const QString &path);
-    bool addAudioFile(const QString &path); // an extra audio track (a dub), selected
+    bool addAudioFile(const QString &path);
 
     qint64 audioDelay() const { return m_audioDelay; }
     void setAudioDelay(qint64 ms);
@@ -129,10 +128,7 @@ public:
     float subtitleDurationFactor() const { return m_subDuration; }
     void setSubtitleDurationFactor(float factor);
 
-    // Subtitle position: pixels up from the bottom of the picture (applies live).
     void setSubtitleMargin(int px);
-    // Native subtitle rendering (plain text, styled libass, and bitmap PGS/VobSub)
-    // keeps VA-API hardware decoding active.
     bool hasSubtitleOverlay() const
     {
         return (m_useNativeVideo && m_nativeOverlaySubTrack >= 0) ||
@@ -146,19 +142,15 @@ public:
     NativeSubtitleRenderer::Overlay renderSubtitleOverlay(qint64 timeMs, QSize targetPx) const;
     static QString subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qint64 delayMs = 0,
                                   float durationFactor = 0.0f);
-    // Audio-only media: native 60 FPS visualizer mode ("spectrum", "mirror",
-    // "wave"); empty for none. Applies live without restarting libVLC.
+
     void setVisualizer(const QString &mode);
     QString visualizer() const { return m_visualizer; }
     bool visualizerActive() const { return m_visualActive; }
-    // True while Konos's native FFmpeg + PipeWire audio engine is driving playback.
+
     bool isUsingNativeAudio() const { return m_useNativeAudio; }
-    // True while Konos's native FFmpeg + VA-API + PipeWire video engine is driving playback.
     bool isUsingNativeVideo() const { return m_useNativeVideo; }
-    // True while Konos's native optical disc engine (Audio CD / DVD / Blu-ray) is driving playback.
     bool isUsingNativeDisc() const { return m_useNativeDisc; }
     bool isHwDecoding() const;
-    // Direct in-process mono PCM tap for the 60 FPS visualizer when native audio/video is active.
     void setPcmTap(PipeWireOut::PcmTap tap);
 
     enum StereoMode {
@@ -178,23 +170,13 @@ public:
     void setRecording(bool on);
     QString recordingPath() const { return m_recordPath; }
 
-    // Reopens the current media at the current position, applying settings that
-    // libVLC only reads when outputs are created.
     void restart();
-    // Recreates the libVLC instance (for instance-wide options such as caching).
     void reinitialize();
 
-    // Casting: play on a renderer (a Chromecast) found by a discoverer on
-    // instance(); nullptr plays here again. The item restarts where it was.
-    libvlc_instance_t *instance() const { return m_vlc; }
-    void setRenderer(libvlc_renderer_item_t *item);
-    QString renderer() const { return m_rendererName; } // empty when playing here
-    // Extra VLC options for one location (capture devices), used whenever it opens.
     void setMediaOptions(const QString &location, const QStringList &options) { m_mediaOptions[location] = options; }
 
     // The latest decoded picture at the decoded size (I420, NV12, 10-bit P010,
-    // or 10-bit I0AL). The display size has the sample aspect ratio applied;
-    // VideoWidget performs YUV→RGB, upscaling, and color grading on the GPU.
+    // or 10-bit I0AL). VideoWidget performs YUV->RGB, upscaling, and color grading on the GPU.
     enum class PixelFormat { I420, NV12, P010, I0AL };
     struct Frame {
         PixelFormat format = PixelFormat::I420;
@@ -202,22 +184,21 @@ public:
         int pitches[3];
         QSize size;
         QSize displaySize;
-        quint64 serial; // changes with every new picture
+        quint64 serial;
         bool bt709;
     };
-    // Calls fn with the most recent frame while it is locked (no-op if none).
     void withFrame(const std::function<void(const Frame &)> &fn) const;
     void setAllow10Bit(bool allow);
-    QSize videoSize() const; // display size
-    QImage snapshot() const; // RGB copy of the current frame at display size
+    QSize videoSize() const;
+    QImage snapshot() const;
 
-    // Discs (DVD menus) and titles/chapters, which any media may have.
+    // Discs (DVD menus) and titles/chapters.
     bool isDisc() const;
     bool inDiscMenu() const { return m_inMenu; }
     enum class Nav { Activate, Up, Down, Left, Right };
     void navigate(Nav nav);
-    bool discMenu();                                   // jumps to the DVD/Blu-ray menu
-    void pointerOnVideo(QPointF framePos, bool click); // DVD menu buttons under the mouse
+    bool discMenu();
+    void pointerOnVideo(QPointF framePos, bool click);
     QList<Track> titles() const;
     int currentTitle() const;
     void setTitle(int index);
@@ -225,15 +206,18 @@ public:
     struct Chapter {
         int id;
         QString name;
-        qint64 start; // ms
+        qint64 start;
     };
-    QList<Chapter> chapterList() const; // without times in the names; empty in a disc menu
+    QList<Chapter> chapterList() const;
     int currentChapter() const;
     void setChapter(int index);
     bool nextChapter();
     bool previousChapter();
 
+    // Native FFmpeg 9 filters & engine module introspection.
     static QList<QPair<QString, QString>> filterModules(bool audio);
+    static QList<EngineModule> engineModules();
+    static QString engineSummary();
 
 signals:
     void frameReady();
@@ -256,49 +240,19 @@ signals:
     void chaptersChanged();
 
 private:
-    void createInstance();
-    void destroyInstance();
-    QStringList instanceArgs() const;
-    void attachEvents();
-    void attachMediaEvents(libvlc_media_t *media);
-    void detachMediaEvents(libvlc_media_t *media);
-    void setVmemMedia(libvlc_media_t *media);
     void setState(State state);
     void setInMenu(bool inMenu);
-    void refreshDisplaySize();
-    void readMeta();
-    void applyDeinterlace();
     void applyEffects(Effects::Group group);
-    void applyEqualizer();
-    void applyAudioEffects(void *target);
-    void applySubtitleStyle(void *target);
-    void applySubtitleFilter(void *target);
-    void applyAll();
-    void restoreSessionState();
-    QString audioChain() const;
-    bool needsSoftwareDecoding() const;
     bool isAudioOnlyMedia(const QString &location) const;
     bool canUseNativeAudio(const QString &location) const;
-    bool canUseNativeVideo(const QString &location) const;
     bool canUseNativeDisc(const QString &location) const;
     void publishFrame(const NativeVideoPlayer::FrameData &fd);
     void clearVideoFrame();
     void discoverNativeExternalSubs(const QString &location);
     bool tryActivateNativeSubtitle(int id);
-    void checkOverlayDecoding();
+    QString makeRecordingPath() const;
 
-    static void handleEvent(const libvlc_event_t *event, void *opaque);
-    static unsigned vmemSetup(void **opaque, char *chroma, unsigned *width, unsigned *height,
-                              unsigned *pitches, unsigned *lines);
-    static void vmemCleanup(void *opaque);
-    static void *vmemLock(void *opaque, void **planes);
-    static void vmemUnlock(void *opaque, void *picture, void *const *planes);
-    static void vmemDisplay(void *opaque, void *picture);
-
-    libvlc_instance_t *m_vlc = nullptr;
-    libvlc_media_player_t *m_mp = nullptr;
-    libvlc_media_t *m_media = nullptr;
-    class NativeAudioPlayer *m_nativeAudio = nullptr;
+    NativeAudioPlayer *m_nativeAudio = nullptr;
     bool m_useNativeAudio = false;
     NativeVideoPlayer *m_nativeVideo = nullptr;
     bool m_useNativeVideo = false;
@@ -319,35 +273,16 @@ private:
     qint64 m_subDelay = 0;
     float m_subSpeed = 1.0f;
     float m_subDuration = 0.0f;
-    QString m_deinterlace = "auto";
+    QString m_deinterlace = QStringLiteral("auto");
     QString m_visualizer;
-    bool m_visualActive = false; // the current item shows m_visualizer
-    bool m_sessionRestored = false;
-    bool m_eqSynced = false;
-    bool m_lastEqEnabled = false;
-    bool m_lastEqTwoPass = false;
-    float m_lastEqPreamp = 0.0f;
-    QVector<float> m_lastEqBands;
+    bool m_visualActive = false;
     int m_nativeSubTrack = -1;
     int m_nativeOverlaySubTrack = -1;
     QString m_nativeSubKey;
-    QStringList m_slaves;
-    libvlc_renderer_item_t *m_renderer = nullptr;
-    QString m_rendererName;
     QHash<QString, QStringList> m_mediaOptions;
     bool m_recording = false;
-    bool m_hwDecode = false;       // the current media decodes on the GPU
-    bool m_forceSoftware = false;  // this item needs overlays, which can't be drawn on GPU frames
     QString m_recordPath;
 
-    // Restored after restart() or deferred paused open (session restore).
-    int m_pendingAudioTrack = -2;
-    int m_pendingSubTrack = -2;
-    int m_pendingTitle = -1;
-    int m_pendingChapter = -1;
-    bool m_deferredPlay = false; // opened paused: start libVLC only when play() is requested
-
-    // Frame buffers (written by the vout thread, read lock-free by the GUI thread)
     struct FrameBuffer {
         uchar *data = nullptr;
         size_t bytes = 0;
@@ -363,39 +298,20 @@ private:
         FrameBuffer &operator=(const FrameBuffer &) = delete;
         bool allocate(size_t n);
     };
-    static constexpr int kFrameSlots = 4;
-    static constexpr int kMaxFrameSlots = 12;
-    enum class SlotState { Free, Locked, Queued };
-    struct FrameSlot {
-        std::shared_ptr<FrameBuffer> buf;
-        SlotState state = SlotState::Free;
-        quint64 unlockSeq = 0;
-    };
-
-    mutable QMutex m_vmemMediaMutex;
-    libvlc_media_t *m_vmemMedia = nullptr; // retained copy read safely by vmemSetup
 
     mutable QMutex m_frameMutex;
-    QVector<FrameSlot> m_slots;
     QVector<std::shared_ptr<FrameBuffer>> m_nativeSlots;
     int m_nativeSlotIdx = 0;
-    int m_lastUnlocked = -1;
-    int m_nextSlot = 0;
-    quint64 m_unlockSeq = 0;
     std::shared_ptr<FrameBuffer> m_frontFrame;
     quint64 m_frontSerial = 0;
     PixelFormat m_pixelFormat = PixelFormat::I420;
-    unsigned m_width = 0, m_height = 0;               // decoded (buffer) size
-    unsigned m_displayWidth = 0, m_displayHeight = 0; // with sample aspect ratio applied
-    quint64 m_serial = 0; // strictly monotonic across Player's lifetime
+    unsigned m_width = 0, m_height = 0;
+    unsigned m_displayWidth = 0, m_displayHeight = 0;
+    quint64 m_serial = 0;
     bool m_inMenu = false;
     std::atomic<bool> m_allow10Bit{true};
     std::atomic<bool> m_framePending{false};
-    std::atomic<int> m_videoEs{-1};     // selected video track, set from libVLC events
-    std::atomic<quint64> m_eventGen{0}; // bumped on open/stop/destroy to drop stale queued events
 
     QTimer m_effectsTimer;
-    QTimer m_restartTimer;
-    QTimer m_overlayCheckTimer;
     QSet<int> m_dirtyGroups;
 };

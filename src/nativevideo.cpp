@@ -19,10 +19,14 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#ifdef KONOS_HAS_AVDEVICE
+#include <libavdevice/avdevice.h>
+#endif
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
@@ -606,8 +610,29 @@ protected:
         postState(NativeVideoPlayer::Opening);
 
         const QUrl url(location);
-        const bool isRemote = locations::isUrl(location) && !url.isLocalFile();
-        const QString openTarget = url.isLocalFile() ? url.toLocalFile() : location;
+        const bool isV4l2 = location.startsWith(QLatin1String("v4l2://"));
+        const bool isPulse = location.startsWith(QLatin1String("pulse://"));
+        const bool isCapture = isV4l2 || isPulse;
+        const bool isRemote = !isCapture && locations::isUrl(location) && !url.isLocalFile();
+        QString openTarget = url.isLocalFile() ? url.toLocalFile() : location;
+        const AVInputFormat *forcedInFmt = nullptr;
+#ifdef KONOS_HAS_AVDEVICE
+        if (isCapture) {
+            static std::once_flag devOnce;
+            std::call_once(devOnce, [] { avdevice_register_all(); });
+            if (isV4l2) {
+                forcedInFmt = av_find_input_format("video4linux2,v4l2");
+                if (!forcedInFmt)
+                    forcedInFmt = av_find_input_format("v4l2");
+                openTarget = location.mid(7);
+            } else {
+                forcedInFmt = av_find_input_format("pulse");
+                openTarget = location.mid(8);
+                if (openTarget.isEmpty())
+                    openTarget = QStringLiteral("default");
+            }
+        }
+#endif
 
         fmt = avformat_alloc_context();
         if (!fmt) {
@@ -635,8 +660,8 @@ protected:
                     av_dict_set(&opts, "http_proxy", proxyUrl.toUtf8().constData(), 0);
             }
         }
-        const QByteArray encoded = isRemote ? openTarget.toUtf8() : QFile::encodeName(openTarget);
-        const int openRc = avformat_open_input(&fmt, encoded.constData(), nullptr, &opts);
+        const QByteArray encoded = (isRemote || isPulse) ? openTarget.toUtf8() : QFile::encodeName(openTarget);
+        const int openRc = avformat_open_input(&fmt, encoded.constData(), forcedInFmt, &opts);
         av_dict_free(&opts);
         if (abort.load(std::memory_order_acquire))
             return;

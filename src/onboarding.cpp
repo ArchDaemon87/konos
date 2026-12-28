@@ -100,9 +100,8 @@ Onboarding::Onboarding(QWidget *window) : QWidget(window)
         l->addStretch();
         l->addWidget(new Logo, 0, Qt::AlignHCenter);
         l->addWidget(heading(tr("Welcome to Konos!")));
-        auto *about = dim(tr("Konos is a media player for videos, music, discs and streams. It's an overhaul of VLC: "
-                             "VLC's engine plays everything, with a new interface on top. It's in early "
-                             "development, so expect changes."));
+        auto *about = dim(tr("Konos is a modern media player for videos, music, discs and streams, powered by a "
+                             "native FFmpeg, PipeWire, and libass engine."));
         about->setAlignment(Qt::AlignCenter);
         l->addWidget(about);
         l->addSpacing(18);

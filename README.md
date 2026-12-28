@@ -2,11 +2,9 @@
 
 ![Konos Media Player](docs/screenshot.png)
 
-A desktop media player for videos, music, discs, and streams, built for Omarchy.
+A modern desktop media player for videos, music, discs, and streams, built for Omarchy.
 
-> **Early development.** Konos is a beta (`0.8.2-beta`) that changes often. Keep that in mind before relying on it.
-
-**Konos is an overhaul of VLC.** Playback, codecs, subtitles, discs, streaming, and audio/video effects come from **libVLC 3**, made by the [VideoLAN](https://www.videolan.org/) project. Konos replaces the interface around it in C++17 and Qt 6 Widgets, inspired by [Juxtopposed](https://www.youtube.com/@juxtopposed)'s [*I Redesigned VLC After 25 Years*](https://youtu.be/ERFeOgqk324). Konos is an independent project, not affiliated with or endorsed by VideoLAN or Juxtopposed.
+**Konos 2.0** runs on its own native C++17 playback engine powered by **FFmpeg 9**, **VA-API**, **PipeWire**, **libass**, **libdvdnav**, **libbluray**, **libcdio**, **SQLite 3**, **TagLib**, and **Qt 6 Widgets**—with zero libVLC dependency. The interface design was inspired by [Juxtopposed](https://www.youtube.com/@juxtopposed)'s [*I Redesigned VLC After 25 Years*](https://youtu.be/ERFeOgqk324). Konos is an independent project, not affiliated with or endorsed by VideoLAN or Juxtopposed.
 
 ## Omarchy integration
 
@@ -56,15 +54,11 @@ Every shortcut can be viewed and customized in-app by pressing `?` (or via the m
 
 ```sh
 sudo pacman -S --needed base-devel cmake pkgconf qt6-base qt6-svg qt6-wayland \
-  ffmpeg libvlc libpulse sqlite taglib hicolor-icon-theme xdg-desktop-portal \
-  vlc-plugins-base vlc-plugin-ffmpeg vlc-plugin-dav1d vlc-plugin-matroska \
-  vlc-plugin-flac vlc-plugin-opus vlc-plugin-vorbis vlc-plugin-ogg \
-  vlc-plugin-pulse vlc-plugin-alsa vlc-plugin-ass vlc-plugin-freetype \
-  vlc-plugin-dvd vlc-plugin-bluray vlc-plugin-cddb \
-  vlc-plugin-smb vlc-plugin-sftp vlc-plugin-chromecast vlc-plugin-mdns
+  ffmpeg pipewire libpulse libass libcdio libcdio-paranoia libdvdnav libdvdread \
+  libbluray sqlite taglib hicolor-icon-theme xdg-desktop-portal
 ```
 
-Optional runtime packages: `libdvdcss`, `vlc-plugin-x264`, `vlc-plugin-zvbi`.
+Optional runtime packages: `libdvdcss` (CSS-encrypted DVDs), `libva-intel-driver` / `intel-media-driver` / `libva-mesa-driver` (VA-API hardware video decoding).
 
 ### Build, test, and local install
 
@@ -82,10 +76,9 @@ Konos is packaged in `omacom/omarchy-pkgs` under `pkgbuilds/konos/`. Releases ar
 
 ## Credits & license
 
-- **Design:** [Juxtopposed](https://www.youtube.com/@juxtopposed) (*I Redesigned VLC After 25 Years*).
-- **Playback engine:** [libVLC](https://www.videolan.org/vlc/) by VideoLAN (LGPL 2.1+).
-- **Toolkit & tagging:** [Qt 6](https://www.qt.io/) (LGPL 3), [TagLib](https://taglib.org/).
+- **Design:** Inspired by [Juxtopposed](https://www.youtube.com/@juxtopposed) (*I Redesigned VLC After 25 Years*).
+- **Native playback stack:** [FFmpeg](https://ffmpeg.org/), [PipeWire](https://pipewire.org/), [libass](https://github.com/libass/libass), [libdvdnav](https://www.videolan.org/developers/libdvdnav.html), [libbluray](https://www.videolan.org/developers/libbluray.html), [libcdio](https://www.gnu.org/software/libcdio/).
+- **Toolkit & storage:** [Qt 6](https://www.qt.io/) (LGPL 3), [SQLite](https://sqlite.org/), [TagLib](https://taglib.org/).
 - **Omarchy integration patterns:** Derived from Omarchy apps (Omacut, Monologue, Folio; MIT).
-- "VLC" and the VLC cone are trademarks of VideoLAN; Konos is an independent project.
 
 Licensed under the [MIT License](LICENSE).

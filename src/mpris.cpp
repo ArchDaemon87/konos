@@ -110,6 +110,11 @@ MprisServer::~MprisServer()
         bus.unregisterService(m_serviceName);
 }
 
+void MprisServer::notifyQueueChanged()
+{
+    publish(kPlayerInterface, {{"CanGoNext", canGoNext()}, {"CanGoPrevious", canGoPrevious()}});
+}
+
 void MprisServer::publish(const char *interface, const QVariantMap &changed)
 {
     if (!m_registered || changed.isEmpty())

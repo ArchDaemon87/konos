@@ -25,8 +25,9 @@ signals:
     void playRequested(const QStringList &items, int index);
     void enqueueRequested(const QStringList &items);
     void folderRequested(const QString &path);
-    void albumRequested(const QString &key); // a favorite album
-    void sectionRequested(Section section); // a row's "›" header
+    void artistRequested(const QString &key); // a favorite artist
+    void albumRequested(const QString &key);  // a favorite album
+    void sectionRequested(Section section);   // a row's "›" header
 
 protected:
     void showEvent(QShowEvent *e) override;
@@ -34,9 +35,9 @@ protected:
 private:
     void reloadOrDefer();
     void showMenu(const QString &path, EntryKind kind, const QPoint &globalPos);
-    void showFavoriteMenu(int index, const QPoint &globalPos);
+    void showFavoriteMenu(const Library::Favorite &fav, const QPoint &globalPos);
 
-    HomeRow *m_favorites, *m_continue, *m_listen, *m_folders;
+    HomeRow *m_favArtists, *m_favAlbums, *m_favVideos, *m_continue, *m_listen, *m_folders;
     QLabel *m_empty;
     QString m_filter;
     QTimer m_reload; // progress changes can move videos in or out of Continue Watching

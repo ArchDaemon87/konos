@@ -7,6 +7,7 @@
 #include <QListView>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QSignalSpy>
@@ -14,6 +15,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "artsources.h"
 #include "audiospectrum.h"
 #include "collation.h"
 #include "database.h"
@@ -24,6 +26,7 @@
 #include "effects.h"
 #include "filedialogs.h"
 #include "filepicker.h"
+#include "homepage.h"
 #include "library.h"
 #include "librarylocation.h"
 #include "libraryview.h"
@@ -272,6 +275,9 @@ private slots:
     void effectsResetFlushAndPersistence();
     void shortcutsKeyTextAndPersistence();
     void queueTabUsesCompactMusicListView();
+    void homeFavoritesOrderArtistsAlbumsVideos();
+    void videosMenuExclusionAndPersistence();
+    void videoFolderBoxArtAndQueryCleanup();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -901,6 +907,8 @@ void KonosTests::videosDropdownDefaultsAndViews()
     QCOMPARE(entries.size(), 2);
     QCOMPARE(entries[0].first, QString("videos"));
     QCOMPARE(entries[1].first, QString("drives"));
+    QCOMPARE(LibraryView::videoLabel("videos"), QString("Local Library"));
+    QCOMPARE(LibraryView::videoLabel("drives"), QString("Mounted Drives"));
 
     QVERIFY(prefs().flag("music/spinningRecord"));
     QCOMPARE(prefs().string("audio/visualizerMode"), QString("spectrum"));
@@ -1929,6 +1937,180 @@ void KonosTests::queueTabUsesCompactMusicListView()
     QCOMPARE(list->viewMode(), QListView::ListMode);
     QVERIFY(list->model() != nullptr);
     QCOMPARE(list->model()->rowCount(), 2);
+}
+
+void KonosTests::homeFavoritesOrderArtistsAlbumsVideos()
+{
+    QTemporaryDir dir;
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_CONFIG_HOME", dir.path().toUtf8());
+    qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+        library().flush();
+        database().close();
+        if (oldConfig.isNull())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", oldConfig);
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    database().close();
+    library().reloadFromStorage();
+
+    library().addFavorite({QStringLiteral("video"), dir.path() + QStringLiteral("/clip.mkv"), QStringLiteral("clip.mkv"),
+                           QStringLiteral("Videos"), {}});
+    library().addFavorite({QStringLiteral("album"), QStringLiteral("Blood Fire Death\nBathory"),
+                           QStringLiteral("Blood Fire Death"), QStringLiteral("Bathory"), {}});
+    library().addFavorite({QStringLiteral("artist"), QStringLiteral("Bathory"), QStringLiteral("Bathory"), {}, {}});
+
+    QVERIFY(library().isFavorite(QStringLiteral("artist"), QStringLiteral("Bathory")));
+    QVERIFY(library().isFavorite(QStringLiteral("album"), QStringLiteral("Blood Fire Death\nBathory")));
+    QVERIFY(library().isFavorite(QStringLiteral("video"), dir.path() + QStringLiteral("/clip.mkv")));
+
+    library().flush();
+    database().close();
+    library().reloadFromStorage();
+    QVERIFY(library().isFavorite(QStringLiteral("artist"), QStringLiteral("Bathory")));
+
+    HomePage home;
+    home.resize(1200, 800);
+    home.show();
+    home.reload();
+    QApplication::processEvents();
+
+    QPushButton *artistsHdr = nullptr;
+    QPushButton *albumsHdr = nullptr;
+    QPushButton *videosHdr = nullptr;
+    for (QPushButton *b : home.findChildren<QPushButton *>()) {
+        if (b->text() == QLatin1String("Favorite Artists"))
+            artistsHdr = b;
+        else if (b->text() == QLatin1String("Favorite Albums"))
+            albumsHdr = b;
+        else if (b->text() == QLatin1String("Favorite Videos"))
+            videosHdr = b;
+    }
+    QVERIFY(artistsHdr != nullptr && artistsHdr->isVisible());
+    QVERIFY(albumsHdr != nullptr && albumsHdr->isVisible());
+    QVERIFY(videosHdr != nullptr && videosHdr->isVisible());
+
+    const int yArtists = artistsHdr->mapTo(&home, QPoint(0, 0)).y();
+    const int yAlbums = albumsHdr->mapTo(&home, QPoint(0, 0)).y();
+    const int yVideos = videosHdr->mapTo(&home, QPoint(0, 0)).y();
+    QVERIFY(yArtists < yAlbums);
+    QVERIFY(yAlbums < yVideos);
+}
+
+void KonosTests::videosMenuExclusionAndPersistence()
+{
+    QTemporaryDir dir;
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_CONFIG_HOME", dir.path().toUtf8());
+    qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+        library().flush();
+        database().close();
+        if (oldConfig.isNull())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", oldConfig);
+        if (oldData.isNull())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", oldData);
+    });
+
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    database().close();
+    library().reloadFromStorage();
+
+    const QString vidRoot = dir.path() + QStringLiteral("/Videos");
+    const QString subDir = vidRoot + QStringLiteral("/Paranoid");
+    QVERIFY(QDir().mkpath(subDir));
+    const QString keepVid = vidRoot + QStringLiteral("/keep.mkv");
+    const QString hideVid = vidRoot + QStringLiteral("/hide.mkv");
+    QVERIFY(writeBytes(keepVid, "dummy"));
+    QVERIFY(writeBytes(hideVid, "dummy"));
+
+    QCOMPARE(library().listFolder(vidRoot, 0).size(), 3);
+
+    library().excludeVideoPaths({subDir, hideVid});
+    QCOMPARE(library().excludedVideoCount(), 2);
+    QVERIFY(library().isVideoExcluded(subDir));
+    QVERIFY(library().isVideoExcluded(hideVid));
+    QVERIFY(QFileInfo::exists(subDir));
+    QVERIFY(QFileInfo::exists(hideVid));
+
+    const QList<LibraryEntry> filtered = library().listFolder(vidRoot, 0);
+    QCOMPARE(filtered.size(), 1);
+    QCOMPARE(filtered.first().path, keepVid);
+
+    library().flush();
+    database().close();
+    library().reloadFromStorage();
+    QCOMPARE(library().excludedVideoCount(), 2);
+    QCOMPARE(library().listFolder(vidRoot, 0).size(), 1);
+
+    library().clearExcludedVideos();
+    QCOMPARE(library().excludedVideoCount(), 0);
+    QCOMPARE(library().listFolder(vidRoot, 0).size(), 3);
+}
+
+void KonosTests::videoFolderBoxArtAndQueryCleanup()
+{
+    QCOMPARE(ArtSources::cleanVideoQuery(QStringLiteral("Breaking.Bad.S01.1080p.BluRay")),
+             QStringLiteral("Breaking Bad"));
+    QCOMPARE(ArtSources::cleanVideoQuery(QStringLiteral("The Matrix (1999) [4K HDR]")),
+             QStringLiteral("The Matrix"));
+    QCOMPARE(ArtSources::cleanVideoQuery(QStringLiteral("Cowboy_Bebop_Complete")),
+             QStringLiteral("Cowboy Bebop"));
+    QVERIFY(ArtSources::videoSources().contains(ArtSources::ITunes));
+    QVERIFY(ArtSources::videoSources().contains(ArtSources::TvMaze));
+
+    QTemporaryDir dir;
+    const QByteArray oldCache = qgetenv("XDG_CACHE_HOME");
+    qputenv("XDG_CACHE_HOME", dir.path().toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+        if (oldCache.isNull())
+            qunsetenv("XDG_CACHE_HOME");
+        else
+            qputenv("XDG_CACHE_HOME", oldCache);
+    });
+
+    const QString folder = dir.path() + QStringLiteral("/The Matrix");
+    QVERIFY(QDir().mkpath(folder));
+    QVERIFY(!Thumbnailer::hasCustomFolderArt(folder));
+
+    QImage sample(64, 96, QImage::Format_RGB32);
+    sample.fill(QColor(0x20, 0x60, 0xa0));
+    QByteArray pngBytes;
+    QBuffer buf(&pngBytes);
+    buf.open(QIODevice::WriteOnly);
+    QVERIFY(sample.save(&buf, "PNG"));
+
+    bool doneCalled = false;
+    QString saveErr;
+    Thumbnailer::instance().setFolderArt(folder, pngBytes, true, [&](const QString &err) {
+        doneCalled = true;
+        saveErr = err;
+    });
+    QTRY_VERIFY(doneCalled);
+    QCOMPARE(saveErr, QString());
+    QVERIFY(Thumbnailer::hasCustomFolderArt(folder));
+    QVERIFY(QFile::exists(folder + QStringLiteral("/poster.jpg")));
+
+    Thumbnailer::instance().clearFolderArt(folder);
+    QVERIFY(!Thumbnailer::hasCustomFolderArt(folder));
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

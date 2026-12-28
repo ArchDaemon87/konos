@@ -25,11 +25,13 @@ inline const QString AudioDb = QStringLiteral("audiodb");
 inline const QString MusicBrainz = QStringLiteral("musicbrainz");
 inline const QString Fanart = QStringLiteral("fanart");
 inline const QString Discogs = QStringLiteral("discogs");
+inline const QString TvMaze = QStringLiteral("tvmaze");
 
 QString label(const QString &source); // "Deezer", "Fanart.tv", …
 bool enabled(const QString &source);  // keyless: always; keyed: switched on and a key entered
 QStringList artistSources();          // enabled sources with artist pictures, in search order
 QStringList albumSources();           // enabled sources with album covers, in search order
+QStringList videoSources();           // enabled sources with movie/TV box art, in search order
 
 // One picture found by a search.
 struct Result {
@@ -47,6 +49,10 @@ void searchArtists(QObject *context, const QString &source, const QString &query
 // query: what's typed in the search box.
 void searchAlbums(QObject *context, const QString &source, const QString &query, const QString &album,
                   const QString &artist, Done done);
+// Movie and TV show box art / posters for video folders.
+void searchVideos(QObject *context, const QString &source, const QString &query, Done done);
+// Strips release tags, brackets, and separators from a folder name for cleaner searches.
+QString cleanVideoQuery(const QString &folderName);
 
 // The automatic artist lookup's fallback: the large picture URL of an artist
 // with exactly this name on one of the sources after Deezer, or empty.

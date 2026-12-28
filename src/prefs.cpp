@@ -44,6 +44,7 @@ static const QHash<QString, QVariant> &defaults()
         {"art/discogsToken", ""},
         {"art/artistSource", ""},     // Choose Artist Image: "" all sources, or one source id
         {"art/albumSource", ""},      // Download Album Art: the same
+        {"art/videoSource", ""},      // Choose Box Art: the same
         {"controls/seekStep", 10},
         {"controls/volumeStep", 5},
         {"controls/wheel", 0},

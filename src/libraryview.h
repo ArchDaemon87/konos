@@ -160,7 +160,7 @@ private:
     int viewMode() const;
     QList<Column> detailColumns() const;
     void addPinAction(class QMenu &menu, const QModelIndex &index);
-    void addFavoriteAction(class QMenu &menu, const QModelIndex &index, bool isAlbum);
+    void addFavoriteAction(class QMenu &menu, const QModelIndex &index, const QString &favKind);
     Library::Pin pinFor(const QModelIndex &index) const;
     Library::Pin pinForHere() const;
     void reloadNetwork(int &order, QString &empty);
@@ -188,6 +188,9 @@ private:
                                   bool isAlbum = false);
     void removeFromLibrary(const QStringList &files, const QString &label = {});
     void deletePermanently(const QStringList &files, const QString &label, bool isArtist = false, bool isAlbum = false);
+    void removeVideoFoldersFromLibrary(const QStringList &folders, const QString &label = {});
+    void removeVideosFromLibrary(const QStringList &paths, const QString &label = {});
+    void deleteVideosPermanently(const QStringList &files, const QString &label = {});
     void openAlbumPanel(const QString &albumPath);
     void closeAlbumPanel(bool forget = true);
     int gridColumns() const;
@@ -209,6 +212,7 @@ private:
     QString m_nowPlaying;
     QList<QStandardItem *> m_nowPlayingItems;
     QHash<QString, QList<QStandardItem *>> m_itemsByPath;
+    QHash<QString, QList<QStandardItem *>> m_itemsByThumb;
     bool m_dirtyReload = false;
     bool m_gridUpdatePending = false;
 

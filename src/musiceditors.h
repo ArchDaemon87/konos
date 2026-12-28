@@ -117,3 +117,27 @@ private:
     int m_generation = 0;
     bool m_busy = false;
 };
+
+// Videos → folder → right-click → "Choose Box Art…": pick movie or TV show box
+// art found automatically via ArtSources (iTunes, TVMaze), from a link, or from
+// a local picture file.
+class FolderArtOverlay : public PanelOverlay {
+    Q_OBJECT
+public:
+    FolderArtOverlay(const QString &folderPath, QWidget *window);
+
+private:
+    void search();
+    void apply(const QString &urlOrFile);
+
+    QString m_folderPath;
+    QString m_folderName;
+    Dropdown *m_source;
+    QLineEdit *m_query, *m_link;
+    QListWidget *m_results;
+    QCheckBox *m_folderCopy;
+    QLabel *m_status;
+    QPushButton *m_use;
+    int m_generation = 0;
+    bool m_busy = false;
+};

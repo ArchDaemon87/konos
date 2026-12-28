@@ -206,6 +206,8 @@ Waveform::Waveform()
     if (QCoreApplication::instance()) {
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
             m_cancel.store(true, std::memory_order_relaxed);
+            if (m_jobCancel)
+                m_jobCancel->store(true, std::memory_order_relaxed);
             m_queue.clear();
         });
     }
@@ -237,11 +239,16 @@ QVector<float> Waveform::peaks(const QString &path)
         }
     }
     if (m_current != path) {
-        // LIFO priority: active track always decodes ahead of skipped items.
+        // LIFO priority: cancel any in-flight decode of a skipped track so the
+        // active track gets immediate disk/CPU priority.
+        if (m_running && m_jobCancel) {
+            m_jobCancel->store(true, std::memory_order_relaxed);
+            m_running = false;
+            m_current.clear();
+        }
         m_queue.removeAll(path);
         m_queue.prepend(path);
-        if (!m_running)
-            start();
+        start();
     }
     return {};
 }
@@ -326,29 +333,30 @@ QVector<float> Waveform::decodeBuckets(const QString &path, const std::atomic<bo
         buckets.reserve(qsizetype(est));
     }
 
-    unsigned inBucket = 0;
+    double inBucket = 0.0;
     float current = 0.0f;
     auto consumeFrame = [&] {
         const int rawRate = frame->sample_rate > 0 ? frame->sample_rate : ctx->sample_rate;
         const int rate = rawRate >= 100 ? rawRate : 48000;
         const int channels = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : ctx->ch_layout.nb_channels;
-        const unsigned per = unsigned(qMax(1, rate / 100)); // 10 ms bucket
+        const double per = std::max(1.0, double(rate) / 100.0); // exact 10 ms bucket (avoids drift on 22050/11025 Hz)
         int pos = 0;
         while (pos < frame->nb_samples) {
             if (inBucket >= per) {
                 buckets.append(current);
                 current = 0.0f;
-                inBucket = 0;
+                inBucket -= per;
             }
-            const int take = qMin(frame->nb_samples - pos, int(per - inBucket));
+            const int need = std::max(1, int(std::ceil(per - inBucket)));
+            const int take = qMin(frame->nb_samples - pos, need);
             current = qMax(current, slicePeak(frame, pos, pos + take, channels));
             pos += take;
-            inBucket += unsigned(take);
+            inBucket += double(take);
         }
         if (inBucket >= per) {
             buckets.append(current);
             current = 0.0f;
-            inBucket = 0;
+            inBucket -= per;
         }
     };
 
@@ -383,56 +391,71 @@ void Waveform::start()
     m_running = true;
     m_current = m_queue.dequeue();
     const QString path = m_current;
-    QThreadPool::globalInstance()->start([this, path] {
-        QVector<float> buckets = decodeBuckets(path, &m_cancel);
-        if (m_cancel.load(std::memory_order_relaxed))
+    const QString binFile = cacheFile(path);
+    const QString hiFile = cacheFile(path, ".hi");
+    const quint64 jobGen = ++m_jobGen;
+    auto jobCancel = std::make_shared<std::atomic<bool>>(false);
+    m_jobCancel = jobCancel;
+    QThreadPool::globalInstance()->start([this, path, binFile, hiFile, jobGen, jobCancel] {
+        const QVector<float> b = decodeBuckets(path, jobCancel.get());
+        if (m_cancel.load(std::memory_order_relaxed) || jobCancel->load(std::memory_order_relaxed))
             return;
-        QMetaObject::invokeMethod(this, [this, path, buckets] { finish(path, buckets); }, Qt::QueuedConnection);
+        QVector<float> out;
+        QVector<float> detailOut;
+        if (b.size() >= 10) {
+            out.fill(0.0f, kBins);
+            for (int i = 0; i < kBins; ++i) {
+                const qsizetype from = qsizetype(double(i) * b.size() / kBins);
+                const qsizetype to = qMax(from + 1, qsizetype(double(i + 1) * b.size() / kBins));
+                for (qsizetype j = from; j < to && j < b.size(); ++j)
+                    out[i] = qMax(out[i], b[j]);
+            }
+            QVector<float> nth = out;
+            const qsizetype p98 = qsizetype(kBins * 0.98);
+            std::nth_element(nth.begin(), nth.begin() + p98, nth.end());
+            const float top = qMax(0.02f, nth[p98]);
+            QByteArray data(kBins, 0);
+            for (int i = 0; i < kBins; ++i) {
+                out[i] = std::pow(qMin(1.0f, out[i] / top), 0.75f);
+                data[i] = char(quint8(std::lround(out[i] * 255)));
+            }
+            DataFile::write(binFile, data);
+
+            const qsizetype per = qsizetype(100 / kDetailRate);
+            QByteArray hi(int((b.size() + per - 1) / per), 0);
+            detailOut.resize(hi.size());
+            for (int i = 0; i < hi.size(); ++i) {
+                float v = 0.0f;
+                for (qsizetype j = qsizetype(i) * per; j < qsizetype(i + 1) * per && j < b.size(); ++j)
+                    v = qMax(v, b[j]);
+                const quint8 q = quint8(std::lround(std::pow(qMin(1.0f, v / top), 0.75f) * 255));
+                hi[i] = char(q);
+                detailOut[i] = q / 255.0f;
+            }
+            DataFile::write(hiFile, hi);
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, path, jobGen, out = std::move(out), detailOut = std::move(detailOut)]() mutable {
+                if (jobGen != m_jobGen)
+                    return;
+                finish(path, std::move(out), std::move(detailOut));
+            },
+            Qt::QueuedConnection);
     });
 }
 
-void Waveform::finish(const QString &path, const QVector<float> &b)
+void Waveform::finish(const QString &path, QVector<float> peaksOut, QVector<float> detailOut)
 {
     m_running = false;
     m_current.clear();
 
-    if (b.size() < 10) {
+    if (peaksOut.size() != kBins) {
         failed().insert(path);
     } else {
-        QVector<float> out(kBins, 0.0f);
-        for (int i = 0; i < kBins; ++i) {
-            const qsizetype from = qsizetype(double(i) * b.size() / kBins);
-            const qsizetype to = qMax(from + 1, qsizetype(double(i + 1) * b.size() / kBins));
-            for (qsizetype j = from; j < to && j < b.size(); ++j)
-                out[i] = qMax(out[i], b[j]);
-        }
-        // Scale to the loud parts (ignoring a few spikes) and lift quiet ones a
-        // little so soft passages still show.
-        QVector<float> sorted = out;
-        std::sort(sorted.begin(), sorted.end());
-        const float top = qMax(0.02f, sorted[int(kBins * 0.98)]);
-        QByteArray data(kBins, 0);
-        for (int i = 0; i < kBins; ++i) {
-            out[i] = std::pow(qMin(1.0f, out[i] / top), 0.75f);
-            data[i] = char(quint8(std::lround(out[i] * 255)));
-        }
-        DataFile::write(cacheFile(path), data);
-        // Detailed outline: 10 ms buckets folded to kDetailRate per second, same scaling.
-        const qsizetype per = qsizetype(100 / kDetailRate);
-        QByteArray hi(int((b.size() + per - 1) / per), 0);
-        QVector<float> detailOut(hi.size());
-        for (int i = 0; i < hi.size(); ++i) {
-            float v = 0;
-            for (qsizetype j = qsizetype(i) * per; j < qsizetype(i + 1) * per && j < b.size(); ++j)
-                v = qMax(v, b[j]);
-            const quint8 q = quint8(std::lround(std::pow(qMin(1.0f, v / top), 0.75f) * 255));
-            hi[i] = char(q);
-            detailOut[i] = q / 255.0f;
-        }
-        DataFile::write(cacheFile(path, ".hi"), hi);
         m_detailPath = path;
         m_detail = std::move(detailOut);
-        m_memory.insert(path, new QVector<float>(out));
+        m_memory.insert(path, new QVector<float>(std::move(peaksOut)));
         emit ready(path);
     }
     start();

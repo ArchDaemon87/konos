@@ -670,6 +670,7 @@ SettingsOverlay *MainWindow::settings()
             playItems({url}, 0);
         });
         connect(m_settings, &SettingsOverlay::recordToggled, this, &MainWindow::toggleRecording);
+        connect(m_settings, &SettingsOverlay::rescanLibraryRequested, this, &MainWindow::rescanLibrary);
         connect(m_settings, &SettingsOverlay::pluginsRequested, this, [this] {
             m_settings->dismiss();
             (new PluginsOverlay(this))->open();

@@ -1,4 +1,5 @@
 #include "homepage.h"
+#include "artistimages.h"
 #include "musicindex.h"
 #include "library.h"
 #include "prefs.h"
@@ -33,7 +34,8 @@ qreal cardScale()
 class HomeCard : public QWidget {
 public:
     QString path, title, subtitle;
-    QString art; // what to draw, when it isn't the file at path (an album cover)
+    QString art;          // what to draw, when it isn't the file at path (an album cover or artist image)
+    QString fallbackIcon; // optional placeholder icon name when art is unavailable
     bool playBadge = true; // the circle on hover: this one plays when you click
     EntryKind kind = EntryKind::Video;
     std::function<void()> activated;
@@ -85,8 +87,11 @@ protected:
         } else if (kind != EntryKind::Video) {
             const int s = kind == EntryKind::Audio ? int(thumb.height() * 0.55) : 34;
             const QColor ic = kind == EntryKind::Audio ? theme().accent() : c.textDim;
+            const QString icon = !fallbackIcon.isEmpty() ? fallbackIcon
+                                                         : (kind == EntryKind::Audio ? QStringLiteral("note")
+                                                                                     : QStringLiteral("folder"));
             p.drawPixmap(QPointF(thumb.center().x() - s / 2.0, thumb.center().y() - s / 2.0),
-                         theme().pixmap(kind == EntryKind::Audio ? "note" : "folder", ic, s, dpr));
+                         theme().pixmap(icon, ic, s, dpr));
         }
         if (hover) {
             p.fillRect(thumb, QColor(255, 255, 255, 16));
@@ -236,14 +241,18 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     auto *v = new QVBoxLayout(content);
     v->setContentsMargins(0, 6, 20, 24);
     v->setSpacing(36);
-    m_favorites = new HomeRow(tr("Favorites"), content, false); // nowhere to go: remove one with a right-click
+    m_favArtists = new HomeRow(tr("Favorite Artists"), content, false);
+    m_favAlbums = new HomeRow(tr("Favorite Albums"), content, false);
+    m_favVideos = new HomeRow(tr("Favorite Videos"), content, false);
     m_continue = new HomeRow(tr("Continue Watching"), content);
     m_listen = new HomeRow(tr("Listen Again"), content);
     m_folders = new HomeRow(tr("Frequently Visited Folders"), content);
     m_continue->headerClicked = [this] { emit sectionRequested(Section::Recent); };
     m_listen->headerClicked = [this] { emit sectionRequested(Section::Music); };
     m_folders->headerClicked = [this] { emit sectionRequested(Section::Videos); };
-    v->addWidget(m_favorites);
+    v->addWidget(m_favArtists);
+    v->addWidget(m_favAlbums);
+    v->addWidget(m_favVideos);
     v->addWidget(m_continue);
     v->addWidget(m_listen);
     v->addWidget(m_folders);
@@ -258,12 +267,33 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     connect(&Thumbnailer::instance(), &Thumbnailer::ready, this, [this](const QString &path) {
         if (!isVisible())
             return;
-        for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders}) {
+        for (HomeRow *row : {m_favArtists, m_favAlbums, m_favVideos, m_continue, m_listen, m_folders}) {
             for (HomeCard *c : std::as_const(row->cards)) {
                 if ((c->art.isEmpty() ? c->path : c->art) == path)
                     c->update();
             }
         }
+    });
+    connect(&ArtistImages::instance(), &ArtistImages::ready, this, [this](const QString &name, const QString &file) {
+        if (prefs().get("music/artistArt").toString() != QLatin1String("artist"))
+            return;
+        if (!isVisible()) {
+            m_dirty = true;
+            return;
+        }
+        bool updated = false;
+        for (HomeCard *c : std::as_const(m_favArtists->cards)) {
+            if (c->path == name) {
+                if (file.isEmpty()) {
+                    reloadOrDefer();
+                    return;
+                }
+                c->art = file;
+                c->update();
+                updated = true;
+            }
+        }
+        Q_UNUSED(updated);
     });
     m_reload.setSingleShot(true);
     m_reload.setInterval(1500);
@@ -283,7 +313,7 @@ HomePage::HomePage(QWidget *parent) : QScrollArea(parent)
     });
     connect(&theme(), &Theme::changed, this, [this] { widget()->update(); });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
-        if (key == "ui/thumbSize")
+        if (key == "ui/thumbSize" || key == "music/artistArt" || key == "music/artistMode")
             reloadOrDefer();
     });
 }
@@ -318,28 +348,68 @@ QStringList HomePage::continueWatching() const
 void HomePage::reload()
 {
     m_dirty = false;
-    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders})
+    for (HomeRow *row : {m_favArtists, m_favAlbums, m_favVideos, m_continue, m_listen, m_folders})
         row->clear();
 
-    // Favorites: the albums and videos starred from the right-click menu, in
-    // the order they were starred.
+    // Favorites: artists, then albums, then videos, each in the order starred.
     const QList<Library::Favorite> favorites = library().favorites();
-    for (int i = 0; i < favorites.size(); ++i) {
-        const Library::Favorite &f = favorites.at(i);
-        HomeCard *card = m_favorites->add();
-        card->title = f.name;
-        card->subtitle = f.detail;
-        card->path = f.target;
-        card->art = f.art;
-        if (f.kind == "album") {
+    const bool useArtistPics = prefs().get("music/artistArt").toString() == QLatin1String("artist");
+    const MusicIndex::Field artistField =
+        prefs().get("music/artistMode").toString() == QLatin1String("artist") ? MusicIndex::Artist
+                                                                              : MusicIndex::AlbumArtist;
+    bool loadedMusic = false;
+    for (const Library::Favorite &f : favorites) {
+        if (f.kind == QLatin1String("artist")) {
+            if (!loadedMusic) {
+                musicIndex().ensureLoaded();
+                loadedMusic = true;
+            }
+            HomeCard *card = m_favArtists->add();
+            card->kind = EntryKind::Audio; // square tile
+            card->fallbackIcon = QStringLiteral("artist");
+            card->playBadge = false; // clicking opens the artist
+            card->title = f.name;
+            card->subtitle = f.detail;
+            card->path = f.target;
+            QString art = f.art;
+            if (useArtistPics) {
+                QStringList sample;
+                const QList<MusicIndex::Track> tracks = musicIndex().tracksIn(artistField, f.target);
+                for (int i = 0; i < qMin<qsizetype>(tracks.size(), 6); ++i)
+                    sample << tracks.at(i).path;
+                const QString pic = ArtistImages::instance().image(f.target, sample);
+                if (!pic.isEmpty())
+                    art = pic;
+                else if (art.isEmpty() && !tracks.isEmpty())
+                    art = tracks.first().path;
+            } else {
+                const QString trackCover = musicIndex().firstTrackPathIn(artistField, f.target);
+                if (!trackCover.isEmpty())
+                    art = trackCover;
+            }
+            card->art = art;
+            card->activated = [this, key = f.target] { emit artistRequested(key); };
+            card->menuRequested = [this, f](const QPoint &pos) { showFavoriteMenu(f, pos); };
+        } else if (f.kind == QLatin1String("album")) {
+            HomeCard *card = m_favAlbums->add();
             card->kind = EntryKind::Audio; // square, sleeve-shaped
             card->playBadge = false;       // clicking opens the album
+            card->title = f.name;
+            card->subtitle = f.detail;
+            card->path = f.target;
+            card->art = f.art;
             card->activated = [this, key = f.target] { emit albumRequested(key); };
+            card->menuRequested = [this, f](const QPoint &pos) { showFavoriteMenu(f, pos); };
         } else {
+            HomeCard *card = m_favVideos->add();
             card->kind = EntryKind::Video;
+            card->title = f.name;
+            card->subtitle = f.detail;
+            card->path = f.target;
+            card->art = f.art;
             card->activated = [this, loc = f.target] { emit playRequested({loc}, 0); };
+            card->menuRequested = [this, f](const QPoint &pos) { showFavoriteMenu(f, pos); };
         }
-        card->menuRequested = [this, i](const QPoint &pos) { showFavoriteMenu(i, pos); };
     }
 
     const QStringList videos = continueWatching();
@@ -395,7 +465,7 @@ void HomePage::setFilter(const QString &text)
 {
     m_filter = text.trimmed();
     int shown = 0;
-    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders}) {
+    for (HomeRow *row : {m_favArtists, m_favAlbums, m_favVideos, m_continue, m_listen, m_folders}) {
         row->filter = m_filter;
         shown += row->relayout(m_filter);
     }
@@ -410,25 +480,71 @@ void HomePage::setFilter(const QString &text)
 int HomePage::itemCount() const
 {
     int n = 0;
-    for (HomeRow *row : {m_favorites, m_continue, m_listen, m_folders})
+    for (HomeRow *row : {m_favArtists, m_favAlbums, m_favVideos, m_continue, m_listen, m_folders})
         n += row->count();
     return n;
 }
 
-void HomePage::showFavoriteMenu(int index, const QPoint &globalPos)
+void HomePage::showFavoriteMenu(const Library::Favorite &fav, const QPoint &globalPos)
 {
-    const QList<Library::Favorite> favorites = library().favorites();
-    if (index < 0 || index >= favorites.size())
-        return;
-    const Library::Favorite fav = favorites.at(index);
     const QColor accent = theme().accent();
     QMenu menu(this);
-    if (fav.kind == "album")
+    if (fav.kind == QLatin1String("artist")) {
+        auto artistTracks = [key = fav.target]() {
+            musicIndex().ensureLoaded();
+            const MusicIndex::Field field =
+                prefs().get("music/artistMode").toString() == QLatin1String("artist") ? MusicIndex::Artist
+                                                                                      : MusicIndex::AlbumArtist;
+            QList<MusicIndex::Track> tracks = musicIndex().tracksIn(field, key);
+            if (tracks.isEmpty())
+                tracks = musicIndex().tracksIn(field == MusicIndex::Artist ? MusicIndex::AlbumArtist : MusicIndex::Artist,
+                                               key);
+            QStringList items;
+            items.reserve(tracks.size());
+            for (const MusicIndex::Track &t : tracks)
+                items << t.path;
+            return items;
+        };
+        menu.addAction(theme().icon("artist", accent), tr("Open artist"), this,
+                       [this, key = fav.target] { emit artistRequested(key); });
+        menu.addAction(theme().icon("play", accent), tr("Play artist"), this, [this, artistTracks] {
+            const QStringList items = artistTracks();
+            if (!items.isEmpty())
+                emit playRequested(items, 0);
+        });
+        menu.addAction(theme().icon("plus", accent), tr("Add to queue"), this, [this, artistTracks] {
+            const QStringList items = artistTracks();
+            if (!items.isEmpty())
+                emit enqueueRequested(items);
+        });
+    } else if (fav.kind == QLatin1String("album")) {
+        auto albumTracks = [key = fav.target]() {
+            musicIndex().ensureLoaded();
+            const QList<MusicIndex::Track> tracks = musicIndex().tracksIn(MusicIndex::Album, key);
+            QStringList items;
+            items.reserve(tracks.size());
+            for (const MusicIndex::Track &t : tracks)
+                items << t.path;
+            return items;
+        };
         menu.addAction(theme().icon("album", accent), tr("Open album"), this,
                        [this, key = fav.target] { emit albumRequested(key); });
-    else
+        menu.addAction(theme().icon("play", accent), tr("Play album"), this, [this, albumTracks] {
+            const QStringList items = albumTracks();
+            if (!items.isEmpty())
+                emit playRequested(items, 0);
+        });
+        menu.addAction(theme().icon("plus", accent), tr("Add to queue"), this, [this, albumTracks] {
+            const QStringList items = albumTracks();
+            if (!items.isEmpty())
+                emit enqueueRequested(items);
+        });
+    } else {
         menu.addAction(theme().icon("play", accent), tr("Play video"), this,
                        [this, loc = fav.target] { emit playRequested({loc}, 0); });
+        menu.addAction(theme().icon("plus", accent), tr("Add to queue"), this,
+                       [this, loc = fav.target] { emit enqueueRequested({loc}); });
+    }
     menu.addSeparator();
     menu.addAction(theme().icon("star-fill", accent), tr("Remove from Favorites"), this,
                    [fav] { library().removeFavorite(fav.kind, fav.target); });
@@ -453,9 +569,21 @@ void HomePage::showMenu(const QString &path, EntryKind kind, const QPoint &globa
     } else {
         menu.addAction(theme().icon("play", accent), tr("Play"), this, [this, path] { emit playRequested({path}, 0); });
         menu.addAction(theme().icon("plus", accent), tr("Add to queue"), this, [this, path] { emit enqueueRequested({path}); });
-        if (kind == EntryKind::Video)
+        if (kind == EntryKind::Video) {
+            if (!Library::isUrl(path)) {
+                const bool on = library().isFavorite(QStringLiteral("video"), path);
+                menu.addAction(theme().icon(on ? "star-fill" : "star", accent),
+                               on ? tr("Remove from Favorites") : tr("Add to Favorites"), this, [path, on] {
+                                   if (on)
+                                       library().removeFavorite(QStringLiteral("video"), path);
+                                   else
+                                       library().addFavorite({QStringLiteral("video"), path, Library::displayName(path),
+                                                              QFileInfo(QFileInfo(path).absolutePath()).fileName(), {}});
+                               });
+            }
             menu.addAction(theme().icon("eye", accent), tr("Mark as watched"), this,
                            [path] { library().setWatched(path, true); });
+        }
         if (!Library::isUrl(path))
             menu.addAction(theme().icon("folder", accent), tr("Show in folder"), this, [path] {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));

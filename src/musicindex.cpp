@@ -527,6 +527,7 @@ void MusicIndex::rescan()
         return;
     }
     m_scanning = true;
+    emit scanStateChanged();
     m_pendingDeletes.clear();
     const quint64 gen = ++m_scanGen;
     auto cancel = std::make_shared<std::atomic<bool>>(false);
@@ -674,6 +675,8 @@ void MusicIndex::scanned(const QSet<QString> &existingFiles, const QList<Track> 
     if (m_rescanAgain) {
         m_rescanAgain = false;
         rescan();
+    } else {
+        emit scanStateChanged();
     }
 }
 

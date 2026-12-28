@@ -402,40 +402,58 @@ public:
     // clean selection box only when the menu has no visible SPU highlight artwork.
     void compositeMenuSpuLocked()
     {
-        const btni_t *activeBtn = nullptr;
         QRectF normRect;
+        uint32_t btnColi = 0;
+        bool hasBtnColi = false;
+        int bx0 = 0, bx1 = -1, by0 = 0, by1 = -1;
         if (hasPci && lastPci.hli.hl_gi.btn_ns > 0 && activeHighlightBtn > 0) {
-            const int idx = int(activeHighlightBtn) - 1;
-            if (idx >= 0 && idx < lastPci.hli.hl_gi.btn_ns && idx < 36) {
-                const btni_t &b = lastPci.hli.btnit[idx];
-                activeBtn = &b;
+            dvdnav_highlight_area_t area{};
+            bool gotArea =
+                (dvdnav_get_highlight_area(&lastPci, int32_t(activeHighlightBtn), 0, &area) == DVDNAV_STATUS_OK &&
+                 area.ex > area.sx && area.ey > area.sy);
+            if (gotArea) {
+                bx0 = int(area.sx);
+                bx1 = int(area.ex);
+                by0 = int(area.sy);
+                by1 = int(area.ey);
+                btnColi = area.palette;
+                hasBtnColi = (btnColi != 0);
+            } else {
+                const int idx = int(activeHighlightBtn) - 1;
+                if (idx >= 0 && idx < lastPci.hli.hl_gi.btn_ns && idx < 36) {
+                    const btni_t &b = lastPci.hli.btnit[idx];
+                    bx0 = int(b.x_start);
+                    bx1 = int(b.x_end);
+                    by0 = int(b.y_start);
+                    by1 = int(b.y_end);
+                    gotArea = (bx1 > bx0 && by1 > by0);
+                    if (b.btn_coln >= 1 && b.btn_coln <= 3) {
+                        btnColi = lastPci.hli.btn_colit.btn_coli[b.btn_coln - 1][0];
+                        hasBtnColi = true;
+                    }
+                }
+            }
+            if (gotArea) {
                 const double fw = std::max(320, decodedVideoW.load(std::memory_order_relaxed));
                 const double fh = std::max(240, decodedVideoH.load(std::memory_order_relaxed));
-                const double x0 = std::clamp(double(b.x_start) / fw, 0.0, 1.0);
-                const double y0 = std::clamp(double(b.y_start) / fh, 0.0, 1.0);
-                const double x1 = std::clamp(double(b.x_end) / fw, 0.0, 1.0);
-                const double y1 = std::clamp(double(b.y_end) / fh, 0.0, 1.0);
+                const double x0 = std::clamp(double(bx0) / fw, 0.0, 1.0);
+                const double y0 = std::clamp(double(by0) / fh, 0.0, 1.0);
+                const double x1 = std::clamp(double(bx1) / fw, 0.0, 1.0);
+                const double y1 = std::clamp(double(by1) / fh, 0.0, 1.0);
                 if (x1 > x0 && y1 > y0)
                     normRect = QRectF(x0, y0, x1 - x0, y1 - y0);
             }
         }
 
         if (menuSpu.valid && !menuSpu.rects.isEmpty()) {
-            const bool useBtnPalette =
-                activeBtn && hasDvdClut && activeBtn->btn_coln >= 1 && activeBtn->btn_coln <= 3;
+            const bool useBtnPalette = hasBtnColi && hasDvdClut && bx1 > bx0 && by1 > by0;
             std::array<uint32_t, 4> selPal{};
-            int bx0 = 0, bx1 = -1, by0 = 0, by1 = -1;
             if (useBtnPalette) {
-                const uint32_t coli = lastPci.hli.btn_colit.btn_coli[activeBtn->btn_coln - 1][0];
                 for (int i = 0; i < 4; ++i) {
-                    const uint32_t ci = (coli >> (16 + i * 4)) & 0xFu;
-                    const uint32_t a = ((coli >> (i * 4)) & 0xFu) * 17u;
+                    const uint32_t ci = (btnColi >> (16 + i * 4)) & 0xFu;
+                    const uint32_t a = ((btnColi >> (i * 4)) & 0xFu) * 17u;
                     selPal[i] = premultiplyArgb(a, dvdClut[ci]);
                 }
-                bx0 = int(activeBtn->x_start);
-                bx1 = int(activeBtn->x_end);
-                by0 = int(activeBtn->y_start);
-                by1 = int(activeBtn->y_end);
             }
 
             QList<NativeSubtitleRenderer::BitmapRect> rendered;
@@ -505,15 +523,32 @@ public:
     }
 #endif
 
+    bool ensureLivePciLocked()
+    {
+        if (!dvdNav)
+            return false;
+        if (!hasPci || lastPci.hli.hl_gi.btn_ns == 0) {
+            if (const pci_t *live = dvdnav_get_current_nav_pci(dvdNav); live && live->hli.hl_gi.btn_ns > 0) {
+                lastPci = *live;
+                if ((lastPci.hli.hl_gi.hli_ss & 0x3u) == 0u)
+                    lastPci.hli.hl_gi.hli_ss = 1u;
+                hasPci = true;
+            }
+        }
+        return hasPci && lastPci.hli.hl_gi.btn_ns > 0;
+    }
+
     void handleNavigate(Nav nav)
     {
 #ifdef KONOS_HAS_DVDNAV
         QMutexLocker lock(&dvdMutex);
-        if (!dvdNav || !hasPci)
+        if (!ensureLivePciLocked())
             return;
         switch (nav) {
         case Nav::Activate:
             if (dvdnav_button_activate(dvdNav, &lastPci) == DVDNAV_STATUS_OK) {
+                paused.store(false, std::memory_order_release);
+                out.setPaused(false);
                 stillInterrupt.store(true, std::memory_order_release);
                 requestWake();
             }
@@ -549,6 +584,8 @@ public:
             return false;
         if (dvdnav_menu_call(dvdNav, DVD_MENU_Root) != DVDNAV_STATUS_OK)
             dvdnav_menu_call(dvdNav, DVD_MENU_Title);
+        paused.store(false, std::memory_order_release);
+        out.setPaused(false);
         stillInterrupt.store(true, std::memory_order_release);
         requestWake();
         return true;
@@ -561,7 +598,7 @@ public:
     {
 #ifdef KONOS_HAS_DVDNAV
         QMutexLocker lock(&dvdMutex);
-        if (!dvdNav || !hasPci)
+        if (!ensureLivePciLocked())
             return;
         const int x = int(std::lround(framePos.x()));
         const int y = int(std::lround(framePos.y()));
@@ -572,6 +609,8 @@ public:
             updateDvdHighlightLocked(curBtn);
         }
         if (click && dvdnav_mouse_activate(dvdNav, &lastPci, x, y) == DVDNAV_STATUS_OK) {
+            paused.store(false, std::memory_order_release);
+            out.setPaused(false);
             stillInterrupt.store(true, std::memory_order_release);
             requestWake();
         }
@@ -1189,9 +1228,17 @@ protected:
                 return false;
             }
             activeSub = idx;
+            clutDirty = false;
             const QSize canvas(sCtx->width > 0 ? sCtx->width : self->decodedVideoW.load(),
                                sCtx->height > 0 ? sCtx->height : self->decodedVideoH.load());
             self->owner->m_subRenderer.initBitmapMode(canvas);
+#ifdef KONOS_HAS_DVDNAV
+            {
+                QMutexLocker lock(&self->dvdMutex);
+                if (self->menuSpu.valid)
+                    self->compositeMenuSpuLocked();
+            }
+#endif
             return true;
         }
 
@@ -1662,7 +1709,7 @@ protected:
             {
                 QMutexLocker lock(&dvdMutex);
                 dvdnav_current_title_info(nav, &curTitle, &curPart);
-                menu = !dvdnav_is_domain_vts(nav);
+                menu = !dvdnav_is_domain_vts(nav) || (hasPci && lastPci.hli.hl_gi.btn_ns > 0);
                 if (!menu && curTitle > 0) {
                     uint64_t *chTimes = nullptr;
                     uint64_t dur90 = 0;
@@ -1772,31 +1819,56 @@ protected:
                     bool nowInMenu = false;
                     {
                         QMutexLocker lock(&rs->self->dvdMutex);
-                        nowInMenu = !dvdnav_is_domain_vts(rs->nav);
-                        rs->inMenu = nowInMenu;
                         if (const pci_t *pci = dvdnav_get_current_nav_pci(rs->nav)) {
                             const unsigned hliStatus = pci->hli.hl_gi.hli_ss & 0x3u;
                             if (hliStatus == 1u || hliStatus == 3u) {
                                 rs->self->lastPci = *pci;
                                 rs->self->hasPci = true;
-                            } else if (hliStatus == 2u && rs->self->hasPci) {
-                                // Reuse previous VOBU's highlight info (hli_ss == 2).
-                                rs->self->lastPci.pci_gi = pci->pci_gi;
-                                rs->self->lastPci.nsml_agli = pci->nsml_agli;
-                            } else if (hliStatus == 0u) {
+                            } else if (hliStatus == 2u) {
+                                if (rs->self->hasPci) {
+                                    // Reuse previous VOBU's highlight info (hli_ss == 2).
+                                    rs->self->lastPci.pci_gi = pci->pci_gi;
+                                    rs->self->lastPci.nsml_agli = pci->nsml_agli;
+                                } else if (pci->hli.hl_gi.btn_ns > 0) {
+                                    // Recover PCI after a VTS/still clear when the cell starts with hli_ss == 2.
+                                    rs->self->lastPci = *pci;
+                                    rs->self->hasPci = true;
+                                }
+                            } else if (pci->hli.hl_gi.btn_ns > 0) {
+                                // Some non-compliant discs populate btn_ns while leaving hli_ss == 0.
+                                rs->self->lastPci = *pci;
+                                rs->self->lastPci.hli.hl_gi.hli_ss = 1u;
+                                rs->self->hasPci = true;
+                            } else {
                                 rs->self->lastPci = *pci;
                                 rs->self->hasPci = false;
-                                if (nowInMenu)
-                                    rs->self->updateDvdHighlightLocked(0);
-                            }
-                            uint32_t btn = 0;
-                            if (rs->self->hasPci && nowInMenu &&
-                                dvdnav_get_current_highlight(rs->nav, reinterpret_cast<int32_t *>(&btn)) ==
-                                    DVDNAV_STATUS_OK &&
-                                btn > 0 && btn != rs->self->activeHighlightBtn) {
-                                rs->self->updateDvdHighlightLocked(btn);
                             }
                         }
+                        const bool hasButtons = rs->self->hasPci && rs->self->lastPci.hli.hl_gi.btn_ns > 0;
+                        nowInMenu = !dvdnav_is_domain_vts(rs->nav) || hasButtons;
+                        rs->inMenu = nowInMenu;
+                        if (nowInMenu && hasButtons) {
+                            uint32_t btn = 0;
+                            if (dvdnav_get_current_highlight(rs->nav, reinterpret_cast<int32_t *>(&btn)) !=
+                                    DVDNAV_STATUS_OK ||
+                                btn == 0 || btn > rs->self->lastPci.hli.hl_gi.btn_ns) {
+                                const uint32_t forced = rs->self->lastPci.hli.hl_gi.fosl_btnn & 0x3Fu;
+                                btn = (forced > 0 && forced <= rs->self->lastPci.hli.hl_gi.btn_ns) ? forced : 1u;
+                            }
+                            if (btn != rs->self->activeHighlightBtn)
+                                rs->self->updateDvdHighlightLocked(btn);
+                        } else if (nowInMenu && !hasButtons && rs->self->activeHighlightBtn != 0) {
+                            rs->self->updateDvdHighlightLocked(0);
+                        }
+                    }
+                    if (nowInMenu != wasInMenu) {
+                        QMetaObject::invokeMethod(
+                            rs->self->owner,
+                            [o = rs->self->owner, g = rs->self->gen, nowInMenu] {
+                                if (o->m_sessionGen == g)
+                                    o->setInMenu(nowInMenu);
+                            },
+                            Qt::QueuedConnection);
                     }
                     if (wasInMenu && !nowInMenu) {
                         rs->clearOverlay(true);
@@ -1810,7 +1882,7 @@ protected:
                 case DVDNAV_HIGHLIGHT: {
                     const auto *hl = reinterpret_cast<const dvdnav_highlight_event_t *>(buf);
                     QMutexLocker lock(&rs->self->dvdMutex);
-                    if (hl->display && rs->inMenu)
+                    if (hl->display && hl->buttonN > 0 && (rs->inMenu || rs->self->hasPci))
                         rs->self->updateDvdHighlightLocked(hl->buttonN);
                     else
                         rs->self->updateDvdHighlightLocked(0);
@@ -1818,10 +1890,13 @@ protected:
                 }
                 case DVDNAV_SPU_STREAM_CHANGE: {
                     const auto *spuEv = reinterpret_cast<const dvdnav_spu_stream_change_event_t *>(buf);
-                    const int phys = spuEv->physical_wide >= 0 ? (spuEv->physical_wide & 0x1F)
-                                                               : (spuEv->physical_letterbox >= 0
-                                                                      ? (spuEv->physical_letterbox & 0x1F)
-                                                                      : -1);
+                    const int phys = (spuEv->physical_wide >= 0 && spuEv->physical_wide < 32)
+                                         ? spuEv->physical_wide
+                                         : ((spuEv->physical_letterbox >= 0 && spuEv->physical_letterbox < 32)
+                                                ? spuEv->physical_letterbox
+                                                : ((spuEv->physical_pan_scan >= 0 && spuEv->physical_pan_scan < 32)
+                                                       ? spuEv->physical_pan_scan
+                                                       : -1));
                     rs->pipe->wantedSpuPhys = phys;
                     continue;
                 }
@@ -1901,15 +1976,41 @@ protected:
         bool announcedStart = false;
         std::array<uint32_t, 16> savedClut{};
         bool savedHasClut = false;
+        int savedWantedSpuPhys = -1;
         QElapsedTimer timeClock;
         timeClock.start();
         qint64 lastEmitMs = -1;
+
+        auto waitForDvdStill = [&](int stillLen) {
+            QElapsedTimer stillTimer;
+            stillTimer.start();
+            while (!abort.load(std::memory_order_acquire) &&
+                   !stillInterrupt.load(std::memory_order_acquire) &&
+                   reqTitle.load(std::memory_order_acquire) < 0 &&
+                   reqChapter.load(std::memory_order_acquire) < 0) {
+                if (stillLen != 0xFF && stillTimer.elapsed() >= qint64(stillLen) * 1000)
+                    break;
+                QMutexLocker lock(&wakeMutex);
+                wakeCond.wait(&wakeMutex, 25);
+            }
+            if (!abort.load(std::memory_order_acquire) &&
+                reqTitle.load(std::memory_order_acquire) < 0 &&
+                reqChapter.load(std::memory_order_acquire) < 0) {
+                QMutexLocker lock(&dvdMutex);
+                dvdnav_still_skip(nav);
+            }
+            stillInterrupt.store(false, std::memory_order_release);
+            // Clear the outgoing still/menu SPU overlay & highlight before reopening
+            // so menu button outlines never linger onto the feature or next menu.
+            clearDvdOverlay(true);
+        };
 
         // Outer loop re-creates the MPEG-PS demuxer cleanly across VTS / menu transitions.
         while (!abort.load(std::memory_order_acquire)) {
             DiscAvPipeline pipe(this);
             pipe.clut = savedClut;
             pipe.hasClut = savedHasClut;
+            pipe.wantedSpuPhys = savedWantedSpuPhys;
             AVFormatContext *fmt = nullptr;
             AVIOContext *avio = nullptr;
             AVPacket *pkt = av_packet_alloc();
@@ -1917,6 +2018,7 @@ protected:
             auto cleanupVts = qScopeGuard([&] {
                 savedClut = pipe.clut;
                 savedHasClut = pipe.hasClut;
+                savedWantedSpuPhys = pipe.wantedSpuPhys;
                 pipe.closeDecoders();
                 av_packet_free(&pkt);
                 if (fmt) {
@@ -1932,7 +2034,7 @@ protected:
             bool initInMenu = false;
             {
                 QMutexLocker lock(&dvdMutex);
-                initInMenu = !dvdnav_is_domain_vts(nav);
+                initInMenu = !dvdnav_is_domain_vts(nav) || (hasPci && lastPci.hli.hl_gi.btn_ns > 0);
             }
             if (!initInMenu)
                 clearDvdOverlay(true);
@@ -1972,8 +2074,9 @@ protected:
                     return;
                 }
                 if (rState.stillPending) {
-                    QMutexLocker lock(&dvdMutex);
-                    dvdnav_still_skip(nav);
+                    // A still frame that immediately follows DVDNAV_WAIT has 0 new video bytes
+                    // because its I-frame and menu SPU were already flushed on DVDNAV_WAIT.
+                    waitForDvdStill(rState.stillLength);
                     continue;
                 }
                 if (rState.waitPending) {
@@ -1981,8 +2084,10 @@ protected:
                     dvdnav_wait_skip(nav);
                     continue;
                 }
-                if (rState.vtsChanged)
+                if (rState.vtsChanged) {
+                    stillInterrupt.store(false, std::memory_order_release);
                     continue;
+                }
                 postError(QObject::tr("Could not open “%1”.").arg(parsed.path));
                 return;
             }
@@ -1990,7 +2095,7 @@ protected:
             pipe.fmt = fmt;
             {
                 QMutexLocker lock(&dvdMutex);
-                rState.inMenu = !dvdnav_is_domain_vts(nav);
+                rState.inMenu = !dvdnav_is_domain_vts(nav) || (hasPci && lastPci.hli.hl_gi.btn_ns > 0);
             }
 
             const int bestV = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -2091,48 +2196,30 @@ protected:
                     if (rState.stillPending) {
                         // First flush the MPEG-2 decoder so the still/menu I-frame is ON SCREEN!
                         pipe.drainVideo();
-                        stillInterrupt.store(false, std::memory_order_release);
-                        QElapsedTimer stillTimer;
-                        stillTimer.start();
-                        while (!abort.load(std::memory_order_acquire) &&
-                               !stillInterrupt.load(std::memory_order_acquire) &&
-                               reqTitle.load(std::memory_order_acquire) < 0 &&
-                               reqChapter.load(std::memory_order_acquire) < 0) {
-                            if (rState.stillLength != 0xFF && stillTimer.elapsed() >= qint64(rState.stillLength) * 1000)
-                                break;
-                            QMutexLocker lock(&wakeMutex);
-                            wakeCond.wait(&wakeMutex, 25);
-                        }
-                        if (!abort.load(std::memory_order_acquire) &&
-                            reqTitle.load(std::memory_order_acquire) < 0 &&
-                            reqChapter.load(std::memory_order_acquire) < 0) {
-                            QMutexLocker lock(&dvdMutex);
-                            dvdnav_still_skip(nav);
-                        }
+                        waitForDvdStill(rState.stillLength);
                         rState.stillPending = false;
                         rState.stillLength = 0;
-                        // Clear the outgoing still/menu SPU overlay & highlight before reopening
-                        // so menu button outlines never linger onto the feature or next menu.
-                        clearDvdOverlay(true);
                         // Reopen MPEG-PS cleanly for the next cell/menu so no stale demuxer
                         // EOF state carries over across consecutive still frames.
                         reopenVts = true;
                         break;
                     }
                     if (rState.waitPending) {
+                        // DVDNAV_WAIT asks the player to flush decoded frames to screen before
+                        // continuing — preserve active menu SPU, PCI, and button highlight!
                         pipe.drainVideo();
                         {
                             QMutexLocker lock(&dvdMutex);
                             dvdnav_wait_skip(nav);
                         }
                         rState.waitPending = false;
-                        clearDvdOverlay(rState.inMenu);
                         reopenVts = true;
                         break;
                     }
                     if (rState.vtsChanged) {
                         if (!rState.hopFlush)
                             pipe.drainVideo();
+                        stillInterrupt.store(false, std::memory_order_release);
                         clearDvdOverlay(true);
                         reopenVts = true;
                         break;

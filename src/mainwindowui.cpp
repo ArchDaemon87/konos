@@ -444,7 +444,7 @@ void MainWindow::buildUi()
     });
 
     connect(m_video, &VideoWidget::doubleClicked, this, [this] {
-        if (m_view != View::Player)
+        if (m_view != View::Player || m_player->inDiscMenu())
             return;
         switch (prefs().integer("controls/doubleClick")) {
         case 0:

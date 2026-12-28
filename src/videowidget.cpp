@@ -801,9 +801,7 @@ void VideoWidget::paintGL()
         if (m_player->hasSubtitleOverlay()) {
             m_lastSubText.clear();
             const QSize frame = m_player->videoSize();
-            const QRectF rawTarget =
-                frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
-            const QRectF target = rawTarget.intersected(QRectF(rect()));
+            const QRectF target = frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
             const qreal dpr = devicePixelRatioF();
             const QSize targetPx(qMax(2, qRound(target.width() * dpr)), qMax(2, qRound(target.height() * dpr)));
             const NativeSubtitleRenderer::Overlay ov = m_player->renderSubtitleOverlay(m_player->time(), targetPx);
@@ -811,6 +809,7 @@ void VideoWidget::paintGL()
                 glBindTexture(GL_TEXTURE_2D, 0);
                 glEnable(GL_BLEND);
                 QPainter p(this);
+                p.setClipRect(rect());
                 p.setRenderHint(QPainter::SmoothPixmapTransform);
                 const QRectF dst(target.x() + ov.normRect.x() * target.width(),
                                  target.y() + ov.normRect.y() * target.height(),

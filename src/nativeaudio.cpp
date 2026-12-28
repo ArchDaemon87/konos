@@ -17,10 +17,10 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QUrl>
+#include <QWaitCondition>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <vector>
 
 extern "C" {
@@ -28,7 +28,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/dict.h>
-#include <libavutil/opt.h>
+#include <libavutil/replaygain.h>
 #include <libswresample/swresample.h>
 }
 
@@ -48,29 +48,88 @@ QString dictValue(const AVDictionary *dict, std::initializer_list<const char *> 
     return {};
 }
 
-// Parses ReplayGain strings like "-6.42 dB" into a linear gain multiplier.
-float parseReplayGainLinear(const AVDictionary *fmtMeta, const AVDictionary *stMeta, const QString &mode)
+// Parses ReplayGain tags, Opus R128 gains, or FFmpeg AVReplayGain side data into
+// a linear gain multiplier, clamped against peak to prevent digital clipping.
+float parseReplayGainLinear(const AVDictionary *fmtMeta, const AVStream *st, const QString &mode)
 {
     if (mode != QLatin1String("track") && mode != QLatin1String("album"))
         return 1.0f;
+    const AVDictionary *stMeta = st ? st->metadata : nullptr;
     auto readKey = [&](const char *k) -> QString {
         QString v = dictValue(stMeta, {k});
         if (v.isEmpty())
             v = dictValue(fmtMeta, {k});
         return v;
     };
-    QString raw = mode == QLatin1String("album") ? readKey("replaygain_album_gain") : readKey("replaygain_track_gain");
-    if (raw.isEmpty())
-        raw = readKey("replaygain_track_gain");
-    if (raw.isEmpty())
+    const bool album = (mode == QLatin1String("album"));
+    float db = 0.0f;
+    bool haveDb = false;
+    float peak = 0.0f;
+
+    // 1. FFmpeg parsed AV_PKT_DATA_REPLAYGAIN side data.
+    if (st && st->codecpar) {
+        if (const AVPacketSideData *sd = av_packet_side_data_get(
+                st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_REPLAYGAIN);
+            sd && sd->size >= sizeof(AVReplayGain)) {
+            const auto *rg = reinterpret_cast<const AVReplayGain *>(sd->data);
+            const int32_t g = (album && rg->album_gain != INT32_MIN) ? rg->album_gain : rg->track_gain;
+            const uint32_t pk = (album && rg->album_peak != 0) ? rg->album_peak : rg->track_peak;
+            if (g != INT32_MIN) {
+                db = float(g) / 100000.0f;
+                haveDb = true;
+            }
+            if (pk != 0)
+                peak = float(pk) / 100000.0f;
+        }
+    }
+
+    // 2. Standard replaygain_* tags.
+    if (!haveDb) {
+        QString raw = album ? readKey("replaygain_album_gain") : readKey("replaygain_track_gain");
+        if (raw.isEmpty())
+            raw = readKey("replaygain_track_gain");
+        if (!raw.isEmpty()) {
+            raw.remove(QStringLiteral("dB"), Qt::CaseInsensitive);
+            bool ok = false;
+            const float parsed = raw.trimmed().toFloat(&ok);
+            if (ok && std::isfinite(parsed)) {
+                db = parsed;
+                haveDb = true;
+            }
+        }
+    }
+
+    // 3. Opus R128_*_GAIN (Q7.8 dB relative to -23 LUFS; +5 dB aligns with -18 LUFS ReplayGain).
+    if (!haveDb) {
+        QString raw = album ? readKey("R128_ALBUM_GAIN") : readKey("R128_TRACK_GAIN");
+        if (raw.isEmpty())
+            raw = readKey("R128_TRACK_GAIN");
+        if (!raw.isEmpty()) {
+            bool ok = false;
+            const int q78 = raw.trimmed().toInt(&ok);
+            if (ok) {
+                db = float(q78) / 256.0f + 5.0f;
+                haveDb = true;
+            }
+        }
+    }
+    if (!haveDb)
         return 1.0f;
-    raw.remove(QStringLiteral("dB"), Qt::CaseInsensitive);
-    bool ok = false;
-    const float db = raw.trimmed().toFloat(&ok);
-    if (!ok || !std::isfinite(db))
-        return 1.0f;
-    const float clamped = std::clamp(db, -24.0f, 12.0f);
-    return std::pow(10.0f, clamped / 20.0f);
+
+    if (peak <= 0.0f) {
+        QString rawPk = album ? readKey("replaygain_album_peak") : readKey("replaygain_track_peak");
+        if (rawPk.isEmpty())
+            rawPk = readKey("replaygain_track_peak");
+        bool ok = false;
+        const float parsed = rawPk.trimmed().toFloat(&ok);
+        if (ok && std::isfinite(parsed) && parsed > 0.0f)
+            peak = parsed;
+    }
+
+    float linear = std::pow(10.0f, std::clamp(db, -24.0f, 12.0f) / 20.0f);
+    if (peak > 0.0f && linear * peak > 1.0f)
+        linear = 1.0f / peak;
+    return linear;
 }
 
 QString cacheAttachedPic(AVFormatContext *fmt)
@@ -114,6 +173,11 @@ public:
     QString deviceId;
     QString replayGainMode;
     QString proxyUrl;
+    bool allowReconnect = true;
+    int initVolume = 80;
+    bool initMuted = false;
+    int initStereoMode = 1;
+    std::atomic<float> activeRate{1.0f};
 
     PipeWireOut out;
     std::atomic<bool> abort{false};
@@ -200,9 +264,11 @@ protected:
         AVDictionary *opts = nullptr;
         if (isRemote) {
             av_dict_set(&opts, "user_agent", "Konos/" KONOS_VERSION, 0);
-            av_dict_set(&opts, "reconnect", "1", 0);
-            av_dict_set(&opts, "reconnect_streamed", "1", 0);
-            av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+            if (allowReconnect) {
+                av_dict_set(&opts, "reconnect", "1", 0);
+                av_dict_set(&opts, "reconnect_streamed", "1", 0);
+                av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+            }
             av_dict_set(&opts, "icy", "1", 0);
             av_dict_set(&opts, "rw_timeout", "15000000", 0);
             if (!proxyUrl.isEmpty())
@@ -255,7 +321,7 @@ protected:
             durationMs = fmt->duration / 1000;
         const bool canSeek = durationMs > 0 && fmt->pb && (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL);
 
-        const float rgLinear = parseReplayGainLinear(fmt->metadata, st->metadata, replayGainMode);
+        const float rgLinear = parseReplayGainLinear(fmt->metadata, st, replayGainMode);
         QString metaTitle = dictValue(fmt->metadata, {"title", "TITLE", "StreamTitle", "icy-name"});
         if (metaTitle.isEmpty())
             metaTitle = dictValue(st->metadata, {"title", "TITLE"});
@@ -312,35 +378,57 @@ protected:
             },
             Qt::QueuedConnection);
 
-        // Configure resampler to Float32 interleaved stereo at 48 kHz (PipeWire native rate).
-        AVChannelLayout outLayout{};
-        av_channel_layout_default(&outLayout, kOutChannels);
-        AVChannelLayout inLayout{};
-        if (codecCtx->ch_layout.nb_channels > 0)
-            av_channel_layout_copy(&inLayout, &codecCtx->ch_layout);
-        else
-            av_channel_layout_default(&inLayout, 2);
-
-        const int inRate = codecCtx->sample_rate > 0 ? codecCtx->sample_rate : kOutSampleRate;
-        if (swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_FLT, kOutSampleRate, &inLayout, codecCtx->sample_fmt,
-                                inRate, 0, nullptr) < 0 ||
-            swr_init(swr) < 0) {
-            av_channel_layout_uninit(&inLayout);
+        // Helper to (re-)configure resampler to Float32 interleaved stereo at 48 kHz.
+        AVSampleFormat swrInFmt = AV_SAMPLE_FMT_NONE;
+        int swrInRate = 0;
+        AVChannelLayout swrInLayout{};
+        auto ensureSwr = [&](AVSampleFormat fmtIn, int rateIn, const AVChannelLayout &layoutIn) -> bool {
+            if (fmtIn == AV_SAMPLE_FMT_NONE)
+                return false;
+            const int cleanRate = rateIn > 0 ? rateIn : kOutSampleRate;
+            AVChannelLayout cleanIn{};
+            if (layoutIn.nb_channels > 0)
+                av_channel_layout_copy(&cleanIn, &layoutIn);
+            else
+                av_channel_layout_default(&cleanIn, 2);
+            if (swr && swrInFmt == fmtIn && swrInRate == cleanRate &&
+                av_channel_layout_compare(&swrInLayout, &cleanIn) == 0) {
+                av_channel_layout_uninit(&cleanIn);
+                return true;
+            }
+            swr_free(&swr);
+            AVChannelLayout outLayout{};
+            av_channel_layout_default(&outLayout, kOutChannels);
+            const bool ok = swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_FLT, kOutSampleRate, &cleanIn, fmtIn,
+                                                cleanRate, 0, nullptr) >= 0 &&
+                            swr_init(swr) >= 0;
             av_channel_layout_uninit(&outLayout);
+            if (ok) {
+                av_channel_layout_uninit(&swrInLayout);
+                swrInLayout = cleanIn;
+                swrInFmt = fmtIn;
+                swrInRate = cleanRate;
+            } else {
+                av_channel_layout_uninit(&cleanIn);
+                swr_free(&swr);
+            }
+            return ok;
+        };
+        auto cleanupSwrLayout = qScopeGuard([&] { av_channel_layout_uninit(&swrInLayout); });
+        if (codecCtx->sample_fmt != AV_SAMPLE_FMT_NONE &&
+            !ensureSwr(codecCtx->sample_fmt, codecCtx->sample_rate, codecCtx->ch_layout)) {
             postError(QObject::tr("Could not open “%1”.").arg(location));
             return;
         }
-        av_channel_layout_uninit(&inLayout);
-        av_channel_layout_uninit(&outLayout);
 
         // Open PipeWire output (or dummy sink for headless tests).
         if (!out.open({kOutSampleRate, kOutChannels}, deviceId, dummyOutput)) {
             postError(QObject::tr("Could not open “%1”.").arg(location));
             return;
         }
-        out.setVolume(PipeWireOut::volumePercentToGain(owner->volume()) * rgLinear);
-        out.setMuted(owner->isMuted());
-        out.setStereoMode(owner->stereoMode());
+        out.setVolume(PipeWireOut::volumePercentToGain(initVolume) * rgLinear);
+        out.setMuted(initMuted);
+        out.setStereoMode(initStereoMode);
         {
             QMutexLocker lock(&owner->m_tapMutex);
             out.setPcmTap(owner->m_pcmTap);
@@ -354,12 +442,13 @@ protected:
             if (av_seek_frame(fmt, -1, targetUs, AVSEEK_FLAG_BACKWARD) >= 0) {
                 avcodec_flush_buffers(codecCtx);
                 streamPosMs = startMs;
-                out.flush((startMs * kOutSampleRate) / 1000);
+                out.flush(0);
                 currentTimeMs.store(startMs, std::memory_order_release);
             }
         }
 
-        if (startPaused) {
+        // Honor pause() requested while still in Opening state as well as startPaused.
+        if (startPaused || paused.load(std::memory_order_acquire)) {
             paused.store(true, std::memory_order_release);
             out.setPaused(true);
             postState(NativeAudioPlayer::Paused);
@@ -374,6 +463,21 @@ protected:
             return;
         }
 
+        // Rate-aware media clock: PipeWire plays post-DSP output frames at 48 kHz,
+        // so media time advances by (playedFrames - clockBaseFrames) * clockRate / 48000.
+        double clockBaseMs = double(streamPosMs);
+        qint64 clockBaseFrames = out.playedFrames();
+        float clockRate = std::clamp(activeRate.load(std::memory_order_acquire), 0.25f, 4.0f);
+        auto mediaTimeMs = [&]() -> qint64 {
+            const qint64 df = std::max<qint64>(0, out.playedFrames() - clockBaseFrames);
+            return qint64(std::llround(clockBaseMs + (double(df) * 1000.0 * double(clockRate)) / double(kOutSampleRate)));
+        };
+        auto anchorMediaClock = [&](qint64 ms, float rateVal) {
+            clockBaseMs = double(std::max<qint64>(0, ms));
+            clockBaseFrames = out.playedFrames();
+            clockRate = std::clamp(rateVal, 0.25f, 4.0f);
+        };
+
         // Build initial DSP chain if tempo != 1.0 or audio effects are active.
         auto syncFilters = [&] {
             filtersDirty.store(false, std::memory_order_relaxed);
@@ -382,6 +486,9 @@ protected:
                 QMutexLocker lock(&filterMutex);
                 spec = wantedFilterSpec;
             }
+            const float newRate = std::clamp(activeRate.load(std::memory_order_acquire), 0.25f, 4.0f);
+            if (std::abs(newRate - clockRate) > 0.001f)
+                anchorMediaClock(mediaTimeMs(), newRate);
             if (spec != dsp.spec())
                 dsp.init(kOutSampleRate, spec);
         };
@@ -399,6 +506,8 @@ protected:
         auto writeAllToOut = [&](const float *interleaved, int frames) -> bool {
             int offset = 0;
             while (offset < frames && !abort.load(std::memory_order_acquire)) {
+                if (out.hasError())
+                    return false;
                 if (seekTargetMs.load(std::memory_order_acquire) >= 0)
                     return false;
                 if (paused.load(std::memory_order_acquire)) {
@@ -417,11 +526,11 @@ protected:
                     wakeCond.wait(&wakeMutex, 6);
                 }
             }
-            return !abort.load(std::memory_order_acquire);
+            return !abort.load(std::memory_order_acquire) && !out.hasError();
         };
 
         auto emitTimeIfDue = [&](bool force) {
-            const qint64 ms = out.playedTimeMs();
+            const qint64 ms = mediaTimeMs();
             const qint64 clamped = durationMs > 0 ? std::clamp<qint64>(ms, 0, durationMs) : std::max<qint64>(0, ms);
             currentTimeMs.store(clamped, std::memory_order_release);
             if (force || (timeEmitClock.elapsed() >= 200 && clamped != lastEmittedMs)) {
@@ -444,6 +553,10 @@ protected:
         };
 
         while (!abort.load(std::memory_order_acquire)) {
+            if (out.hasError()) {
+                postError(QObject::tr("Could not open “%1”.").arg(location));
+                return;
+            }
             // Handle seek requests immediately.
             const qint64 reqSeek = seekTargetMs.exchange(-1, std::memory_order_acq_rel);
             if (reqSeek >= 0 && canSeek) {
@@ -451,13 +564,17 @@ protected:
                 const int64_t targetUs = containerStartUs + clampedSeek * 1000;
                 if (av_seek_frame(fmt, -1, targetUs, AVSEEK_FLAG_BACKWARD) >= 0) {
                     avcodec_flush_buffers(codecCtx);
-                    swr_convert(swr, nullptr, 0, nullptr, 0);
+                    if (swr) {
+                        swr_close(swr);
+                        swr_init(swr);
+                    }
                     if (dsp.isActive())
                         dsp.init(kOutSampleRate, dsp.spec());
-                    out.flush((clampedSeek * kOutSampleRate) / 1000);
+                    out.flush(0);
+                    anchorMediaClock(clampedSeek, activeRate.load(std::memory_order_acquire));
                     demuxEof = false;
                     decoderFlushed = false;
-                    clockSynced = true;
+                    clockSynced = false; // re-anchor to actual post-seek decoded PTS
                     currentTimeMs.store(clampedSeek, std::memory_order_release);
                     QMetaObject::invokeMethod(
                         owner,
@@ -490,12 +607,14 @@ protected:
                 if (rr < 0) {
                     if (rr == AVERROR_EOF) {
                         demuxEof = true;
-                        avcodec_send_packet(codecCtx, nullptr);
+                        if (avcodec_send_packet(codecCtx, nullptr) < 0)
+                            decoderFlushed = true;
                     } else if (!abort.load(std::memory_order_acquire)) {
                         // Stream read error -> treat as EOF if already played data, else error.
                         if (out.playedFrames() > 0) {
                             demuxEof = true;
-                            avcodec_send_packet(codecCtx, nullptr);
+                            if (avcodec_send_packet(codecCtx, nullptr) < 0)
+                                decoderFlushed = true;
                         } else {
                             postError(QObject::tr("Could not open “%1”.").arg(location));
                             return;
@@ -527,24 +646,37 @@ protected:
 
             while (!abort.load(std::memory_order_acquire)) {
                 const int rec = avcodec_receive_frame(codecCtx, frame);
-                if (rec == AVERROR(EAGAIN))
+                if (rec == AVERROR(EAGAIN)) {
+                    if (demuxEof) {
+                        const int rc = avcodec_send_packet(codecCtx, nullptr);
+                        if (rc < 0 && rc != AVERROR_EOF)
+                            decoderFlushed = true;
+                    }
                     break;
+                }
                 if (rec == AVERROR_EOF) {
                     decoderFlushed = true;
                     break;
                 }
-                if (rec < 0)
+                if (rec < 0) {
+                    if (demuxEof)
+                        decoderFlushed = true;
                     break;
+                }
 
                 if (!clockSynced && frame->pts != AV_NOPTS_VALUE && st->time_base.den > 0) {
                     const qint64 frameMs =
                         std::max<qint64>(0, av_rescale_q(frame->pts, st->time_base, AVRational{1, 1000}) -
                                                 containerStartUs / 1000);
-                    out.flush((frameMs * kOutSampleRate) / 1000);
+                    anchorMediaClock(frameMs, activeRate.load(std::memory_order_acquire));
                     clockSynced = true;
                 }
 
-                // Re-init resampler if a chained stream changed sample rate/format/layout.
+                if (!ensureSwr(AVSampleFormat(frame->format), frame->sample_rate, frame->ch_layout)) {
+                    av_frame_unref(frame);
+                    continue;
+                }
+
                 const int outEst = swr_get_out_samples(swr, frame->nb_samples) + 32;
                 if (int(resampBuf.size()) < outEst * kOutChannels)
                     resampBuf.resize(size_t(outEst) * kOutChannels);
@@ -562,14 +694,16 @@ protected:
 
             if (demuxEof && decoderFlushed) {
                 // Flush remaining samples from resampler & filter graph.
-                const int tailEst = swr_get_out_samples(swr, 0) + 64;
-                if (tailEst > 0) {
-                    if (int(resampBuf.size()) < tailEst * kOutChannels)
-                        resampBuf.resize(size_t(tailEst) * kOutChannels);
-                    uint8_t *outPlanes[1] = {reinterpret_cast<uint8_t *>(resampBuf.data())};
-                    const int flushed = swr_convert(swr, outPlanes, tailEst, nullptr, 0);
-                    if (flushed > 0)
-                        pushResampled(resampBuf.data(), flushed);
+                if (swr) {
+                    const int tailEst = swr_get_out_samples(swr, 0) + 64;
+                    if (tailEst > 0) {
+                        if (int(resampBuf.size()) < tailEst * kOutChannels)
+                            resampBuf.resize(size_t(tailEst) * kOutChannels);
+                        uint8_t *outPlanes[1] = {reinterpret_cast<uint8_t *>(resampBuf.data())};
+                        const int flushed = swr_convert(swr, outPlanes, tailEst, nullptr, 0);
+                        if (flushed > 0)
+                            pushResampled(resampBuf.data(), flushed);
+                    }
                 }
                 dsp.flush(writeAllToOut);
 
@@ -611,10 +745,9 @@ protected:
 
 NativeAudioPlayer::NativeAudioPlayer(QObject *parent) : QObject(parent)
 {
-    m_volume = prefs().integer("audio/volume");
-    m_stereoMode = prefs().integer("audio/stereoMode");
-    if (m_stereoMode < 1 || m_stereoMode > 5)
-        m_stereoMode = 1;
+    m_volume.store(prefs().integer("audio/volume"), std::memory_order_relaxed);
+    const int sm = prefs().integer("audio/stereoMode");
+    m_stereoMode.store((sm >= 1 && sm <= 5) ? sm : 1, std::memory_order_relaxed);
     m_deviceId = prefs().string("audio/device");
 }
 
@@ -645,10 +778,10 @@ void NativeAudioPlayer::setState(State s)
 void NativeAudioPlayer::applyOutputGain()
 {
     if (m_worker) {
-        const float gain = PipeWireOut::volumePercentToGain(m_volume) *
+        const float gain = PipeWireOut::volumePercentToGain(m_volume.load(std::memory_order_relaxed)) *
                            m_replayGainLinear.load(std::memory_order_relaxed);
         m_worker->out.setVolume(gain);
-        m_worker->out.setMuted(m_muted);
+        m_worker->out.setMuted(m_muted.load(std::memory_order_relaxed));
     }
 }
 
@@ -656,11 +789,13 @@ void NativeAudioPlayer::pushFilterSpecToWorker()
 {
     if (!m_worker)
         return;
-    const QString spec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
+    const float r = m_rate.load(std::memory_order_relaxed);
+    const QString spec = NativeAudioDsp::buildFilterSpec(r, fx().data(), kOutSampleRate, prefs().flag("audio/timeStretch"));
     {
         QMutexLocker lock(&m_worker->filterMutex);
         m_worker->wantedFilterSpec = spec;
     }
+    m_worker->activeRate.store(r, std::memory_order_release);
     m_worker->filtersDirty.store(true, std::memory_order_release);
 }
 
@@ -673,12 +808,18 @@ void NativeAudioPlayer::startWorker(const QString &location, qint64 startMs, boo
     w->location = location;
     w->startMs = std::max<qint64>(0, startMs);
     w->startPaused = paused;
-    w->dummyOutput = m_dummyOutput.load(std::memory_order_relaxed) ||
-                     prefs().string("audio/output") == QLatin1String("dummy");
+    w->dummyOutput = prefs().string("audio/output") == QLatin1String("dummy");
     w->deviceId = m_deviceId;
     w->replayGainMode = prefs().string("audio/replayGain");
     w->proxyUrl = prefs().string("network/proxy").trimmed();
-    w->wantedFilterSpec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
+    w->allowReconnect = prefs().flag("network/reconnect");
+    w->initVolume = m_volume.load(std::memory_order_relaxed);
+    w->initMuted = m_muted.load(std::memory_order_relaxed);
+    w->initStereoMode = m_stereoMode.load(std::memory_order_relaxed);
+    const float r = m_rate.load(std::memory_order_relaxed);
+    w->activeRate.store(r, std::memory_order_relaxed);
+    w->wantedFilterSpec =
+        NativeAudioDsp::buildFilterSpec(r, fx().data(), kOutSampleRate, prefs().flag("audio/timeStretch"));
     m_worker = w;
     w->start();
 }
@@ -783,18 +924,16 @@ void NativeAudioPlayer::seek(qint64 ms)
 void NativeAudioPlayer::setVolume(int percent)
 {
     percent = std::clamp(percent, 0, 125);
-    if (m_volume == percent)
+    if (m_volume.exchange(percent, std::memory_order_relaxed) == percent)
         return;
-    m_volume = percent;
     applyOutputGain();
     emit volumeChanged(percent);
 }
 
 void NativeAudioPlayer::setMuted(bool muted)
 {
-    if (m_muted == muted)
+    if (m_muted.exchange(muted, std::memory_order_relaxed) == muted)
         return;
-    m_muted = muted;
     applyOutputGain();
     emit mutedChanged(muted);
 }
@@ -802,9 +941,9 @@ void NativeAudioPlayer::setMuted(bool muted)
 void NativeAudioPlayer::setRate(float rate)
 {
     rate = std::clamp(rate, 0.25f, 4.0f);
-    if (std::abs(m_rate - rate) < 0.001f)
+    if (std::abs(m_rate.load(std::memory_order_relaxed) - rate) < 0.001f)
         return;
-    m_rate = rate;
+    m_rate.store(rate, std::memory_order_relaxed);
     pushFilterSpecToWorker();
     emit rateChanged(rate);
 }
@@ -813,7 +952,7 @@ void NativeAudioPlayer::setStereoMode(int mode)
 {
     if (mode < 1 || mode > 5)
         mode = 1;
-    m_stereoMode = mode;
+    m_stereoMode.store(mode, std::memory_order_relaxed);
     if (m_worker)
         m_worker->out.setStereoMode(mode);
 }
@@ -823,7 +962,7 @@ void NativeAudioPlayer::setAudioDevice(const QString &id)
     if (m_deviceId == id)
         return;
     m_deviceId = id;
-    if (m_worker && !m_location.isEmpty()) {
+    if (m_worker && !m_location.isEmpty() && (m_state == Playing || m_state == Paused || m_state == Opening)) {
         const qint64 pos = time();
         const bool wasPaused = (m_state == Paused);
         startWorker(m_location, pos, wasPaused);

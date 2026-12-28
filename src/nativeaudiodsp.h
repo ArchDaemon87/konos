@@ -10,10 +10,9 @@ struct AVFilterContext;
 struct AVFrame;
 
 // Shared native FFmpeg 9 libavfilter audio DSP pipeline for Konos 2.0.
-// Used by both NativeAudioPlayer and NativeVideoPlayer to run playback rate
-// (atempo), 10-band ISO EQ, dynamic range compressor, stereo widening,
-// headphone/room spatialization, and dynamic loudness normalization live
-// without restarting playback or falling back to libVLC.
+// Used by NativeAudioPlayer, NativeVideoPlayer, and NativeDiscPlayer to run
+// playback speed (atempo/asetrate), 10-band ISO EQ, dynamic range compressor,
+// stereo widening, headphone/room spatialization, and loudness normalization live.
 class NativeAudioDsp {
 public:
     NativeAudioDsp();
@@ -24,9 +23,9 @@ public:
 
     // Builds a verified libavfilter graph string for the given rate & EffectsData.
     // Returns an empty string when no DSP processing is active (zero-copy bypass).
-    static QString buildFilterSpec(float rate, const EffectsData &ed, int sampleRate = 48000);
+    static QString buildFilterSpec(float rate, const EffectsData &ed, int sampleRate = 48000, bool timeStretch = true);
 
-    bool init(int sampleRate, const QString &filterSpec);
+    bool init(int sampleRate, QString filterSpec);
     void reset();
     bool isActive() const { return m_graph != nullptr; }
     const QString &spec() const { return m_spec; }

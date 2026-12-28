@@ -5,10 +5,8 @@
 #include <QMutex>
 #include <QObject>
 #include <QString>
-#include <QWaitCondition>
 
 #include <atomic>
-#include <functional>
 
 // Native FFmpeg 9 + PipeWire audio playback engine for Konos 2.0.
 // Demuxes and decodes local audio files and HTTP/HTTPS audio streams on a
@@ -41,16 +39,15 @@ public:
 
     void seek(qint64 ms);
     void setVolume(int percent);
-    int volume() const { return m_volume; }
+    int volume() const { return m_volume.load(std::memory_order_relaxed); }
     void setMuted(bool muted);
-    bool isMuted() const { return m_muted; }
+    bool isMuted() const { return m_muted.load(std::memory_order_relaxed); }
     void setRate(float rate);
-    float rate() const { return m_rate; }
+    float rate() const { return m_rate.load(std::memory_order_relaxed); }
     void setStereoMode(int mode);
-    int stereoMode() const { return m_stereoMode; }
+    int stereoMode() const { return m_stereoMode.load(std::memory_order_relaxed); }
     void setAudioDevice(const QString &id);
     QString audioDevice() const { return m_deviceId; }
-    void setDummyOutput(bool dummy) { m_dummyOutput.store(dummy, std::memory_order_relaxed); }
 
     // Rebuilds live audio filter graph (e.g. when 10-band EQ changes).
     void markFiltersDirty();
@@ -99,13 +96,12 @@ private:
     std::atomic<qint64> m_length{0};
     std::atomic<qint64> m_lastTime{0};
     std::atomic<bool> m_seekable{false};
-    int m_volume = 80;
-    bool m_muted = false;
-    float m_rate = 1.0f;
-    int m_stereoMode = 1;
+    std::atomic<int> m_volume{80};
+    std::atomic<bool> m_muted{false};
+    std::atomic<float> m_rate{1.0f};
+    std::atomic<int> m_stereoMode{1};
     QString m_deviceId;
     std::atomic<float> m_replayGainLinear{1.0f};
-    std::atomic<bool> m_dummyOutput{false};
     bool m_deferredPlay = false;
 
     mutable QMutex m_metaMutex;

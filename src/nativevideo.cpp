@@ -33,9 +33,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/dict.h>
-#include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -68,11 +66,13 @@ struct LiveRecorder {
     int outVideoIdx = -1;
     int outAudioIdx = -1;
     bool gotVideoKey = false;
-    int64_t baseVideoDts = AV_NOPTS_VALUE;
-    int64_t baseAudioDts = AV_NOPTS_VALUE;
+    bool headerWritten = false;
+    int64_t baseUs = AV_NOPTS_VALUE;
+    int64_t lastVideoDts = AV_NOPTS_VALUE;
+    int64_t lastAudioDts = AV_NOPTS_VALUE;
     QString path;
 
-    bool isOpen() const { return outFmt != nullptr; }
+    bool isOpen() const { return outFmt != nullptr && headerWritten; }
 
     bool start(const QString &filePath, AVFormatContext *inFmt, int vIdx, int aIdx)
     {
@@ -114,21 +114,22 @@ struct LiveRecorder {
             stop();
             return false;
         }
+        headerWritten = true;
         inVideoIdx = outVideoIdx >= 0 ? vIdx : -1;
         inAudioIdx = outAudioIdx >= 0 ? aIdx : -1;
         gotVideoKey = (inVideoIdx < 0);
-        baseVideoDts = AV_NOPTS_VALUE;
-        baseAudioDts = AV_NOPTS_VALUE;
+        baseUs = AV_NOPTS_VALUE;
+        lastVideoDts = lastAudioDts = AV_NOPTS_VALUE;
         path = filePath;
         return true;
     }
 
     void writePacket(AVFormatContext *inFmt, const AVPacket *src)
     {
-        if (!outFmt || !inFmt || !src)
+        if (!outFmt || !headerWritten || !inFmt || !src)
             return;
         int outIdx = -1;
-        int64_t *baseDts = nullptr;
+        int64_t *lastDts = nullptr;
         if (src->stream_index == inVideoIdx && outVideoIdx >= 0) {
             if (!gotVideoKey) {
                 if (!(src->flags & AV_PKT_FLAG_KEY))
@@ -136,12 +137,12 @@ struct LiveRecorder {
                 gotVideoKey = true;
             }
             outIdx = outVideoIdx;
-            baseDts = &baseVideoDts;
+            lastDts = &lastVideoDts;
         } else if (src->stream_index == inAudioIdx && outAudioIdx >= 0) {
             if (!gotVideoKey)
                 return;
             outIdx = outAudioIdx;
-            baseDts = &baseAudioDts;
+            lastDts = &lastAudioDts;
         } else {
             return;
         }
@@ -151,15 +152,33 @@ struct LiveRecorder {
         const AVStream *inSt = inFmt->streams[src->stream_index];
         const AVStream *outSt = outFmt->streams[outIdx];
         const int64_t refDts = dup->dts != AV_NOPTS_VALUE ? dup->dts : dup->pts;
-        if (*baseDts == AV_NOPTS_VALUE && refDts != AV_NOPTS_VALUE)
-            *baseDts = refDts;
-        if (*baseDts != AV_NOPTS_VALUE) {
+        if (refDts != AV_NOPTS_VALUE && inSt->time_base.den > 0) {
+            const int64_t pktUs = av_rescale_q(refDts, inSt->time_base, AVRational{1, AV_TIME_BASE});
+            if (baseUs == AV_NOPTS_VALUE)
+                baseUs = pktUs;
+            const int64_t baseInTb = av_rescale_q(baseUs, AVRational{1, AV_TIME_BASE}, inSt->time_base);
             if (dup->pts != AV_NOPTS_VALUE)
-                dup->pts = std::max<int64_t>(0, dup->pts - *baseDts);
+                dup->pts -= baseInTb;
             if (dup->dts != AV_NOPTS_VALUE)
-                dup->dts = std::max<int64_t>(0, dup->dts - *baseDts);
+                dup->dts -= baseInTb;
         }
         av_packet_rescale_ts(dup, inSt->time_base, outSt->time_base);
+        // Ensure monotonically increasing DTS (preserving PTS >= DTS for B-frames).
+        if (dup->dts != AV_NOPTS_VALUE) {
+            if (dup->dts < 0) {
+                const int64_t shift = -dup->dts;
+                dup->dts = 0;
+                if (dup->pts != AV_NOPTS_VALUE)
+                    dup->pts += shift;
+            }
+            if (*lastDts != AV_NOPTS_VALUE && dup->dts <= *lastDts) {
+                const int64_t shift = (*lastDts + 1) - dup->dts;
+                dup->dts = *lastDts + 1;
+                if (dup->pts != AV_NOPTS_VALUE && dup->pts < dup->dts)
+                    dup->pts += shift;
+            }
+            *lastDts = dup->dts;
+        }
         dup->stream_index = outIdx;
         dup->pos = -1;
         av_interleaved_write_frame(outFmt, dup);
@@ -170,15 +189,17 @@ struct LiveRecorder {
     {
         if (outFmt) {
             if (outFmt->pb) {
-                av_write_trailer(outFmt);
+                if (headerWritten)
+                    av_write_trailer(outFmt);
                 avio_closep(&outFmt->pb);
             }
             avformat_free_context(outFmt);
             outFmt = nullptr;
         }
+        headerWritten = false;
         inVideoIdx = inAudioIdx = outVideoIdx = outAudioIdx = -1;
         gotVideoKey = false;
-        baseVideoDts = baseAudioDts = AV_NOPTS_VALUE;
+        baseUs = lastVideoDts = lastAudioDts = AV_NOPTS_VALUE;
         path.clear();
     }
 
@@ -465,11 +486,17 @@ public:
     std::atomic<int> switchAudioStream{-2}; // -2: no change, -1: off, >=0: stream index
     std::atomic<int> switchVideoStream{-2};
     std::atomic<int> switchSubStream{-2};
+    std::atomic<bool> externalAssActive{false};
     std::atomic<bool> filtersDirty{false};
+    std::atomic<bool> deintDirty{true};
     std::atomic<bool> recordDirty{false};
     std::atomic<float> rate{1.0f};
     std::atomic<qint64> audioDelayMs{0};
     std::atomic<qint64> currentTimeMs{0};
+    bool allowReconnect = true;
+    bool dropLateFrames = true;
+    int skipLoopMode = 0;
+    bool fastDecode = false;
 
     // Shared master clock (in media seconds).
     mutable QMutex clockMutex;
@@ -652,9 +679,11 @@ protected:
             if (scheme == QLatin1String("rtsp") || scheme == QLatin1String("rtsps")) {
                 av_dict_set(&opts, "rtsp_transport", "tcp", 0);
             } else {
-                av_dict_set(&opts, "reconnect", "1", 0);
-                av_dict_set(&opts, "reconnect_streamed", "1", 0);
-                av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+                if (allowReconnect) {
+                    av_dict_set(&opts, "reconnect", "1", 0);
+                    av_dict_set(&opts, "reconnect_streamed", "1", 0);
+                    av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+                }
                 av_dict_set(&opts, "icy", "1", 0);
                 if (!proxyUrl.isEmpty())
                     av_dict_set(&opts, "http_proxy", proxyUrl.toUtf8().constData(), 0);
@@ -678,9 +707,10 @@ protected:
         if (bestVideo >= 0 && (fmt->streams[bestVideo]->disposition & AV_DISPOSITION_ATTACHED_PIC))
             bestVideo = -1;
         // For adaptive HLS/DASH streams with multiple video variants, honor video/streamResolution.
-        if (isRemote && preferredResolution > 0) {
+        // preferredResolution == -1 means "Best" (highest available resolution).
+        if (isRemote && (preferredResolution > 0 || preferredResolution == -1)) {
             int chosenV = -1;
-            int bestDiff = INT_MAX;
+            int bestScore = INT_MAX;
             for (unsigned i = 0; i < fmt->nb_streams; ++i) {
                 const AVStream *st = fmt->streams[i];
                 if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || (st->disposition & AV_DISPOSITION_ATTACHED_PIC))
@@ -688,11 +718,12 @@ protected:
                 const int h = st->codecpar->height;
                 if (h <= 0)
                     continue;
-                // Prefer highest resolution <= preferredResolution; else closest above.
-                const int diff = (h <= preferredResolution) ? (preferredResolution - h)
-                                                            : (100000 + (h - preferredResolution));
-                if (diff < bestDiff) {
-                    bestDiff = diff;
+                const int score = (preferredResolution < 0)
+                                      ? -h
+                                      : ((h <= preferredResolution) ? (preferredResolution - h)
+                                                                    : (100000 + (h - preferredResolution)));
+                if (score < bestScore) {
+                    bestScore = score;
                     chosenV = int(i);
                 }
             }
@@ -700,6 +731,20 @@ protected:
                 bestVideo = chosenV;
         }
         int bestAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestVideo, nullptr, 0);
+
+        // Discard inactive video/audio streams so HLS/DASH demuxers don't fetch unused variants.
+        auto updateStreamDiscard = [&](int vIdx, int aIdx, int sIdx) {
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                const AVMediaType mt = fmt->streams[i]->codecpar->codec_type;
+                if (mt == AVMEDIA_TYPE_VIDEO)
+                    fmt->streams[i]->discard = (int(i) == vIdx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+                else if (mt == AVMEDIA_TYPE_AUDIO)
+                    fmt->streams[i]->discard = (int(i) == aIdx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+                else if (mt == AVMEDIA_TYPE_SUBTITLE)
+                    fmt->streams[i]->discard = (sIdx < 0 || int(i) == sIdx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+            }
+        };
+        updateStreamDiscard(bestVideo, bestAudio, -1);
 
         QList<StreamTrack> discoveredTracks;
         int vIdx = 0, aIdx = 0, sIdx = 0;
@@ -783,7 +828,8 @@ protected:
                  fmt->streams[bestVideo]->time_base.den > 0)
             durationMs = av_rescale_q(fmt->streams[bestVideo]->duration, fmt->streams[bestVideo]->time_base,
                                       AVRational{1, 1000});
-        const bool canSeek = durationMs > 0 && fmt->pb && (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL);
+        // HLS/DASH VOD demuxers use AVFMT_NOFILE (fmt->pb == nullptr) but still support av_seek_frame.
+        const bool canSeek = durationMs > 0 && (!fmt->pb || (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL));
 
         QList<ChapterInfo> discoveredChapters;
         for (unsigned i = 0; i < fmt->nb_chapters; ++i) {
@@ -869,14 +915,15 @@ protected:
             }
         }
 
+        const bool initPaused = startPaused || paused.load(std::memory_order_acquire);
         if (activeAudio >= 0) {
             out.flush((qint64(initialSec * 1000.0) * kOutSampleRate) / 1000);
             anchorAudioClock(initialSec);
         } else {
-            anchorWallClock(initialSec, !startPaused);
+            anchorWallClock(initialSec, !initPaused);
         }
 
-        if (startPaused) {
+        if (initPaused) {
             paused.store(true, std::memory_order_release);
             if (activeAudio >= 0)
                 out.setPaused(true);
@@ -1062,8 +1109,12 @@ protected:
                         }
                         if (audioQ.currentSerial() != pktSerial)
                             continue;
-                        break;
+                        // Stay alive in case user seeks back before the other stream finishes!
+                        audioFinished.store(true, std::memory_order_release);
+                        requestWake();
+                        continue;
                     }
+                    audioFinished.store(false, std::memory_order_relaxed);
 
                     if (!aCtx || pkt->stream_index != openedStream) {
                         av_packet_unref(pkt);
@@ -1177,6 +1228,16 @@ protected:
                         vCtx->thread_count = threads > 0 ? threads : std::min(8, std::max(2, QThread::idealThreadCount()));
                         vCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
                     }
+                    if (skipLoopMode >= 4)
+                        vCtx->skip_loop_filter = AVDISCARD_ALL;
+                    else if (skipLoopMode == 3)
+                        vCtx->skip_loop_filter = AVDISCARD_NONKEY;
+                    else if (skipLoopMode == 2)
+                        vCtx->skip_loop_filter = AVDISCARD_BIDIR;
+                    else if (skipLoopMode == 1)
+                        vCtx->skip_loop_filter = AVDISCARD_NONREF;
+                    if (fastDecode)
+                        vCtx->flags2 |= AV_CODEC_FLAG2_FAST;
                     if (avcodec_open2(vCtx, dec, nullptr) < 0) {
                         if (usingVaapi) {
                             // Clean fallback to software decode if VA-API open fails.
@@ -1202,14 +1263,14 @@ protected:
                     return true;
                 };
 
-                auto emitCpuFrame = [&](AVFrame *cpu, const AVStream *st, quint64 pktSerial) {
+                auto emitCpuFrame = [&](AVFrame *cpu, const AVStream *st, AVRational ptsTb, quint64 pktSerial) {
                     if (cpu->width <= 0 || cpu->height <= 0)
                         return;
 
                     double ptsSec = lastVideoPts;
                     const int64_t bestPts = cpu->best_effort_timestamp != AV_NOPTS_VALUE ? cpu->best_effort_timestamp : cpu->pts;
-                    if (bestPts != AV_NOPTS_VALUE && st->time_base.den > 0)
-                        ptsSec = std::max(0.0, double(bestPts) * av_q2d(st->time_base) - double(containerStartUs) * 1e-6);
+                    if (bestPts != AV_NOPTS_VALUE && ptsTb.den > 0)
+                        ptsSec = std::max(0.0, double(bestPts) * av_q2d(ptsTb) - double(containerStartUs) * 1e-6);
                     lastVideoPts = ptsSec;
 
                     const bool isSeekPreview = showSeekFrame.load(std::memory_order_acquire);
@@ -1233,11 +1294,11 @@ protected:
                             const double master = masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
                             const double r = std::max(0.25, double(rate.load(std::memory_order_acquire)));
                             const double diff = (ptsSec - master) / r;
-                            if (!dummyOutput && diff < -0.090)
+                            if (!dummyOutput && dropLateFrames && diff < -0.090)
                                 return; // late frame: drop to preserve lip-sync
-                            if (diff <= 0.002 || diff > 2.5)
+                            if (diff <= 0.002)
                                 break;
-                            const unsigned long maxSleep = dummyOutput ? 4ul : 12ul;
+                            const unsigned long maxSleep = dummyOutput ? 4ul : 16ul;
                             const unsigned long sleepMs =
                                 std::min<unsigned long>(maxSleep, std::max<unsigned long>(1, static_cast<unsigned long>(diff * 1000.0)));
                             QMutexLocker lock(&wakeMutex);
@@ -1318,8 +1379,25 @@ protected:
                         cb(fd);
                 };
 
+                QString cachedDeintMode;
                 auto presentFrame = [&](AVFrame *srcFrame, const AVStream *st, quint64 pktSerial) {
-                    // Transfer VA-API GPU surface to system NV12/P010 planes (Phase 4 adds zero-copy DMA-BUF).
+                    // Drop clearly late frames BEFORE expensive VA-API GPU->CPU readback and yadif!
+                    if (!dummyOutput && dropLateFrames && !showSeekFrame.load(std::memory_order_acquire) &&
+                        !paused.load(std::memory_order_acquire) && st->time_base.den > 0) {
+                        const int64_t rawPts =
+                            srcFrame->best_effort_timestamp != AV_NOPTS_VALUE ? srcFrame->best_effort_timestamp : srcFrame->pts;
+                        if (rawPts != AV_NOPTS_VALUE) {
+                            const double srcSec =
+                                std::max(0.0, double(rawPts) * av_q2d(st->time_base) - double(containerStartUs) * 1e-6);
+                            const double master =
+                                masterClockSec() + double(audioDelayMs.load(std::memory_order_relaxed)) * 1e-3;
+                            const double r = std::max(0.25, double(rate.load(std::memory_order_acquire)));
+                            if ((srcSec - master) / r < -0.090)
+                                return;
+                        }
+                    }
+
+                    // Transfer VA-API GPU surface to system NV12/P010 planes.
                     AVFrame *cpu = srcFrame;
                     if (srcFrame->format == AV_PIX_FMT_VAAPI) {
                         av_frame_unref(swFrame);
@@ -1332,11 +1410,11 @@ protected:
                         return;
 
                     // Optional yadif deinterlacing (zero overhead on progressive video).
-                    QString dMode;
-                    {
+                    if (deintDirty.exchange(false, std::memory_order_acquire)) {
                         QMutexLocker lock(&filterMutex);
-                        dMode = deinterlaceMode;
+                        cachedDeintMode = deinterlaceMode;
                     }
+                    const QString &dMode = cachedDeintMode;
                     const bool wantDeint =
                         !dMode.isEmpty() && dMode != QLatin1String("off") &&
                         (dMode != QLatin1String("auto") || (cpu->flags & AV_FRAME_FLAG_INTERLACED) != 0 ||
@@ -1344,25 +1422,26 @@ protected:
                     if (!wantDeint) {
                         if (deintGraph.graph)
                             deintGraph.reset();
-                        emitCpuFrame(cpu, st, pktSerial);
+                        emitCpuFrame(cpu, st, st->time_base, pktSerial);
                         return;
                     }
                     if (!deintGraph.graph || deintGraph.width != cpu->width || deintGraph.height != cpu->height ||
                         deintGraph.pixFmt != AVPixelFormat(cpu->format) || deintGraph.mode != dMode) {
                         if (!deintGraph.init(cpu->width, cpu->height, AVPixelFormat(cpu->format), st->time_base,
                                              st->sample_aspect_ratio, dMode)) {
-                            emitCpuFrame(cpu, st, pktSerial);
+                            emitCpuFrame(cpu, st, st->time_base, pktSerial);
                             return;
                         }
                     }
                     if (av_buffersrc_add_frame_flags(deintGraph.src, cpu, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
+                        const AVRational outTb = av_buffersink_get_time_base(deintGraph.sink);
                         while (!abort.load(std::memory_order_acquire) && videoQ.currentSerial() == pktSerial &&
                                av_buffersink_get_frame(deintGraph.sink, deintFrame) >= 0) {
-                            emitCpuFrame(deintFrame, st, pktSerial);
+                            emitCpuFrame(deintFrame, st, outTb, pktSerial);
                             av_frame_unref(deintFrame);
                         }
                     } else {
-                        emitCpuFrame(cpu, st, pktSerial);
+                        emitCpuFrame(cpu, st, st->time_base, pktSerial);
                     }
                 };
 
@@ -1394,11 +1473,23 @@ protected:
                                 presentFrame(frame, st, pktSerial);
                                 av_frame_unref(frame);
                             }
+                            if (deintGraph.graph && av_buffersrc_add_frame(deintGraph.src, nullptr) >= 0) {
+                                const AVRational outTb = av_buffersink_get_time_base(deintGraph.sink);
+                                while (!abort.load(std::memory_order_acquire) && videoQ.currentSerial() == pktSerial &&
+                                       av_buffersink_get_frame(deintGraph.sink, deintFrame) >= 0) {
+                                    emitCpuFrame(deintFrame, st, outTb, pktSerial);
+                                    av_frame_unref(deintFrame);
+                                }
+                            }
                         }
                         if (videoQ.currentSerial() != pktSerial)
                             continue;
-                        break;
+                        // Stay alive in case user seeks back before audio finishes!
+                        videoFinished.store(true, std::memory_order_release);
+                        requestWake();
+                        continue;
                     }
+                    videoFinished.store(false, std::memory_order_relaxed);
 
                     if (!vCtx || pkt->stream_index != openedStream) {
                         av_packet_unref(pkt);
@@ -1472,7 +1563,8 @@ protected:
         auto openSubStream = [&](int idx) {
             closeSubStream();
             if (idx < 0 || unsigned(idx) >= fmt->nb_streams) {
-                owner->m_subRenderer.clearTrack();
+                if (!externalAssActive.load(std::memory_order_acquire))
+                    owner->m_subRenderer.clearTrack();
                 return;
             }
             AVStream *st = fmt->streams[idx];
@@ -1486,8 +1578,13 @@ protected:
                 return;
             }
             subCtx = avcodec_alloc_context3(dec);
-            if (!subCtx || avcodec_parameters_to_context(subCtx, st->codecpar) < 0 ||
-                avcodec_open2(subCtx, dec, nullptr) < 0) {
+            if (!subCtx || avcodec_parameters_to_context(subCtx, st->codecpar) < 0) {
+                closeSubStream();
+                owner->m_subRenderer.clearTrack();
+                return;
+            }
+            subCtx->pkt_timebase = st->time_base;
+            if (avcodec_open2(subCtx, dec, nullptr) < 0) {
                 closeSubStream();
                 owner->m_subRenderer.clearTrack();
                 return;
@@ -1642,8 +1739,11 @@ protected:
             if (reqA != -2 && reqA != activeAudio) {
                 activeAudio = reqA;
                 curAudioIdx.store(activeAudio, std::memory_order_release);
-                if (activeAudio < 0)
+                updateStreamDiscard(activeVideo, activeAudio, activeSub);
+                if (activeAudio < 0) {
+                    out.flush(0);
                     anchorWallClock(masterClockSec(), !paused.load(std::memory_order_acquire));
+                }
                 audioQ.flush();
                 if (hasPendingPkt) {
                     av_packet_unref(pkt);
@@ -1654,6 +1754,12 @@ protected:
             if (reqV != -2 && reqV != activeVideo) {
                 activeVideo = reqV;
                 curVideoIdx.store(activeVideo, std::memory_order_release);
+                updateStreamDiscard(activeVideo, activeAudio, activeSub);
+                if (activeVideo >= 0 && unsigned(activeVideo) < fmt->nb_streams &&
+                    fmt->streams[activeVideo]->codecpar->width > 0 && fmt->streams[activeVideo]->codecpar->height > 0) {
+                    owner->m_subRenderer.setVideoStorageSize(
+                        QSize(fmt->streams[activeVideo]->codecpar->width, fmt->streams[activeVideo]->codecpar->height));
+                }
                 videoQ.flush();
                 if (hasPendingPkt) {
                     av_packet_unref(pkt);
@@ -1663,6 +1769,7 @@ protected:
             const int reqS = switchSubStream.exchange(-2, std::memory_order_acq_rel);
             if (reqS != -2 && reqS != activeSub) {
                 openSubStream(reqS);
+                updateStreamDiscard(activeVideo, activeAudio, activeSub);
                 // Re-seek to current position when enabling an embedded subtitle stream
                 // so already-demuxed packets around the current timestamp are decoded immediately.
                 if (activeSub >= 0 && canSeek && seekTargetMs.load(std::memory_order_relaxed) < 0) {
@@ -1860,7 +1967,8 @@ void NativeVideoPlayer::pushFilterSpecToSession()
 {
     if (!m_session)
         return;
-    const QString spec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
+    const QString spec =
+        NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate, prefs().flag("audio/timeStretch"));
     {
         QMutexLocker lock(&m_session->filterMutex);
         m_session->wantedFilterSpec = spec;
@@ -1877,16 +1985,21 @@ void NativeVideoPlayer::startSession(const QString &location, qint64 startMs, bo
     s->location = location;
     s->startMs = std::max<qint64>(0, startMs);
     s->startPaused = paused;
-    s->dummyOutput = m_dummyOutput.load(std::memory_order_relaxed) ||
-                     prefs().string("audio/output") == QLatin1String("dummy");
+    s->dummyOutput = prefs().string("audio/output") == QLatin1String("dummy");
     s->wantHwDecode = prefs().flag("video/hw");
+    s->allowReconnect = prefs().flag("network/reconnect");
+    s->dropLateFrames = prefs().flag("video/dropLate");
+    s->skipLoopMode = prefs().integer("performance/skipLoop");
+    s->fastDecode = prefs().flag("performance/fastDecode");
     s->deviceId = m_deviceId;
     s->proxyUrl = prefs().string("network/proxy").trimmed();
     s->preferredResolution = prefs().integer("video/streamResolution");
     s->rate.store(m_rate, std::memory_order_relaxed);
     s->audioDelayMs.store(m_audioDelayMs, std::memory_order_relaxed);
-    s->wantedFilterSpec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
+    s->wantedFilterSpec =
+        NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate, prefs().flag("audio/timeStretch"));
     s->deinterlaceMode = m_deinterlace;
+    s->deintDirty.store(true, std::memory_order_relaxed);
     s->wantedRecording = m_recording;
     s->wantedRecordPath = m_recordPath;
     m_session = s;
@@ -2029,7 +2142,7 @@ void NativeVideoPlayer::setAudioDevice(const QString &id)
     if (m_deviceId == id)
         return;
     m_deviceId = id;
-    if (m_session && !m_location.isEmpty()) {
+    if (m_session && !m_location.isEmpty() && (m_state == Playing || m_state == Paused || m_state == Opening)) {
         const qint64 pos = time();
         const bool wasPaused = (m_state == Paused);
         startSession(m_location, pos, wasPaused);
@@ -2040,8 +2153,11 @@ void NativeVideoPlayer::setDeinterlace(const QString &mode)
 {
     m_deinterlace = mode;
     if (m_session) {
-        QMutexLocker lock(&m_session->filterMutex);
-        m_session->deinterlaceMode = mode;
+        {
+            QMutexLocker lock(&m_session->filterMutex);
+            m_session->deinterlaceMode = mode;
+        }
+        m_session->deintDirty.store(true, std::memory_order_release);
     }
 }
 
@@ -2071,8 +2187,10 @@ void NativeVideoPlayer::setAudioTrack(int streamId)
         QMutexLocker lock(&m_metaMutex);
         m_selectedAudio = streamId;
     }
-    if (m_session)
+    if (m_session) {
         m_session->switchAudioStream.store(streamId, std::memory_order_release);
+        m_session->requestWake();
+    }
     emit tracksChanged();
 }
 
@@ -2091,6 +2209,8 @@ void NativeVideoPlayer::setVideoTrack(int streamId)
 
 void NativeVideoPlayer::setSubtitleTrack(int streamId)
 {
+    if (m_session)
+        m_session->externalAssActive.store(false, std::memory_order_release);
     if (streamId < 0)
         m_subRenderer.clearTrack();
     if (m_session) {
@@ -2101,16 +2221,19 @@ void NativeVideoPlayer::setSubtitleTrack(int streamId)
 
 bool NativeVideoPlayer::loadExternalAssSubtitle(const QString &path)
 {
+    const bool ok = m_subRenderer.loadAssFile(path);
     if (m_session) {
+        m_session->externalAssActive.store(ok, std::memory_order_release);
         m_session->switchSubStream.store(-1, std::memory_order_release);
         m_session->requestWake();
     }
-    return m_subRenderer.loadAssFile(path);
+    return ok;
 }
 
 void NativeVideoPlayer::clearSubtitleOverlay()
 {
     if (m_session) {
+        m_session->externalAssActive.store(false, std::memory_order_release);
         m_session->switchSubStream.store(-1, std::memory_order_release);
         m_session->requestWake();
     }

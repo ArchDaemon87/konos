@@ -150,16 +150,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         showNotice(tr("Sleep timer: playback paused"));
     });
 
-    // Engine-wide options need a fresh libVLC instance.
+    // Engine-wide options that require reloading the active playback session.
     m_reinitTimer.setSingleShot(true);
     m_reinitTimer.setInterval(500);
     connect(&m_reinitTimer, &QTimer::timeout, this, [this] { m_player->reinitialize(); });
     connect(&prefs(), &Prefs::changed, this, [this](const QString &key) {
         static const QStringList engineKeys = {
-            "network/caching", "performance/fileCaching", "performance/skipLoop", "performance/fastSeek",
-            "subs/fuzzy", "subs/language", "subs/encoding", "subs/paths", "privacy/metaNetwork", "advanced/args",
-            "video/dropLate", "audio/timeStretch", "audio/replayGain", "audio/output", "network/proxy",
-            "network/reconnect", "performance/threads", "performance/fastDecode"};
+            "diag/developer", "diag/logLevel", "performance/skipLoop", "performance/threads",
+            "performance/fastDecode", "subs/fuzzy", "subs/paths", "video/dropLate", "audio/timeStretch",
+            "audio/replayGain", "audio/output", "network/proxy", "network/reconnect"};
         if (engineKeys.contains(key))
             m_reinitTimer.start();
         if (key == "ui/libraryQueue" && m_libraryQueue != prefs().flag(key)) {
@@ -168,8 +167,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         }
         if (key == "ui/miniPlayer")
             updateLayout();
-        if (key == "video/hw" && m_player->hasMedia())
-            m_player->restart();
+        if (key == "video/hw")
+            m_player->reinitialize();
         if (key == "video/aspect")
             m_video->setAspectRatio(prefs().string(key));
         if (key == "audio/visualizer") {
@@ -210,7 +209,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
             m_defaultsFor = m_player->location();
             ShowPresets::instance().applyDefaultTracks();
         }
-        usePlainSubtitles();
     });
     connect(m_player, &Player::tracksChanged, this, [this] {
         if (m_player->hasMedia())
@@ -313,9 +311,13 @@ void MainWindow::connectPlayer()
     });
     connect(m_player, &Player::discMenuChanged, m_actMenuEnter, &QAction::setEnabled);
     connect(m_player, &Player::errorOccurred, this, [this](const QString &msg) {
+        const quint64 gen = m_playGen;
         showError(msg);
-        if (m_index >= 0 && m_index + 1 < m_queue.size() && prefs().flag("playback/autoNext"))
-            QTimer::singleShot(400, this, [this] { next(false); });
+        if (gen == m_playGen && m_index >= 0 && m_index + 1 < m_queue.size() && prefs().flag("playback/autoNext"))
+            QTimer::singleShot(400, this, [this, gen] {
+                if (gen == m_playGen)
+                    next(false);
+            });
     });
     connect(m_player, &Player::metaChanged, this, &MainWindow::updateTitle);
     connect(m_player, &Player::metaChanged, this, [this] {
@@ -488,49 +490,6 @@ void MainWindow::updateMiniPlayer()
     m_mini->setVisible(show);
     if (show)
         m_mini->place();
-}
-
-// "Use the subtitles' own styling" off: VLC 3 can only show SSA/ASS tracks
-// with their styling (libass), so a styled track is swapped for a plain SRT
-// copy made from its text, which then takes the look from the settings.
-void MainWindow::usePlainSubtitles()
-{
-    if (fx().data().subEmbeddedStyle || !m_player->hasMedia() || m_player->isNativeSubtitleActive())
-        return;
-    const int current = m_player->subtitleTrack();
-    if (current < 0)
-        return;
-    bool styled = false;
-    for (const Player::TrackInfo &t : m_player->trackInfo())
-        if (t.id == current) {
-            char cc[5] = {};
-            memcpy(cc, &t.fourcc, 4);
-            styled = qstrcmp(cc, "ssa ") == 0;
-        }
-    if (!styled)
-        return;
-    const QString done = m_player->location() + "#" + QString::number(current);
-    if (m_plainDone.contains(done))
-        return;
-    QString key;
-    int embeddedIndex = 0;
-    for (const Player::SubtitleTrack &t : m_player->subtitleTrackList()) {
-        if (t.id == current) {
-            key = t.external ? t.file : SubtitleCues::embeddedKey(m_player->location(), embeddedIndex);
-            break;
-        }
-        if (!t.external)
-            ++embeddedIndex;
-    }
-    if (key.isEmpty())
-        return;
-    const auto state = SubtitleCues::instance().state(key);
-    if (state == SubtitleCues::Loading)
-        return; // ready() brings us back
-    m_plainDone.insert(done);
-    const QString plain = SubtitleCues::instance().plainFile(key);
-    if (!plain.isEmpty())
-        m_player->addSubtitleFile(plain); // and selects it
 }
 
 void MainWindow::placeVideoOverlays()
@@ -1072,6 +1031,8 @@ void MainWindow::updateQueueViews()
     m_library->setQueue(m_queue, m_index);
     m_side->setNowPlaying(m_current);
     m_library->setNowPlaying(m_current);
+    if (m_mpris)
+        m_mpris->notifyQueueChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,8 +1175,7 @@ void MainWindow::openFile()
 
 void MainWindow::openCapture()
 {
-    auto *dialog = new CaptureDeviceOverlay(this, [this](const QString &mrl, const QStringList &options) {
-        m_player->setMediaOptions(mrl, options);
+    auto *dialog = new CaptureDeviceOverlay(this, [this](const QString &mrl, const QStringList &) {
         playItems({mrl}, 0);
         showPlayer();
     });

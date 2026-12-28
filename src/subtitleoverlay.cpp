@@ -753,7 +753,7 @@ void SubtitleOverlay::fetchLink()
     m_items[0].state = Row::Working;
     updateRow(0);
     updateFooter();
-    const int generation = m_generation;
+    const int generation = ++m_generation;
     if (m_linkReply)
         m_linkReply->abort();
     QNetworkReply *reply = net->get(req);

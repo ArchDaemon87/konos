@@ -36,9 +36,6 @@ public:
     // Extracts text subtitle cues from the index-th subtitle stream of video via libav.
     static QList<Cue> extractEmbeddedCues(const QString &video, int index,
                                           const std::atomic<bool> *cancel = nullptr);
-    // A plain SRT copy of a Ready track (no fonts, colours or positions),
-    // written to the cache; empty if the track isn't ready.
-    QString plainFile(const QString &key);
 
 signals:
     void ready(const QString &key); // loaded or failed

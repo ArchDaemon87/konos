@@ -308,23 +308,15 @@ QWidget *overwriteNote(const QString &text)
     return w;
 }
 struct EmbedPlan {
-    QSet<QString> vlcCopies;
     QSet<QString> folders;
 };
 
-// Collect GUI-thread-only cache paths before handing off TagLib/image work to a worker thread.
+// Collect GUI-thread-only paths before handing off TagLib/image work to a worker thread.
 EmbedPlan collectEmbedPlan(const QStringList &tracks)
 {
     EmbedPlan plan;
-    const QString vlcCacheRoot =
-        QDir::cleanPath(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/vlc/art") + "/";
-    for (const QString &path : tracks) {
-        for (const QString &art : {library().meta(path).art,
-                                   musicIndex().track(path) ? musicIndex().track(path)->art : QString()})
-            if (!art.isEmpty() && QDir::cleanPath(art).startsWith(vlcCacheRoot))
-                plan.vlcCopies.insert(art);
+    for (const QString &path : tracks)
         plan.folders.insert(QFileInfo(path).absolutePath());
-    }
     return plan;
 }
 
@@ -372,8 +364,6 @@ QString embedAlbumArtWorker(const QStringList &tracks, const QByteArray &image, 
         if (file.isNull() || !file.setComplexProperties("PICTURE", {cover}) || !file.save())
             failed << QFileInfo(path).fileName();
     }
-    for (const QString &art : plan.vlcCopies)
-        DataFile::write(art, jpeg);
     if (folderCopy)
         for (const QString &dir : plan.folders)
             DataFile::write(dir + "/cover.jpg", jpeg); // replaces one there only once it's complete

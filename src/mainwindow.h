@@ -132,8 +132,6 @@ private:
     QTimer m_infoTimer;     // how long the metadata card stays after the pointer moves
     QTimer m_defaultsTimer; // waits for the tracks to settle before picking defaults
     QString m_defaultsFor;  // the item default tracks were picked for
-    QSet<QString> m_plainDone; // "location#track" swapped for a plain copy
-    void usePlainSubtitles();
     Toast *m_updateToast = nullptr;
     Toast *m_toast;
 

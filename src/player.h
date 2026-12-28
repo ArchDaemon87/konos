@@ -102,7 +102,6 @@ public:
         int id = -1;
         QString language;
         QString codec;
-        quint32 fourcc = 0;
         QString description;
         int width = 0, height = 0;
         double fps = 0;
@@ -172,8 +171,6 @@ public:
 
     void restart();
     void reinitialize();
-
-    void setMediaOptions(const QString &location, const QStringList &options) { m_mediaOptions[location] = options; }
 
     // The latest decoded picture at the decoded size (I420, NV12, 10-bit P010,
     // or 10-bit I0AL). VideoWidget performs YUV->RGB, upscaling, and color grading on the GPU.
@@ -251,6 +248,7 @@ private:
     void discoverNativeExternalSubs(const QString &location);
     bool tryActivateNativeSubtitle(int id);
     QString makeRecordingPath() const;
+    void applyDiagnostics();
 
     NativeAudioPlayer *m_nativeAudio = nullptr;
     bool m_useNativeAudio = false;
@@ -279,9 +277,9 @@ private:
     int m_nativeSubTrack = -1;
     int m_nativeOverlaySubTrack = -1;
     QString m_nativeSubKey;
-    QHash<QString, QStringList> m_mediaOptions;
     bool m_recording = false;
     QString m_recordPath;
+    std::atomic<quint64> m_openGen{0};
 
     struct FrameBuffer {
         uchar *data = nullptr;
@@ -304,7 +302,6 @@ private:
     int m_nativeSlotIdx = 0;
     std::shared_ptr<FrameBuffer> m_frontFrame;
     quint64 m_frontSerial = 0;
-    PixelFormat m_pixelFormat = PixelFormat::I420;
     unsigned m_width = 0, m_height = 0;
     unsigned m_displayWidth = 0, m_displayHeight = 0;
     quint64 m_serial = 0;

@@ -2272,6 +2272,12 @@ void KonosTests::nativeSubtitlesLibassRendersStyledAss()
     // After the dialogue ends, overlay clears cleanly.
     const auto ovEmpty = renderer.render(5000, QSize(320, 240));
     QVERIFY(ovEmpty.image.isNull());
+
+    // Clearing fonts and resetting must safely tear down ASS_Renderer before ass_clear_fonts().
+    renderer.clearFonts();
+    renderer.resetAll();
+    QVERIFY(renderer.loadAssMemory(assScript));
+    QVERIFY(!renderer.render(500, QSize(320, 240)).image.isNull());
 }
 
 void KonosTests::nativeSubtitlesBitmapPgsAndVobSubOverlay()
@@ -2414,6 +2420,10 @@ void KonosTests::nativeAudioDspBuildsAndProcessesFullFilterChain()
         NativeAudioDsp dsp;
         QVERIFY2(dsp.init(48000, spec), qPrintable(spec));
         QVERIFY(dsp.isActive());
+        // Re-initializing with dsp.spec() (as done on seek) must preserve the active chain!
+        QVERIFY(dsp.init(48000, dsp.spec()));
+        QVERIFY(dsp.isActive());
+        QCOMPARE(dsp.spec(), spec);
         int totalOut = 0;
         float peak = 0.0f;
         bool allFinite = true;

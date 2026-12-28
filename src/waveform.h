@@ -35,7 +35,7 @@ private:
     Waveform();
     QString cacheFile(const QString &path, const char *suffix = ".bin") const;
     void start();
-    void finish(const QString &path, const QVector<float> &buckets);
+    void finish(const QString &path, QVector<float> peaksOut, QVector<float> detailOut);
 
     bool m_running = false;
     std::atomic<bool> m_cancel{false};

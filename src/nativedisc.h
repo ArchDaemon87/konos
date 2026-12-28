@@ -35,7 +35,6 @@ public:
         int id = 0;
         QString name;
         qint64 durationMs = 0;
-        bool isMenu = false;
     };
 
     explicit NativeDiscPlayer(QObject *parent = nullptr);

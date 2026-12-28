@@ -65,13 +65,10 @@ bool LibraryView::addEditMenu(QMenu &menu, const QModelIndexList &tiles)
         if (isAlbumTile(i)) {
             add(path.mid(2), i.data(Qt::DisplayRole).toString(), i.data(YearRole).toInt(), tracksFor(path));
         } else if (artists && EntryKind(i.data(KindRole).toInt()) == EntryKind::Group) {
-            const MusicIndex::Within whose = within(musicField(m_loc.music), path.mid(2));
-            for (const MusicIndex::Group &g : musicIndex().groups(MusicIndex::Album, whose)) {
-                QStringList songs;
-                for (const MusicIndex::Track &t : musicIndex().tracksIn(MusicIndex::Album, g.key, whose))
-                    songs << t.path;
-                add(g.key, g.name, g.year, songs);
-            }
+            // Single O(N) pass over MusicIndex instead of O(albums * N).
+            const QList<MusicIndex::Track> tracks = musicIndex().tracksIn(musicField(m_loc.music), path.mid(2));
+            for (const MusicIndex::Track &t : tracks)
+                add(MusicIndex::albumKey(t.album, t.displayAlbumArtist()), t.displayAlbum(), t.year, {t.path});
         } else {
             return false; // something else is selected too
         }

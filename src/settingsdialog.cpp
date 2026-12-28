@@ -91,11 +91,13 @@ QWidget *pathRow(const QString &key, bool directory, QWidget *parent)
     h->addWidget(edit);
     h->addWidget(browse);
     QObject::connect(edit, &QLineEdit::editingFinished, w, [edit, key] { prefs().set(key, edit->text()); });
-    QObject::connect(browse, &QPushButton::clicked, w, [edit, key, directory, w] {
+    QObject::connect(browse, &QPushButton::clicked, w, [edit = QPointer<QLineEdit>(edit), key, directory, w = QPointer<QWidget>(w)] {
+        if (!w || !edit)
+            return;
         const QString path = directory
                                  ? FileDialogs::existingDirectory(w->window(), QObject::tr("Choose folder"), edit->text())
                                  : FileDialogs::saveFile(w->window(), QObject::tr("Choose file"), edit->text());
-        if (!path.isEmpty()) {
+        if (!path.isEmpty() && edit) {
             edit->setText(path);
             prefs().set(key, path);
         }
@@ -179,9 +181,11 @@ QWidget *folderList(const QString &key, QWidget *parent)
             items << list->item(i)->text();
         prefs().set(key, items);
     };
-    QObject::connect(add, &QPushButton::clicked, w, [w, list, store] {
+    QObject::connect(add, &QPushButton::clicked, w, [w = QPointer<QWidget>(w), list = QPointer<QListWidget>(list), store] {
+        if (!w || !list)
+            return;
         const QString dir = FileDialogs::existingDirectory(w->window(), QObject::tr("Add library folder"));
-        if (!dir.isEmpty() && list->findItems(dir, Qt::MatchExactly).isEmpty()) {
+        if (!dir.isEmpty() && list && list->findItems(dir, Qt::MatchExactly).isEmpty()) {
             list->addItem(dir);
             store();
         }
@@ -357,7 +361,6 @@ void SettingsOverlay::setPage(int page)
         musicIndex().ensureScanned();
     if (page == Extensions && !m_extensionsLoaded) {
         m_extensionsLoaded = true;
-        // Filled lazily: enumerating modules spins up a temporary libVLC instance.
         auto *content = m_stack->widget(Extensions)->findChild<QWidget *>("ExtensionsContent");
         if (content) {
             auto *lay = static_cast<QVBoxLayout *>(content->layout());
@@ -371,10 +374,6 @@ void SettingsOverlay::setPage(int page)
                 for (const auto &[name, desc] : Player::filterModules(audio))
                     list->addItem(desc.isEmpty() ? name : QString("%1  —  %2").arg(name, desc));
                 lay->addWidget(list);
-            }
-            if (auto *adv = content->findChild<QWidget *>("ExtensionsAdvanced")) {
-                lay->removeWidget(adv);
-                lay->addWidget(adv); // stays last
             }
         }
     }

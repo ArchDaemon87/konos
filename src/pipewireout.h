@@ -40,17 +40,14 @@ public:
     void close();
     bool isOpen() const { return m_open.load(std::memory_order_acquire); }
     bool isDummy() const { return m_dummy; }
-    Format format() const { return m_format; }
+    bool hasError() const { return m_streamError.load(std::memory_order_acquire); }
 
     // Non-blocking producer API (decode thread). Returns frames actually queued.
     int writeFrames(const float *interleaved, int frames);
-    int freeFrames() const;
     int bufferedFrames() const;
-    int capacityFrames() const { return int(kCapacityMask); }
 
     // Playback control (safe from GUI or decode thread).
     void setPaused(bool paused);
-    bool isPaused() const { return m_paused.load(std::memory_order_acquire); }
     // Drops all queued frames (e.g. on seek) and resets hardware clock offset.
     void flush(qint64 newBaseFrames = 0);
     // Signals whether the decoder has reached EOF so drain detection can finish.
@@ -89,6 +86,7 @@ private:
     std::atomic<bool> m_paused{false};
     std::atomic<bool> m_eof{false};
     std::atomic<bool> m_drained{false};
+    std::atomic<bool> m_streamError{false};
 
     // Lock-free SPSC ring buffer (interleaved float32 frames).
     std::vector<float> m_ring;
@@ -112,6 +110,8 @@ private:
     mutable QMutex m_tapMutex;
     PcmTap m_tap;
     std::vector<float> m_monoScratch;
+    std::vector<float> m_dummyScratch;
 
+    mutable QMutex m_implMutex;
     Impl *m_impl = nullptr;
 };

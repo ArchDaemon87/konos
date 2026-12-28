@@ -22,7 +22,6 @@ public:
     bool isRunning() const { return m_proc != nullptr; }
     QString location() const { return m_location; }
     int port() const { return m_port; }
-    void setPort(int port) { m_port = port; }
 
 signals:
     void finished(bool ok, const QString &error);

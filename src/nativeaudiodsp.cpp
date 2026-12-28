@@ -56,13 +56,22 @@ NativeAudioDsp::~NativeAudioDsp()
     av_frame_free(&m_inFrame);
 }
 
-QString NativeAudioDsp::buildFilterSpec(float rate, const EffectsData &ed, int sampleRate)
+QString NativeAudioDsp::buildFilterSpec(float rate, const EffectsData &ed, int sampleRate, bool timeStretch)
 {
     QStringList chain;
 
-    // 1. Pitch-preserving playback speed (atempo).
-    if (const QString tempo = buildAtempo(rate); !tempo.isEmpty())
-        chain << tempo;
+    // 1. Playback speed: pitch-preserving atempo (default) or pitch-shifting asetrate.
+    rate = std::clamp(rate, 0.25f, 4.0f);
+    if (std::abs(rate - 1.0f) >= 0.005f) {
+        if (timeStretch) {
+            if (const QString tempo = buildAtempo(rate); !tempo.isEmpty())
+                chain << tempo;
+        } else {
+            const int sr = sampleRate > 0 ? sampleRate : 48000;
+            const int shifted = std::clamp(int(std::lround(double(sr) * double(rate))), 4000, 384000);
+            chain << QStringLiteral("asetrate=%1,aresample=%2").arg(shifted).arg(sr);
+        }
+    }
 
     // 2. 10-band ISO graphic equalizer (+ preamp; 12.0 dB = unity gain).
     if (ed.eqEnabled) {
@@ -161,12 +170,17 @@ void NativeAudioDsp::reset()
     avfilter_graph_free(&m_graph);
     m_src = nullptr;
     m_sink = nullptr;
+    if (m_inFrame)
+        av_frame_unref(m_inFrame);
+    if (m_outFrame)
+        av_frame_unref(m_outFrame);
     m_nextPts = 0;
     m_spec.clear();
 }
 
-bool NativeAudioDsp::init(int sampleRate, const QString &filterSpec)
+bool NativeAudioDsp::init(int sampleRate, QString filterSpec)
 {
+    // Copy by value before reset() clears m_spec (so dsp.init(sr, dsp.spec()) is safe).
     reset();
     m_sampleRate = sampleRate > 0 ? sampleRate : 48000;
     if (filterSpec.isEmpty())
@@ -239,7 +253,7 @@ bool NativeAudioDsp::process(const float *pcm, int frames, const OutputFn &onOut
         return onOut(pcm, frames);
     std::memcpy(m_inFrame->data[0], pcm, size_t(frames) * 2 * sizeof(float));
 
-    if (av_buffersrc_add_frame_flags(m_src, m_inFrame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
+    if (av_buffersrc_add_frame_flags(m_src, m_inFrame, 0) < 0)
         return onOut(pcm, frames);
 
     while (av_buffersink_get_frame(m_sink, m_outFrame) >= 0) {

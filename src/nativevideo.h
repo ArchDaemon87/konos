@@ -61,7 +61,6 @@ public:
     void setFrameCallback(FrameCallback cb);
     void setPcmTap(PipeWireOut::PcmTap tap);
     void setAllow10Bit(bool allow) { m_allow10Bit.store(allow, std::memory_order_relaxed); }
-    void setDummyOutput(bool dummy) { m_dummyOutput.store(dummy, std::memory_order_relaxed); }
 
     void open(const QString &location, qint64 startMs = 0, bool startPaused = false);
     void play();
@@ -143,7 +142,6 @@ private:
     std::atomic<bool> m_seekable{false};
     std::atomic<bool> m_hwDecode{false};
     std::atomic<bool> m_allow10Bit{true};
-    std::atomic<bool> m_dummyOutput{false};
 
     int m_volume = 80;
     bool m_muted = false;

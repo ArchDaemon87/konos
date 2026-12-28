@@ -44,7 +44,6 @@ struct PipeWireOut::Impl {
     pw_thread_loop *loop = nullptr;
     pw_stream *stream = nullptr;
     pw_stream_events events{};
-    bool active = false;
 
     static void onProcess(void *userdata)
     {
@@ -73,17 +72,20 @@ struct PipeWireOut::Impl {
         }
 
         // Snapshot PipeWire graph latency for sample-accurate clock reporting.
+        // pwt.delay is in graph ticks (pwt.rate), while queued & buffered are in stream frames.
         pw_time pwt{};
         if (pw_stream_get_time_n(impl->stream, &pwt, sizeof(pwt)) == 0 && pwt.rate.denom > 0) {
-            const int64_t delayTicks = pwt.delay + int64_t(pwt.queued);
-            const double delaySec = double(delayTicks) * double(pwt.rate.num) / double(pwt.rate.denom);
-            const qint64 delayFrames = qint64(std::llround(std::clamp(delaySec, 0.0, 2.0) * impl->owner->m_format.sampleRate));
-            impl->owner->m_hwDelayFrames.store(delayFrames, std::memory_order_relaxed);
+            const double graphDelaySec = double(pwt.delay) * double(pwt.rate.num) / double(pwt.rate.denom);
+            const qint64 graphFrames = qint64(std::llround(std::clamp(graphDelaySec, 0.0, 2.0) * impl->owner->m_format.sampleRate));
+            const qint64 streamFrames = qint64(pwt.queued) + qint64(pwt.buffered);
+            impl->owner->m_hwDelayFrames.store(std::max<qint64>(0, graphFrames + streamFrames),
+                                               std::memory_order_relaxed);
         }
 
         auto *dst = static_cast<float *>(buf->datas[0].data);
         impl->owner->processFrames(dst, int(maxFrames));
 
+        b->size = maxFrames;
         buf->datas[0].chunk->offset = 0;
         buf->datas[0].chunk->stride = int32_t(stride);
         buf->datas[0].chunk->size = maxFrames * stride;
@@ -95,8 +97,10 @@ struct PipeWireOut::Impl {
         auto *impl = static_cast<Impl *>(userdata);
         if (!impl || !impl->owner)
             return;
-        if (state == PW_STREAM_STATE_ERROR)
+        if (state == PW_STREAM_STATE_ERROR) {
+            impl->owner->m_streamError.store(true, std::memory_order_release);
             impl->owner->m_drained.store(true, std::memory_order_release);
+        }
     }
 #endif
 };
@@ -136,6 +140,7 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
     m_paused.store(false, std::memory_order_relaxed);
     m_eof.store(false, std::memory_order_relaxed);
     m_drained.store(false, std::memory_order_relaxed);
+    m_streamError.store(false, std::memory_order_relaxed);
     m_currentGain = 0.0f;
     m_pauseRamp = 0.0f;
 
@@ -209,7 +214,6 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
     const auto flags = pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
                                        PW_STREAM_FLAG_RT_PROCESS);
     const int rc = pw_stream_connect(impl->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1);
-    impl->active = (rc == 0);
     pw_thread_loop_unlock(impl->loop);
 
     if (rc != 0 || pw_thread_loop_start(impl->loop) != 0) {
@@ -221,7 +225,10 @@ bool PipeWireOut::open(const Format &fmt, const QString &deviceId, bool dummyMod
         return false;
     }
 
-    m_impl = impl;
+    {
+        QMutexLocker lock(&m_implMutex);
+        m_impl = impl;
+    }
     m_dummy = false;
     m_open.store(true, std::memory_order_release);
     return true;
@@ -232,18 +239,23 @@ void PipeWireOut::close()
 {
     m_open.store(false, std::memory_order_release);
 #ifdef KONOS_HAS_PIPEWIRE
-    if (m_impl) {
-        if (m_impl->loop) {
-            pw_thread_loop_stop(m_impl->loop);
-            if (m_impl->stream) {
-                pw_stream_destroy(m_impl->stream);
-                m_impl->stream = nullptr;
-            }
-            pw_thread_loop_destroy(m_impl->loop);
-            m_impl->loop = nullptr;
-        }
-        delete m_impl;
+    Impl *impl = nullptr;
+    {
+        QMutexLocker lock(&m_implMutex);
+        impl = m_impl;
         m_impl = nullptr;
+    }
+    if (impl) {
+        if (impl->loop) {
+            pw_thread_loop_stop(impl->loop);
+            if (impl->stream) {
+                pw_stream_destroy(impl->stream);
+                impl->stream = nullptr;
+            }
+            pw_thread_loop_destroy(impl->loop);
+            impl->loop = nullptr;
+        }
+        delete impl;
     }
 #endif
     m_dummy = false;
@@ -256,12 +268,6 @@ int PipeWireOut::bufferedFrames() const
     const uint32_t w = m_write.load(std::memory_order_acquire);
     const uint32_t r = m_read.load(std::memory_order_acquire);
     return int((w - r) & kCapacityMask);
-}
-
-int PipeWireOut::freeFrames() const
-{
-    // Keep 1 sentinel slot free to distinguish empty vs full without locks.
-    return int(kCapacityMask) - bufferedFrames();
 }
 
 int PipeWireOut::writeFrames(const float *interleaved, int frames)
@@ -308,10 +314,10 @@ void PipeWireOut::setPaused(bool paused)
     if (prev == paused)
         return;
 #ifdef KONOS_HAS_PIPEWIRE
+    QMutexLocker lock(&m_implMutex);
     if (m_impl && m_impl->loop && m_impl->stream) {
         pw_thread_loop_lock(m_impl->loop);
         pw_stream_set_active(m_impl->stream, !paused);
-        m_impl->active = !paused;
         pw_thread_loop_unlock(m_impl->loop);
     }
 #endif
@@ -324,16 +330,25 @@ void PipeWireOut::flush(qint64 newBaseFrames)
     m_baseFrames.store(newBaseFrames, std::memory_order_relaxed);
     m_consumedFrames.store(0, std::memory_order_relaxed);
     const uint64_t seq = m_flushReq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (m_dummy || m_paused.load(std::memory_order_acquire)) {
+    if (m_dummy) {
         m_read.store(m_write.load(std::memory_order_relaxed), std::memory_order_release);
         m_flushAck.store(seq, std::memory_order_release);
         m_pauseRamp = 0.0f;
     }
 #ifdef KONOS_HAS_PIPEWIRE
-    else if (m_impl && m_impl->loop && m_impl->stream) {
-        pw_thread_loop_lock(m_impl->loop);
-        pw_stream_flush(m_impl->stream, false);
-        pw_thread_loop_unlock(m_impl->loop);
+    else {
+        QMutexLocker lock(&m_implMutex);
+        if (m_impl && m_impl->loop && m_impl->stream) {
+            pw_thread_loop_lock(m_impl->loop);
+            if (m_paused.load(std::memory_order_acquire)) {
+                m_read.store(m_write.load(std::memory_order_relaxed), std::memory_order_release);
+                m_flushAck.store(seq, std::memory_order_release);
+                m_pauseRamp = 0.0f;
+            } else {
+                pw_stream_flush(m_impl->stream, false);
+            }
+            pw_thread_loop_unlock(m_impl->loop);
+        }
     }
 #endif
 }
@@ -506,6 +521,9 @@ void PipeWireOut::processFrames(float *dst, int frames)
         for (int c = 0; c < ch; ++c)
             frame[c] *= g;
     }
+    // Reset fade-in ramp after an underrun so resuming audio doesn't click.
+    if (int(toRead) < frames)
+        m_pauseRamp = 0.0f;
 }
 
 int PipeWireOut::drainDummy(int maxFrames)
@@ -513,9 +531,11 @@ int PipeWireOut::drainDummy(int maxFrames)
     if (!m_dummy || !m_open.load(std::memory_order_acquire) || maxFrames <= 0)
         return 0;
     const int n = std::min(maxFrames, 4096);
-    std::vector<float> tmp(size_t(n) * size_t(std::max(1, m_format.channels)), 0.0f);
+    const size_t need = size_t(n) * size_t(std::max(1, m_format.channels));
+    if (m_dummyScratch.size() < need)
+        m_dummyScratch.resize(need, 0.0f);
     const qint64 before = m_consumedFrames.load(std::memory_order_relaxed);
-    processFrames(tmp.data(), n);
+    processFrames(m_dummyScratch.data(), n);
     return int(m_consumedFrames.load(std::memory_order_relaxed) - before);
 }
 
@@ -547,6 +567,12 @@ QList<QPair<QString, QString>> PipeWireOut::listDevices()
     } st{loop, &out, 0, false};
 
     pw_registry *reg = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+    if (!reg) {
+        pw_core_disconnect(core);
+        pw_context_destroy(ctx);
+        pw_main_loop_destroy(loop);
+        return out;
+    }
     spa_hook regListener{};
     pw_registry_events regEvents{};
     regEvents.version = PW_VERSION_REGISTRY_EVENTS;
@@ -570,18 +596,18 @@ QList<QPair<QString, QString>> PipeWireOut::listDevices()
     coreEvents.version = PW_VERSION_CORE_EVENTS;
     coreEvents.done = [](void *data, uint32_t id, int seq) {
         auto *s = static_cast<EnumState *>(data);
-        if (id == PW_ID_CORE && seq == s->syncSeq) {
+        if (id == PW_ID_CORE && seq == s->syncSeq)
             s->done = true;
-            pw_main_loop_quit(s->loop);
-        }
     };
     pw_core_add_listener(core, &coreListener, &coreEvents, &st);
 
     st.syncSeq = pw_core_sync(core, PW_ID_CORE, 0);
     pw_loop *rawLoop = pw_main_loop_get_loop(loop);
+    pw_loop_enter(rawLoop);
     // Bounded poll (up to ~150 ms) so enumeration never blocks UI if daemon is busy.
     for (int i = 0; i < 15 && !st.done; ++i)
         pw_loop_iterate(rawLoop, 10);
+    pw_loop_leave(rawLoop);
 
     spa_hook_remove(&coreListener);
     spa_hook_remove(&regListener);

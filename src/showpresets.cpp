@@ -190,6 +190,10 @@ void ShowPresets::applyTiming(const QJsonObject &o)
         m_player->setSubtitleDelay(qint64(o.value("subDelay").toDouble()));
     if (o.contains("audioDelay"))
         m_player->setAudioDelay(qint64(o.value("audioDelay").toDouble()));
+    if (o.contains("subSpeed"))
+        m_player->setSubtitleSpeed(float(o.value("subSpeed").toDouble(1.0)));
+    if (o.contains("subDuration"))
+        m_player->setSubtitleDurationFactor(float(o.value("subDuration").toDouble(0.0)));
 }
 
 void ShowPresets::beforeOpen(const QString &location)

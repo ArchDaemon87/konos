@@ -57,6 +57,7 @@ public:
     void openUri(const QString &uri);
     void raiseWindow();
     void quit();
+    void notifyQueueChanged();
 
 signals:
     void nextRequested();

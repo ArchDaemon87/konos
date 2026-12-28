@@ -36,7 +36,8 @@ constexpr int kEqPresetCount = int(sizeof(kEqPresets) / sizeof(kEqPresets[0]));
 
 bool EffectsData::videoAdjustDefault() const
 {
-    return hue == 0.0f && brightness == 1.0f && contrast == 1.0f && saturation == 1.0f && gamma == 1.0f;
+    return hue == 0.0f && brightness == 1.0f && contrast == 1.0f && saturation == 1.0f && gamma == 1.0f &&
+           sharpen == 0.0f;
 }
 
 Effects::Effects()

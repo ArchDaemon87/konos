@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QTime>
 #include <QUrl>
 
@@ -23,6 +24,7 @@ extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/log.h>
 }
 
 Player::FrameBuffer::~FrameBuffer()
@@ -88,6 +90,7 @@ Player::Player(QObject *parent) : QObject(parent)
     m_muted = prefs().flag("audio/muted");
     m_rate = prefs().get("playback/speed").toFloat();
     m_deinterlace = prefs().string("video/deinterlace");
+    applyDiagnostics();
 
     m_effectsTimer.setSingleShot(true);
     m_effectsTimer.setInterval(40);
@@ -396,6 +399,28 @@ bool Player::canUseNativeAudio(const QString &location) const
     return Library::isAudioFile(localPath) && QFileInfo::exists(localPath);
 }
 
+void Player::applyDiagnostics()
+{
+    if (!prefs().flag("diag/developer")) {
+        av_log_set_level(AV_LOG_ERROR);
+        return;
+    }
+    switch (prefs().integer("diag/logLevel")) {
+    case 0:
+        av_log_set_level(AV_LOG_ERROR);
+        break;
+    case 1:
+        av_log_set_level(AV_LOG_WARNING);
+        break;
+    case 2:
+        av_log_set_level(AV_LOG_INFO);
+        break;
+    default:
+        av_log_set_level(AV_LOG_VERBOSE);
+        break;
+    }
+}
+
 void Player::discoverNativeExternalSubs(const QString &location)
 {
     const int fuzzy = qBound(0, prefs().integer("subs/fuzzy"), 4);
@@ -414,15 +439,63 @@ void Player::discoverNativeExternalSubs(const QString &location)
         return;
     static const QStringList kSubExts = {QStringLiteral("*.srt"), QStringLiteral("*.vtt"), QStringLiteral("*.ass"),
                                          QStringLiteral("*.ssa"), QStringLiteral("*.sub")};
-    const QDir dir = fi.absoluteDir();
-    for (const QFileInfo &sub : dir.entryInfoList(kSubExts, QDir::Files | QDir::Readable, QDir::Name)) {
-        const QString subBase = sub.completeBaseName();
-        const bool match = (fuzzy >= 4) || subBase.compare(base, Qt::CaseInsensitive) == 0 ||
-                           subBase.startsWith(base + QLatin1Char('.'), Qt::CaseInsensitive) ||
-                           subBase.startsWith(base + QLatin1Char('_'), Qt::CaseInsensitive) ||
-                           subBase.startsWith(base + QLatin1Char('-'), Qt::CaseInsensitive);
-        if (match && !m_nativeExternalSubs.contains(sub.absoluteFilePath()))
-            m_nativeExternalSubs.append(sub.absoluteFilePath());
+
+    QStringList searchDirs;
+    const QDir videoDir = fi.absoluteDir();
+    searchDirs << videoDir.absolutePath();
+    for (const QString &rel : {QStringLiteral("Subtitles"), QStringLiteral("Subs"), QStringLiteral("subtitles"),
+                               QStringLiteral("subs")}) {
+        const QString d = videoDir.filePath(rel);
+        if (QFileInfo(d).isDir())
+            searchDirs << d;
+    }
+    const QString extra = prefs().string("subs/paths").trimmed();
+    if (!extra.isEmpty()) {
+        for (QString part : extra.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            part = part.trimmed();
+            if (part.isEmpty())
+                continue;
+            const QString d = QDir::isAbsolutePath(part) ? part : videoDir.filePath(part);
+            if (QFileInfo(d).isDir() && !searchDirs.contains(d))
+                searchDirs << d;
+        }
+    }
+    const QString savedSubsDir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/subtitles");
+    if (QFileInfo(savedSubsDir).isDir() && !searchDirs.contains(savedSubsDir))
+        searchDirs << savedSubsDir;
+
+    // Fuzziness levels (matching Settings → Subtitles):
+    //   1 = Any subtitle in the folder
+    //   2 = File name contains the video title
+    //   3 = Video title with extra characters (e.g. .en, _forced, -sdh)
+    //   4 = Exact video title match
+    for (const QString &dirPath : searchDirs) {
+        const QDir dir(dirPath);
+        for (const QFileInfo &sub : dir.entryInfoList(kSubExts, QDir::Files | QDir::Readable, QDir::Name)) {
+            const QString subBase = sub.completeBaseName();
+            bool match = false;
+            switch (fuzzy) {
+            case 1:
+                match = true;
+                break;
+            case 2:
+                match = subBase.contains(base, Qt::CaseInsensitive);
+                break;
+            case 3:
+                match = subBase.compare(base, Qt::CaseInsensitive) == 0 ||
+                        subBase.startsWith(base + QLatin1Char('.'), Qt::CaseInsensitive) ||
+                        subBase.startsWith(base + QLatin1Char('_'), Qt::CaseInsensitive) ||
+                        subBase.startsWith(base + QLatin1Char('-'), Qt::CaseInsensitive) ||
+                        subBase.startsWith(base + QLatin1Char(' '), Qt::CaseInsensitive);
+                break;
+            case 4:
+                match = subBase.compare(base, Qt::CaseInsensitive) == 0;
+                break;
+            }
+            if (match && !m_nativeExternalSubs.contains(sub.absoluteFilePath()))
+                m_nativeExternalSubs.append(sub.absoluteFilePath());
+        }
     }
 }
 
@@ -439,6 +512,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     if (location.isEmpty())
         return;
 
+    m_openGen.fetch_add(1, std::memory_order_acq_rel);
     const bool newItem = location != m_location;
     if (newItem) {
         m_nativeExternalSubs.clear();
@@ -524,8 +598,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     }
     m_useNativeVideo = true;
     clearVideoFrame();
-    if (newItem)
-        discoverNativeExternalSubs(location);
+    discoverNativeExternalSubs(location);
 
     const bool prevVis = m_visualActive;
     m_visualActive = false;
@@ -559,6 +632,7 @@ void Player::restart()
 
 void Player::reinitialize()
 {
+    applyDiagnostics();
     const bool wasActive = (m_state == Playing || m_state == Opening || m_state == Buffering || m_state == Paused);
     if (wasActive && !m_location.isEmpty())
         restart();
@@ -594,9 +668,16 @@ void Player::togglePause()
 
 void Player::stop()
 {
+    m_openGen.fetch_add(1, std::memory_order_acq_rel);
     m_nativeSubTrack = -1;
     m_nativeOverlaySubTrack = -1;
     m_nativeSubKey.clear();
+    if (m_recording) {
+        m_recording = false;
+        if (m_nativeVideo)
+            m_nativeVideo->setRecording(false);
+        emit recordingChanged(false);
+    }
     if (m_useNativeAudio)
         m_nativeAudio->stop();
     else if (m_useNativeVideo) {
@@ -1109,6 +1190,9 @@ int Player::stereoMode() const
 
 void Player::setStereoMode(int mode)
 {
+    if (mode < 1 || mode > 5)
+        mode = StereoNormal;
+    prefs().set("audio/stereoMode", mode);
     if (m_nativeAudio)
         m_nativeAudio->setStereoMode(mode);
     if (m_nativeVideo)
@@ -1131,6 +1215,8 @@ void Player::setRecording(bool on)
 {
     if (on == m_recording)
         return;
+    if (on && m_useNativeDisc)
+        return;
     m_recording = on;
     if (m_useNativeVideo) {
         if (on) {
@@ -1143,7 +1229,7 @@ void Player::setRecording(bool on)
         return;
     }
     emit recordingChanged(on);
-    if (!m_location.isEmpty() && !m_useNativeDisc)
+    if (!m_location.isEmpty())
         restart();
 }
 
@@ -1503,7 +1589,6 @@ void Player::publishFrame(const NativeVideoPlayer::FrameData &fd)
         if (m_nativeSlots.size() < kNativePool)
             m_nativeSlots.resize(kNativePool);
         sizeChanged = (m_displayWidth != dw || m_displayHeight != dh || m_width == 0 || m_height == 0);
-        m_pixelFormat = pixFmt;
         m_width = w;
         m_height = h;
         m_displayWidth = dw;
@@ -1527,9 +1612,12 @@ void Player::publishFrame(const NativeVideoPlayer::FrameData &fd)
     displaced.reset();
 
     if (sizeChanged) {
+        const quint64 gen = m_openGen.load(std::memory_order_acquire);
         QMetaObject::invokeMethod(
             this,
-            [this, sz = QSize(int(dw), int(dh))] {
+            [this, gen, sz = QSize(int(dw), int(dh))] {
+                if (m_openGen.load(std::memory_order_acquire) != gen)
+                    return;
                 if (m_visualActive && !sz.isEmpty()) {
                     m_visualActive = false;
                     emit visualizerChanged();

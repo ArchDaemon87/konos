@@ -1226,9 +1226,27 @@ static QString folderCover(const QString &dir)
     return {};
 }
 
-static QCache<QString, QPixmap> &scaledCache()
+struct ScaledKey {
+    qint64 cacheKey;
+    int width;
+    int height;
+    int dprPct;
+    int mode;
+    bool operator==(const ScaledKey &o) const
+    {
+        return cacheKey == o.cacheKey && width == o.width && height == o.height && dprPct == o.dprPct &&
+               mode == o.mode;
+    }
+};
+
+static size_t qHash(const ScaledKey &k, size_t seed = 0)
 {
-    static QCache<QString, QPixmap> cache(64 * 1024); // KB
+    return qHashMulti(seed, k.cacheKey, k.width, k.height, k.dprPct, k.mode);
+}
+
+static QCache<ScaledKey, QPixmap> &scaledCache()
+{
+    static QCache<ScaledKey, QPixmap> cache(64 * 1024); // KB
     return cache;
 }
 
@@ -1408,12 +1426,7 @@ QPixmap Thumbnailer::scaled(const QPixmap &pm, const QSize &size, qreal dpr, Qt:
         return pm;
     auto &cache = scaledCache();
     const QSize px = (QSizeF(size) * dpr).toSize();
-    const QString key = QStringLiteral("%1|%2x%3|%4|%5")
-                            .arg(pm.cacheKey())
-                            .arg(px.width())
-                            .arg(px.height())
-                            .arg(qRound(dpr * 100.0))
-                            .arg(int(mode));
+    const ScaledKey key{pm.cacheKey(), px.width(), px.height(), qRound(dpr * 100.0), int(mode)};
     if (QPixmap *hit = cache.object(key))
         return *hit;
     QPixmap out = pm.scaled(px, mode, Qt::SmoothTransformation);

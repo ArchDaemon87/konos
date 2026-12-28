@@ -10,7 +10,6 @@ static const QHash<QString, QVariant> &defaults()
         {"ui/accent", 0},
         {"omarchy/theme", 3},  // Omarchy build: follow the desktop theme
         {"omarchy/accent", 9}, // ...and its accent
-        {"ui/language", "English"},
         {"ui/startInLibrary", true},
         {"ui/autoHideMs", 2500},
         {"ui/pauseOnMinimize", false},
@@ -66,9 +65,10 @@ static const QHash<QString, QVariant> &defaults()
         {"audio/default", ""},           // the same for audio
         {"audio/volume", 80},
         {"audio/muted", false},
-        {"subs/fuzzy", 3},             // subtitle files loaded by name: 0 off … 4 exact (VLC's fuzziness)
+        {"audio/stereoMode", 1},
+        {"subs/fuzzy", 3},             // subtitle files loaded by name: 0 off … 4 exact
         {"subs/encoding", ""},         // "" automatic, or a character set for old subtitle files
-        {"subs/paths", ""},            // extra folders searched for subtitles ("" = VLC's)
+        {"subs/paths", ""},            // extra folders searched for subtitles
         {"controls/doubleClick", 0},   // 0 fullscreen, 1 play/pause, 2 nothing
         {"controls/hwheel", 0},        // sideways scrolling: 0 seek, 1 volume, 2 nothing
         {"playback/resumeRewind", 0},  // seconds to go back when resuming
@@ -80,7 +80,7 @@ static const QHash<QString, QVariant> &defaults()
         {"library/showHidden", false},
         {"network/directories", true}, // radio-browser.info and Apple's podcast search
         {"network/proxy", ""},
-        {"network/reconnect", false},
+        {"network/reconnect", true},
         {"performance/threads", 0},
         {"performance/fastDecode", false},
         {"snapshot/width", 0},
@@ -95,7 +95,6 @@ static const QHash<QString, QVariant> &defaults()
         {"record/dir", QString(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation) + "/Konos Recordings")},
         {"snapshot/dir", QString(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation) + "/Konos Snapshots")},
         {"snapshot/format", "png"},
-        {"advanced/args", ""},
         {"opensubtitles/apiKey", ""},
         {"opensubtitles/user", ""},
         {"opensubtitles/token", ""},   // session token only; the password is never stored

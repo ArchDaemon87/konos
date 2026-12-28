@@ -95,7 +95,9 @@ private:
     ass_library *m_assLib = nullptr;
     ass_renderer *m_assRenderer = nullptr;
     ass_track *m_assTrack = nullptr;
+    bool m_assIsDynamic = false;
     QSize m_lastAssTarget;
+    QSize m_lastAssStorage;
     QImage m_lastAssImage;
     QRectF m_lastAssRect;
     quint64 m_assSerial = 0;
@@ -110,8 +112,13 @@ private:
     QRectF m_cachedBitmapRect;
     quint64 m_bitmapSerial = 0;
 
-    // Interactive DVD menu highlight box
+    // Interactive DVD menu highlight box (cached across repaints)
     QRectF m_menuHighlightRect;
     bool m_menuHighlightVisible = false;
     quint64 m_menuHighlightSerial = 0;
+    quint64 m_cachedHiBaseSerial = 0;
+    quint64 m_cachedHiSerial = 0;
+    QSize m_cachedHiTarget;
+    QImage m_cachedHiImage;
+    QRectF m_cachedHiRect;
 };

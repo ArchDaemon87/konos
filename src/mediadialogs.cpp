@@ -123,6 +123,9 @@ bool SoutJob::start(const QString &location, int port, bool transcode)
     m_location = location;
     m_port = qBound(1, port, 65535);
     m_proc = new QProcess(this);
+    // Discard ffmpeg console output so a full 64 KB pipe buffer can never deadlock streaming.
+    m_proc->setStandardOutputFile(QProcess::nullDevice());
+    m_proc->setStandardErrorFile(QProcess::nullDevice());
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus status) {
                 const bool wasStopping = m_stopping;
@@ -138,10 +141,6 @@ bool SoutJob::start(const QString &location, int port, bool transcode)
         emit finished(false, tr("Couldn't stream this item."));
     });
     m_proc->start(ffmpeg, ffmpegStreamArgs(location, m_port, transcode));
-    if (!m_proc->waitForStarted(2000)) {
-        release();
-        return false;
-    }
     return true;
 }
 
@@ -160,12 +159,14 @@ void SoutJob::release()
         p->disconnect(this);
         if (p->state() != QProcess::NotRunning) {
             p->terminate();
-            if (!p->waitForFinished(1500)) {
-                p->kill();
-                p->waitForFinished(500);
-            }
+            QTimer::singleShot(1500, p, [p] {
+                if (p->state() != QProcess::NotRunning)
+                    p->kill();
+            });
+            connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), p, &QObject::deleteLater);
+        } else {
+            p->deleteLater();
         }
-        p->deleteLater();
     }
 }
 

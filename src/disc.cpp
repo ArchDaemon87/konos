@@ -71,8 +71,11 @@ QList<Drive> drives()
 {
     QList<Drive> out;
     const QStringList names = QDir("/sys/block").entryList({"sr*"}, QDir::Dirs | QDir::System | QDir::NoDotAndDotDot);
-    if (names.isEmpty())
+    if (names.isEmpty()) {
+        cachedDrives() = out;
+        cachedDrivesAge().start();
         return out;
+    }
     const QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
     for (const QString &name : names) {
         Drive d;

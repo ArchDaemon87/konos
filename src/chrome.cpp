@@ -258,7 +258,8 @@ NavBar::NavBar(bool expanded, QWidget *parent) : QWidget(parent), m_expanded(exp
             m_discRow->setIconPixelSize(18);
             box->addWidget(m_discRow);
             connect(m_discRow, &IconButton::clicked, this, &NavBar::discClicked);
-            refreshDiscItem();
+            m_discRow->setVisible(false);
+            QTimer::singleShot(0, this, &NavBar::refreshDiscItem);
             connect(&DriveMonitor::instance(), &DriveMonitor::changed, this, &NavBar::refreshDiscItem);
 
             v->addWidget(m_videosGroup);

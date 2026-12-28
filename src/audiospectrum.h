@@ -3,41 +3,32 @@
 #include <QElapsedTimer>
 #include <QMutex>
 #include <QObject>
-#include <QTimer>
 #include <QVector>
 
 #include <array>
 #include <atomic>
 
-// Live 60 FPS audio spectrum analyzer using a radix-2 FFT on PCM captured from
-// Konos's PulseAudio/PipeWire stream. Pure FFT band computation is exposed as a
-// static function for unit testing.
+// Live 60 FPS audio spectrum analyzer using a radix-2 FFT fed directly from
+// Konos's PipeWireOut PCM tap (zero PulseAudio loopback latency).
 class AudioSpectrum : public QObject {
     Q_OBJECT
 public:
     static constexpr int kFftSize = 2048;
-    static constexpr int kSampleRate = 44100;
+    static constexpr int kSampleRate = 48000;
     static constexpr int kBandCount = 64;
     static constexpr int kWavePoints = 192;
 
-    // Maps legacy VLC visualizer names onto the native 60 FPS modes
-    // ("", "spectrum", "mirror", "wave").
+    // Normalizes visualizer mode names onto ("", "spectrum", "mirror", "wave").
     static QString normalizeMode(const QString &mode);
 
     explicit AudioSpectrum(QObject *parent = nullptr);
     ~AudioSpectrum() override;
 
-    // Starts or stops live audio capture. When inactive, no capture thread or
-    // audio server connection is held open.
     void setActive(bool active);
-    bool isActive() const { return m_active; }
-    // When false (paused), corks the monitor stream and lets bars glide smoothly to zero.
+    bool isActive() const { return m_active.load(std::memory_order_acquire); }
     void setPlaying(bool playing);
-    bool isPlaying() const { return m_playing; }
-    // When true, PCM arrives directly in-process via pushDirectSamples() from
-    // Konos's native audio engine (no PulseAudio monitor stream is opened).
+    bool isPlaying() const { return m_playing.load(std::memory_order_acquire); }
     void setDirectFeed(bool direct);
-    bool isDirectFeed() const { return m_directFeed; }
     void pushDirectSamples(const float *samples, int count, int sampleRate = kSampleRate);
 
     // Advances bar and peak-hold physics by dt seconds (e.g. 1/60 s).
@@ -56,13 +47,12 @@ public:
 
 private:
     friend class KonosTests;
-    void startCapture();
-    void stopCapture();
+    void clearRing();
     void pushSamples(const float *samples, int count);
 
-    bool m_active = false;
-    bool m_playing = false;
-    bool m_directFeed = false;
+    std::atomic<bool> m_active{false};
+    std::atomic<bool> m_playing{false};
+    std::atomic<bool> m_directFeed{true};
     std::atomic<int> m_sampleRate{kSampleRate};
     QVector<float> m_bars;
     QVector<float> m_peaks;
@@ -84,9 +74,4 @@ private:
     std::array<float, kWavePoints> m_lastWaveTarget{};
     QElapsedTimer m_clock;
     std::atomic<qint64> m_lastAudioMs{-1000};
-    QTimer m_reconnectTimer;
-
-    struct Capture;
-    Capture *m_capture = nullptr;
-    quint64 m_captureGen = 0;
 };

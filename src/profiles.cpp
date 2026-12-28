@@ -24,7 +24,7 @@ Profiles &Profiles::instance()
 
 bool Profiles::isShared(const QString &key)
 {
-    static const QStringList shared = {"profiles/", "session/", "window/", "updates/", "opensubtitles/",
+    static const QStringList shared = {"profiles/", "session/", "window/", "opensubtitles/",
                                        "onboarding/", "library/", "sort/"};
     for (const QString &prefix : shared)
         if (key.startsWith(prefix))

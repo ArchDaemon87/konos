@@ -166,30 +166,6 @@ void SubtitleCues::loadFile(const QString &key)
         insertCues(key, cues);
 }
 
-QString SubtitleCues::plainFile(const QString &key)
-{
-    if (!m_cues.contains(key))
-        return {};
-    const bool embedded = key.startsWith("embedded:");
-    QString sourcePath = key;
-    if (embedded) {
-        const QString rawVideo = key.section(':', 2);
-        const QUrl u(rawVideo);
-        sourcePath = u.isLocalFile() ? u.toLocalFile() : rawVideo;
-    }
-    const QFileInfo fi(sourcePath);
-    const QString base = fi.completeBaseName();
-    QByteArray hashInput = key.toUtf8();
-    if (fi.exists())
-        hashInput += QByteArray::number(fi.lastModified().toMSecsSinceEpoch()) + ":" + QByteArray::number(fi.size());
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/subtitles/plain/" +
-                        QCryptographicHash::hash(hashInput, QCryptographicHash::Md5).toHex();
-    const QString path = dir + "/" + base + ".plain.srt";
-    if (QFile::exists(path))
-        return path;
-    return DataFile::write(path, serializeSrt(m_cues.value(key))) ? path : QString();
-}
-
 QList<SubtitleCues::Cue> SubtitleCues::extractEmbeddedCues(const QString &video, int index,
                                                           const std::atomic<bool> *cancel)
 {

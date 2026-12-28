@@ -1226,7 +1226,7 @@ protected:
                 int gotSub = 0;
                 if (avcodec_decode_subtitle2(sCtx, &sub, &gotSub, pkt) >= 0 && gotSub) {
                     auto freeSub = qScopeGuard([&] { avsubtitle_free(&sub); });
-                    const bool isMenu = self->owner->inMenu();
+                    const bool isMenu = autoOpenMenuSub || self->owner->inMenu();
                     const qint64 baseMs = self->currentTimeMs.load(std::memory_order_relaxed);
                     const QSize canvas(sCtx->width > 0 ? sCtx->width : self->decodedVideoW.load(),
                                        sCtx->height > 0 ? sCtx->height : self->decodedVideoH.load());
@@ -1510,10 +1510,18 @@ protected:
                 }
             });
 
-            DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, false, false, false, 0, false, false,
-                                  false, false};
+            bool initInMenu = false;
+            {
+                QMutexLocker lock(&dvdMutex);
+                initInMenu = !dvdnav_is_domain_vts(nav);
+            }
+            DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, initInMenu, false, false, 0, false,
+                                  false, false, false};
 
             // Small 4 KB (2 DVD sectors) IO buffer keeps menu/still transitions instant.
+            // IMPORTANT: Do NOT set AVFMT_FLAG_NOBUFFER here — 1-frame DVD still menus rely
+            // on avformat_find_stream_info() buffering the probed I-frame & SPU packets so
+            // av_read_frame() can deliver them to the decoder before DVDNAV_STILL_FRAME waits!
             constexpr int kDvdIoBuf = 4096;
             unsigned char *ioBuf = static_cast<unsigned char *>(av_malloc(kDvdIoBuf));
             avio = avio_alloc_context(ioBuf, kDvdIoBuf, 0, &rState, readBlock, nullptr, nullptr);
@@ -1525,7 +1533,7 @@ protected:
 
             fmt = avformat_alloc_context();
             fmt->pb = avio;
-            fmt->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOBUFFER;
+            fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
             fmt->probesize = 65536;
             fmt->max_analyze_duration = 300000;
             const AVInputFormat *mpegPs = av_find_input_format("mpeg");
@@ -1673,10 +1681,10 @@ protected:
                         }
                         rState.stillPending = false;
                         rState.stillLength = 0;
-                        avio_flush(avio);
-                        avio->eof_reached = 0;
-                        avio->error = 0;
-                        continue;
+                        // Reopen MPEG-PS cleanly for the next cell/menu so no stale demuxer
+                        // EOF state carries over across consecutive still frames.
+                        reopenVts = true;
+                        break;
                     }
                     if (rState.waitPending) {
                         pipe.drainVideo();
@@ -1685,10 +1693,8 @@ protected:
                             dvdnav_wait_skip(nav);
                         }
                         rState.waitPending = false;
-                        avio_flush(avio);
-                        avio->eof_reached = 0;
-                        avio->error = 0;
-                        continue;
+                        reopenVts = true;
+                        break;
                     }
                     if (rState.vtsChanged) {
                         if (!rState.hopFlush)

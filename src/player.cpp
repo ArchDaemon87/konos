@@ -149,6 +149,12 @@ Player::Player(QObject *parent) : QObject(parent)
             const int id = m_nativeSubTrack;
             m_nativeSubTrack = -1;
             m_nativeSubKey.clear();
+            if (m_useNativeVideo) {
+                m_forceSoftware = true;
+                m_pendingSubTrack = id;
+                restart();
+                return;
+            }
             if (m_mp)
                 libvlc_video_set_spu(m_mp, id);
             checkOverlayDecoding();
@@ -212,11 +218,74 @@ Player::Player(QObject *parent) : QObject(parent)
         emit errorOccurred(msg);
     });
 
+    // Phase 2 native video engine (FFmpeg 9 + VA-API + PipeWire).
+    m_nativeVideo = new NativeVideoPlayer(this);
+    m_nativeVideo->setVolume(m_volume);
+    m_nativeVideo->setMuted(m_muted);
+    m_nativeVideo->setRate(m_rate);
+    m_nativeVideo->setDeinterlace(m_deinterlace);
+    m_nativeVideo->setAllow10Bit(m_allow10Bit.load(std::memory_order_relaxed));
+    m_nativeVideo->setFrameCallback([this](const NativeVideoPlayer::FrameData &fd) { publishFrame(fd); });
+    connect(m_nativeVideo, &NativeVideoPlayer::stateChanged, this, [this](NativeVideoPlayer::State s) {
+        if (!m_useNativeVideo)
+            return;
+        setState(static_cast<Player::State>(int(s)));
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::timeChanged, this, [this](qint64 ms) {
+        if (!m_useNativeVideo)
+            return;
+        m_lastTime = ms;
+        emit timeChanged(ms);
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::seeked, this, [this](qint64 ms) {
+        if (!m_useNativeVideo)
+            return;
+        m_lastTime = ms;
+        emit seeked(ms);
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::lengthChanged, this, [this](qint64 ms) {
+        if (!m_useNativeVideo)
+            return;
+        m_length = ms;
+        emit lengthChanged(ms);
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::endReached, this, [this] {
+        if (!m_useNativeVideo)
+            return;
+        emit endReached();
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::metaChanged, this, [this] {
+        if (!m_useNativeVideo)
+            return;
+        m_title = m_nativeVideo->title();
+        m_artist = m_nativeVideo->artist();
+        m_album = m_nativeVideo->album();
+        emit metaChanged();
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::tracksChanged, this, [this] {
+        if (!m_useNativeVideo)
+            return;
+        emit tracksChanged();
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::chaptersChanged, this, [this] {
+        if (!m_useNativeVideo)
+            return;
+        emit chaptersChanged();
+    });
+    connect(m_nativeVideo, &NativeVideoPlayer::errorOccurred, this, [this](const QString &msg) {
+        if (!m_useNativeVideo)
+            return;
+        m_error = msg;
+        emit errorOccurred(msg);
+    });
+
     createInstance();
 }
 
 Player::~Player()
 {
+    if (m_nativeVideo)
+        m_nativeVideo->stop();
     if (m_nativeAudio)
         m_nativeAudio->stop();
     destroyInstance();
@@ -708,6 +777,20 @@ bool Player::hasVideo() const
 // ---------------------------------------------------------------------------
 // Transport
 
+bool Player::isHwDecoding() const
+{
+    if (m_useNativeVideo && m_nativeVideo)
+        return m_nativeVideo->isHwDecoding();
+    return m_hwDecode;
+}
+
+void Player::setAllow10Bit(bool allow)
+{
+    m_allow10Bit.store(allow, std::memory_order_relaxed);
+    if (m_nativeVideo)
+        m_nativeVideo->setAllow10Bit(allow);
+}
+
 bool Player::canUseNativeAudio(const QString &location) const
 {
     if (location.isEmpty() || m_recording || m_renderer)
@@ -730,10 +813,66 @@ bool Player::canUseNativeAudio(const QString &location) const
     return Library::isAudioFile(localPath) && QFileInfo::exists(localPath);
 }
 
+bool Player::canUseNativeVideo(const QString &location) const
+{
+    if (location.isEmpty() || m_recording || m_renderer || m_forceSoftware)
+        return false;
+    if (Disc::isDiscLocation(location) || m_mediaOptions.contains(location))
+        return false;
+    if (!audioChain().isEmpty())
+        return false;
+    // External audio dubs stay on libVLC until Phase 4; external subtitles work natively.
+    for (const QString &s : m_slaves) {
+        if (s.startsWith(QLatin1String("audio:")))
+            return false;
+    }
+    const QUrl url(location);
+    const bool isUrl = url.isValid() && url.scheme().size() > 1;
+    if (isUrl && !url.isLocalFile()) {
+        const QString scheme = url.scheme().toLower();
+        return (scheme == QLatin1String("http") || scheme == QLatin1String("https")) &&
+               Library::isVideoFile(url.path());
+    }
+    const QString localPath = (isUrl && url.isLocalFile()) ? url.toLocalFile() : location;
+    return Library::isVideoFile(localPath) && QFileInfo::exists(localPath);
+}
+
+void Player::discoverNativeExternalSubs(const QString &location)
+{
+    const int fuzzy = qBound(0, prefs().integer("subs/fuzzy"), 4);
+    if (fuzzy == 0)
+        return;
+    const QUrl url(location);
+    const bool isUrl = url.isValid() && url.scheme().size() > 1;
+    if (isUrl && !url.isLocalFile())
+        return;
+    const QString localPath = (isUrl && url.isLocalFile()) ? url.toLocalFile() : location;
+    const QFileInfo fi(localPath);
+    if (!fi.exists())
+        return;
+    const QString base = fi.completeBaseName();
+    if (base.isEmpty())
+        return;
+    static const QStringList kSubExts = {QStringLiteral("*.srt"), QStringLiteral("*.vtt"), QStringLiteral("*.ass"),
+                                         QStringLiteral("*.ssa"), QStringLiteral("*.sub")};
+    const QDir dir = fi.absoluteDir();
+    for (const QFileInfo &sub : dir.entryInfoList(kSubExts, QDir::Files | QDir::Readable, QDir::Name)) {
+        const QString subBase = sub.completeBaseName();
+        const bool match = (fuzzy >= 4) || subBase.compare(base, Qt::CaseInsensitive) == 0 ||
+                           subBase.startsWith(base + QLatin1Char('.'), Qt::CaseInsensitive) ||
+                           subBase.startsWith(base + QLatin1Char('_'), Qt::CaseInsensitive) ||
+                           subBase.startsWith(base + QLatin1Char('-'), Qt::CaseInsensitive);
+        if (match && !m_nativeExternalSubs.contains(sub.absoluteFilePath()))
+            m_nativeExternalSubs.append(sub.absoluteFilePath());
+    }
+}
+
 void Player::setPcmTap(PipeWireOut::PcmTap tap)
 {
     if (m_nativeAudio)
-        m_nativeAudio->setPcmTap(std::move(tap));
+        m_nativeAudio->setPcmTap(tap);
+    if (m_nativeVideo)
+        m_nativeVideo->setPcmTap(std::move(tap));
 }
 
 void Player::open(const QString &location, qint64 startMs, bool startPaused)
@@ -741,36 +880,33 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     if (!m_mp)
         return;
 
+    const bool newItem = location != m_location;
+    if (newItem) {
+        m_slaves.clear();
+        m_nativeExternalSubs.clear();
+        m_subDelay = 0;
+        m_subSpeed = 1.0f;
+        m_subDuration = 0.0f;
+        m_audioDelay = 0;
+        m_pendingAudioTrack = m_pendingSubTrack = -2;
+        m_pendingTitle = m_pendingChapter = -1;
+        m_forceSoftware = false;
+    }
+
     if (canUseNativeAudio(location)) {
-        const bool newItem = location != m_location;
         m_restartTimer.stop();
         m_overlayCheckTimer.stop();
-        if (!m_useNativeAudio) {
-            const bool hadVideo = hasVideo();
+        if (m_useNativeVideo) {
+            m_useNativeVideo = false;
+            m_nativeVideo->stop();
+            clearVideoFrame();
+        } else if (!m_useNativeAudio) {
             m_eventGen.fetch_add(1, std::memory_order_release);
             libvlc_media_player_stop(m_mp);
             m_eventGen.fetch_add(1, std::memory_order_release);
-            if (hadVideo) {
-                {
-                    QMutexLocker lock(&m_frameMutex);
-                    m_width = m_height = m_displayWidth = m_displayHeight = 0;
-                    m_frontFrame.reset();
-                    m_frontSerial = 0;
-                }
-                emit videoSizeChanged(QSize());
-            }
+            clearVideoFrame();
         }
         m_useNativeAudio = true;
-        if (newItem) {
-            m_slaves.clear();
-            m_subDelay = 0;
-            m_subSpeed = 1.0f;
-            m_subDuration = 0.0f;
-            m_audioDelay = 0;
-            m_pendingAudioTrack = m_pendingSubTrack = -2;
-            m_pendingTitle = m_pendingChapter = -1;
-            m_forceSoftware = false;
-        }
         m_deferredPlay = false;
         m_sessionRestored = false;
         m_nativeSubTrack = -1;
@@ -796,9 +932,57 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         return;
     }
 
+    if (canUseNativeVideo(location)) {
+        m_restartTimer.stop();
+        m_overlayCheckTimer.stop();
+        if (m_useNativeAudio) {
+            m_useNativeAudio = false;
+            m_nativeAudio->stop();
+        } else if (!m_useNativeVideo) {
+            m_eventGen.fetch_add(1, std::memory_order_release);
+            libvlc_media_player_stop(m_mp);
+            m_eventGen.fetch_add(1, std::memory_order_release);
+        }
+        m_useNativeVideo = true;
+        clearVideoFrame();
+        if (newItem)
+            discoverNativeExternalSubs(location);
+        m_deferredPlay = false;
+        m_sessionRestored = false;
+        m_nativeSubTrack = -1;
+        m_nativeSubKey.clear();
+        m_location = location;
+        m_title.clear();
+        m_artist.clear();
+        m_album.clear();
+        m_artwork.clear();
+        m_length = 0;
+        m_lastTime = startMs;
+        setInMenu(false);
+
+        const bool prevVisualActive = m_visualActive;
+        m_visualActive = false;
+        m_nativeVideo->setVolume(m_volume);
+        m_nativeVideo->setMuted(m_muted);
+        m_nativeVideo->setRate(m_rate);
+        m_nativeVideo->setAudioDelay(m_audioDelay);
+        m_nativeVideo->setDeinterlace(m_deinterlace);
+        m_nativeVideo->setAllow10Bit(m_allow10Bit.load(std::memory_order_relaxed));
+        emit mediaChanged();
+        if (prevVisualActive != m_visualActive)
+            emit visualizerChanged();
+        m_nativeVideo->open(location, startMs, startPaused);
+        return;
+    }
+
     if (m_useNativeAudio) {
         m_useNativeAudio = false;
         m_nativeAudio->stop();
+    }
+    if (m_useNativeVideo) {
+        m_useNativeVideo = false;
+        m_nativeVideo->stop();
+        clearVideoFrame();
     }
 
     QString mrl = location;
@@ -824,23 +1008,12 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         return;
     }
 
-    const bool newItem = location != m_location;
     m_restartTimer.stop();
     m_overlayCheckTimer.stop();
     if (startPaused)
         libvlc_media_player_stop(m_mp);
     m_eventGen.fetch_add(1, std::memory_order_release);
     m_videoEs.store(-1);
-    if (newItem) {
-        m_slaves.clear();
-        m_subDelay = 0;
-        m_subSpeed = 1.0f;
-        m_subDuration = 0.0f;
-        m_audioDelay = 0;
-        m_pendingAudioTrack = m_pendingSubTrack = -2;
-        m_pendingTitle = m_pendingChapter = -1;
-        m_forceSoftware = false;
-    }
     m_deferredPlay = false;
     m_sessionRestored = false;
     m_nativeSubTrack = -1;
@@ -995,7 +1168,9 @@ bool Player::needsSoftwareDecoding() const
 
 bool Player::tryActivateNativeSubtitle(int id)
 {
-    if (!m_mp || id < 0 || !m_hwDecode || m_location.isEmpty() || Disc::isDiscLocation(m_location))
+    if (id < 0 || m_location.isEmpty() || Disc::isDiscLocation(m_location))
+        return false;
+    if (!m_useNativeVideo && (!m_mp || !m_hwDecode))
         return false;
 
     const auto subs = subtitleTrackList();
@@ -1013,21 +1188,35 @@ bool Player::tryActivateNativeSubtitle(int id)
         return false;
 
     // Bitmap subtitle tracks (Blu-ray PGS, DVD VobSub, DVB, etc.) cannot be drawn as text.
-    // Styled SSA/ASS tracks stay on libVLC's libass when "Use the subtitles' own styling" is on.
+    // Styled SSA/ASS tracks stay on libVLC's libass when "Use the subtitles' own styling" is on
+    // until Phase 3 adds native libass + bitmap GPU compositing.
     bool isStyledAss = chosen->external && (chosen->file.endsWith(".ass", Qt::CaseInsensitive) ||
                                             chosen->file.endsWith(".ssa", Qt::CaseInsensitive));
-    for (const TrackInfo &ti : trackInfo()) {
-        if (ti.id != id)
-            continue;
-        char cc[5] = {};
-        memcpy(cc, &ti.fourcc, 4);
-        const QByteArray fourcc(cc, 4);
-        if (fourcc == "bdpg" || fourcc == "spu " || fourcc == "dvbs" || fourcc == "xsub" || fourcc == "ogt " ||
-            fourcc == "cvd ")
-            return false;
-        if (fourcc == "ssa ")
-            isStyledAss = true;
-        break;
+    if (m_useNativeVideo && !chosen->external) {
+        for (const NativeVideoPlayer::StreamTrack &st : m_nativeVideo->tracks()) {
+            if (st.type == 2 && st.id == id) {
+                if (st.isBitmapSubtitle)
+                    return false;
+                if (st.codec == QLatin1String("ASS") || st.codec == QLatin1String("SSA"))
+                    isStyledAss = true;
+                embeddedIndex = st.subtitleIndex >= 0 ? st.subtitleIndex : embeddedIndex;
+                break;
+            }
+        }
+    } else if (!m_useNativeVideo) {
+        for (const TrackInfo &ti : trackInfo()) {
+            if (ti.id != id)
+                continue;
+            char cc[5] = {};
+            memcpy(cc, &ti.fourcc, 4);
+            const QByteArray fourcc(cc, 4);
+            if (fourcc == "bdpg" || fourcc == "spu " || fourcc == "dvbs" || fourcc == "xsub" || fourcc == "ogt " ||
+                fourcc == "cvd ")
+                return false;
+            if (fourcc == "ssa ")
+                isStyledAss = true;
+            break;
+        }
     }
     if (isStyledAss && fx().data().subEmbeddedStyle)
         return false;
@@ -1041,7 +1230,8 @@ bool Player::tryActivateNativeSubtitle(int id)
 
     m_nativeSubTrack = id;
     m_nativeSubKey = key;
-    libvlc_video_set_spu(m_mp, -1); // prevent VLC from disabling VA-API or drawing duplicates
+    if (!m_useNativeVideo && m_mp)
+        libvlc_video_set_spu(m_mp, -1); // prevent VLC from disabling VA-API or drawing duplicates
     emit frameReady();
     return true;
 }
@@ -1108,7 +1298,7 @@ void Player::restart()
 {
     if (m_location.isEmpty())
         return;
-    if (m_useNativeAudio) {
+    if (m_useNativeAudio || m_useNativeVideo) {
         const qint64 at = time();
         const bool paused = m_state == Paused;
         open(m_location, at, paused);
@@ -1136,6 +1326,10 @@ void Player::play()
         m_nativeAudio->play();
         return;
     }
+    if (m_useNativeVideo) {
+        m_nativeVideo->play();
+        return;
+    }
     if (!m_mp)
         return;
     if (m_deferredPlay) {
@@ -1156,6 +1350,10 @@ void Player::pause()
 {
     if (m_useNativeAudio) {
         m_nativeAudio->pause();
+        return;
+    }
+    if (m_useNativeVideo) {
+        m_nativeVideo->pause();
         return;
     }
     if (m_deferredPlay)
@@ -1185,6 +1383,13 @@ void Player::stop()
         setState(Stopped);
         return;
     }
+    if (m_useNativeVideo) {
+        m_nativeVideo->stop();
+        clearVideoFrame();
+        setInMenu(false);
+        setState(Stopped);
+        return;
+    }
     if (!m_mp)
         return;
     m_eventGen.fetch_add(1, std::memory_order_release);
@@ -1198,6 +1403,8 @@ qint64 Player::time() const
 {
     if (m_useNativeAudio)
         return m_nativeAudio->time();
+    if (m_useNativeVideo)
+        return m_nativeVideo->time();
     if (!m_mp)
         return 0;
     if (m_deferredPlay)
@@ -1210,6 +1417,8 @@ float Player::position() const
 {
     if (m_useNativeAudio)
         return m_length > 0 ? float(m_nativeAudio->time()) / float(m_length) : 0.0f;
+    if (m_useNativeVideo)
+        return m_length > 0 ? float(m_nativeVideo->time()) / float(m_length) : 0.0f;
     if (m_deferredPlay)
         return m_length > 0 ? float(m_lastTime) / float(m_length) : 0.0f;
     return m_mp ? libvlc_media_player_get_position(m_mp) : 0.0f;
@@ -1219,6 +1428,8 @@ bool Player::isSeekable() const
 {
     if (m_useNativeAudio)
         return m_nativeAudio->isSeekable() || (m_state == Paused && m_length > 0);
+    if (m_useNativeVideo)
+        return m_nativeVideo->isSeekable() || (m_state == Paused && m_length > 0);
     if (m_deferredPlay)
         return m_length > 0;
     return m_mp && libvlc_media_player_is_seekable(m_mp);
@@ -1226,7 +1437,7 @@ bool Player::isSeekable() const
 
 void Player::seek(qint64 ms)
 {
-    if (m_useNativeAudio) {
+    if (m_useNativeAudio || m_useNativeVideo) {
         if (m_state == Ended || m_state == Stopped) {
             if (!m_location.isEmpty())
                 open(m_location, qMax<qint64>(0, ms));
@@ -1235,7 +1446,10 @@ void Player::seek(qint64 ms)
         const qint64 maxMs = m_length > 250 ? m_length - 250 : m_length > 0 ? m_length - 1 : qMax<qint64>(0, ms);
         ms = qBound<qint64>(0, ms, maxMs);
         m_lastTime = ms;
-        m_nativeAudio->seek(ms);
+        if (m_useNativeAudio)
+            m_nativeAudio->seek(ms);
+        else
+            m_nativeVideo->seek(ms);
         return;
     }
     if (!m_mp)
@@ -1272,6 +1486,8 @@ void Player::setVolume(int volume)
     m_volume = volume;
     if (m_nativeAudio)
         m_nativeAudio->setVolume(volume);
+    if (m_nativeVideo)
+        m_nativeVideo->setVolume(volume);
     if (m_mp)
         libvlc_audio_set_volume(m_mp, volume);
     prefs().set("audio/volume", volume);
@@ -1285,6 +1501,8 @@ void Player::setMuted(bool muted)
     m_muted = muted;
     if (m_nativeAudio)
         m_nativeAudio->setMuted(muted);
+    if (m_nativeVideo)
+        m_nativeVideo->setMuted(muted);
     if (m_mp)
         libvlc_audio_set_mute(m_mp, muted);
     prefs().set("audio/muted", muted);
@@ -1296,6 +1514,8 @@ void Player::setRate(float rate)
     m_rate = qBound(0.25f, rate, 4.0f);
     if (m_nativeAudio)
         m_nativeAudio->setRate(m_rate);
+    if (m_nativeVideo)
+        m_nativeVideo->setRate(m_rate);
     if (m_mp)
         libvlc_media_player_set_rate(m_mp, m_rate);
     emit rateChanged(m_rate);
@@ -1303,6 +1523,10 @@ void Player::setRate(float rate)
 
 // ---------------------------------------------------------------------------
 // Tracks
+
+namespace {
+constexpr int kNativeExtSubBase = 10000;
+}
 
 static QList<Player::Track> toTracks(libvlc_track_description_t *list)
 {
@@ -1316,16 +1540,49 @@ static QList<Player::Track> toTracks(libvlc_track_description_t *list)
 
 QList<Player::Track> Player::audioTracks() const
 {
+    if (m_useNativeVideo) {
+        QList<Track> out;
+        for (const auto &t : m_nativeVideo->tracks()) {
+            if (t.type == 0) {
+                if (out.isEmpty())
+                    out.append({-1, tr("None")});
+                out.append({t.id, t.name});
+            }
+        }
+        return out;
+    }
     return m_mp ? toTracks(libvlc_audio_get_track_description(m_mp)) : QList<Track>{};
 }
 
 QList<Player::Track> Player::subtitleTracks() const
 {
+    if (m_useNativeVideo) {
+        QList<Track> out;
+        const auto list = subtitleTrackList();
+        if (!list.isEmpty()) {
+            out.append({-1, tr("None")});
+            for (const SubtitleTrack &st : list)
+                out.append({st.id, st.name});
+        }
+        return out;
+    }
     return m_mp ? toTracks(libvlc_video_get_spu_description(m_mp)) : QList<Track>{};
 }
 
 QList<Player::SubtitleTrack> Player::subtitleTrackList() const
 {
+    if (m_useNativeVideo) {
+        QList<SubtitleTrack> out;
+        for (const auto &t : m_nativeVideo->tracks()) {
+            if (t.type == 2)
+                out.append({t.id, t.name, false, {}});
+        }
+        for (int i = 0; i < m_nativeExternalSubs.size(); ++i) {
+            const QString &file = m_nativeExternalSubs.at(i);
+            out.append({kNativeExtSubBase + i, QFileInfo(file).fileName(), true, file});
+        }
+        return out;
+    }
     QList<SubtitleTrack> out;
     for (const Track &t : subtitleTracks())
         if (t.id >= 0)
@@ -1372,6 +1629,27 @@ QList<Player::TrackInfo> Player::trackInfo() const
             info.channels = tm.channels;
             info.sampleRate = tm.sampleRate;
             info.bitrate = tm.bitrate;
+            out.append(info);
+        }
+        return out;
+    }
+    if (m_useNativeVideo) {
+        for (const auto &t : m_nativeVideo->tracks()) {
+            TrackInfo info;
+            info.id = t.id;
+            info.language = t.language;
+            info.codec = t.codec;
+            info.description = t.description;
+            info.width = t.width;
+            info.height = t.height;
+            info.fps = t.fps;
+            info.channels = t.channels;
+            info.sampleRate = t.sampleRate;
+            info.bitrate = t.bitrate;
+            info.type = t.type == 0 ? TrackInfo::Audio
+                        : t.type == 1 ? TrackInfo::Video
+                        : t.type == 2 ? TrackInfo::Subtitle
+                                      : TrackInfo::Other;
             out.append(info);
         }
         return out;
@@ -1471,7 +1749,7 @@ void Player::setVisualizer(const QString &mode)
 QList<Player::AudioDevice> Player::audioDevices() const
 {
     QList<AudioDevice> out;
-    if (m_useNativeAudio) {
+    if (m_useNativeAudio || m_useNativeVideo) {
         out.append({QString(), tr("Automatic")});
         for (const auto &[id, name] : PipeWireOut::listDevices())
             out.append({id, name});
@@ -1492,6 +1770,8 @@ QString Player::audioDevice() const
 {
     if (m_useNativeAudio)
         return m_nativeAudio->audioDevice();
+    if (m_useNativeVideo)
+        return m_nativeVideo->audioDevice();
     if (!m_mp)
         return {};
     char *id = libvlc_audio_output_device_get(m_mp);
@@ -1505,26 +1785,55 @@ void Player::setAudioDevice(const QString &id)
     prefs().set("audio/device", id);
     if (m_nativeAudio)
         m_nativeAudio->setAudioDevice(id);
+    if (m_nativeVideo)
+        m_nativeVideo->setAudioDevice(id);
     if (m_mp)
         libvlc_audio_output_device_set(m_mp, nullptr, id.toUtf8().constData());
 }
 
 QList<Player::Track> Player::videoTracks() const
 {
+    if (m_useNativeVideo) {
+        QList<Track> out;
+        for (const auto &t : m_nativeVideo->tracks()) {
+            if (t.type == 1) {
+                if (out.isEmpty())
+                    out.append({-1, tr("None")});
+                out.append({t.id, t.name});
+            }
+        }
+        return out;
+    }
     return m_mp ? toTracks(libvlc_video_get_track_description(m_mp)) : QList<Track>{};
 }
 
-int Player::audioTrack() const { return m_mp ? libvlc_audio_get_track(m_mp) : -1; }
+int Player::audioTrack() const
+{
+    if (m_useNativeVideo)
+        return m_nativeVideo->audioTrack();
+    return m_mp ? libvlc_audio_get_track(m_mp) : -1;
+}
 int Player::subtitleTrack() const
 {
     if (m_nativeSubTrack >= 0)
         return m_nativeSubTrack;
+    if (m_useNativeVideo)
+        return -1;
     return m_mp ? libvlc_video_get_spu(m_mp) : -1;
 }
-int Player::videoTrack() const { return m_mp ? libvlc_video_get_track(m_mp) : -1; }
+int Player::videoTrack() const
+{
+    if (m_useNativeVideo)
+        return m_nativeVideo->videoTrack();
+    return m_mp ? libvlc_video_get_track(m_mp) : -1;
+}
 
 void Player::setAudioTrack(int id)
 {
+    if (m_useNativeVideo) {
+        m_nativeVideo->setAudioTrack(id);
+        return;
+    }
     if (m_mp)
         libvlc_audio_set_track(m_mp, id);
     emit tracksChanged();
@@ -1623,6 +1932,17 @@ void Player::setTitle(int index)
 QList<Player::Track> Player::chapters() const
 {
     QList<Track> out;
+    if (m_useNativeVideo) {
+        for (const auto &c : m_nativeVideo->chapters()) {
+            QString name = c.name;
+            if (c.startMs >= 0) {
+                name += QString("\t%1").arg(
+                    QTime(0, 0).addMSecs(int(c.startMs)).toString(c.startMs >= 3600000 ? "h:mm:ss" : "m:ss"));
+            }
+            out.append({c.id, name});
+        }
+        return out;
+    }
     if (!m_mp)
         return out;
     libvlc_chapter_description_t **chapters = nullptr;
@@ -1645,6 +1965,11 @@ QList<Player::Track> Player::chapters() const
 QList<Player::Chapter> Player::chapterList() const
 {
     QList<Chapter> out;
+    if (m_useNativeVideo) {
+        for (const auto &c : m_nativeVideo->chapters())
+            out.append({c.id, c.name, c.startMs});
+        return out;
+    }
     if (!m_mp || m_inMenu)
         return out;
     libvlc_chapter_description_t **chapters = nullptr;
@@ -1660,16 +1985,33 @@ QList<Player::Chapter> Player::chapterList() const
     return out;
 }
 
-int Player::currentChapter() const { return m_mp ? libvlc_media_player_get_chapter(m_mp) : -1; }
+int Player::currentChapter() const
+{
+    if (m_useNativeVideo)
+        return m_nativeVideo->currentChapter();
+    return m_mp ? libvlc_media_player_get_chapter(m_mp) : -1;
+}
 
 void Player::setChapter(int index)
 {
+    if (m_useNativeVideo) {
+        m_nativeVideo->setChapter(index);
+        return;
+    }
     if (m_mp)
         libvlc_media_player_set_chapter(m_mp, index);
 }
 
 bool Player::nextChapter()
 {
+    if (m_useNativeVideo) {
+        const auto list = m_nativeVideo->chapters();
+        const int cur = m_nativeVideo->currentChapter();
+        if (list.size() < 2 || cur + 1 >= list.size())
+            return false;
+        m_nativeVideo->setChapter(cur + 1);
+        return true;
+    }
     if (!m_mp || libvlc_media_player_get_chapter_count(m_mp) < 2 ||
         libvlc_media_player_get_chapter(m_mp) + 1 >= libvlc_media_player_get_chapter_count(m_mp))
         return false;
@@ -1679,6 +2021,14 @@ bool Player::nextChapter()
 
 bool Player::previousChapter()
 {
+    if (m_useNativeVideo) {
+        const auto list = m_nativeVideo->chapters();
+        const int cur = m_nativeVideo->currentChapter();
+        if (list.size() < 2 || cur <= 0)
+            return false;
+        m_nativeVideo->setChapter(cur - 1);
+        return true;
+    }
     if (!m_mp || libvlc_media_player_get_chapter_count(m_mp) < 2 || libvlc_media_player_get_chapter(m_mp) <= 0)
         return false;
     libvlc_media_player_previous_chapter(m_mp);
@@ -1694,6 +2044,19 @@ void Player::setSubtitleTrack(int id)
         emit tracksChanged();
         return;
     }
+    if (m_useNativeVideo) {
+        if (id >= 0) {
+            // Bitmap subtitle or styled ASS requested: fall back to libVLC until Phase 3 adds libass.
+            m_forceSoftware = true;
+            m_pendingSubTrack = id;
+            restart();
+            return;
+        }
+        if (wasNative)
+            emit frameReady();
+        emit tracksChanged();
+        return;
+    }
     if (m_mp)
         libvlc_video_set_spu(m_mp, id);
     checkOverlayDecoding();
@@ -1704,6 +2067,10 @@ void Player::setSubtitleTrack(int id)
 
 void Player::setVideoTrack(int id)
 {
+    if (m_useNativeVideo) {
+        m_nativeVideo->setVideoTrack(id);
+        return;
+    }
     if (m_mp)
         libvlc_video_set_track(m_mp, id);
     emit tracksChanged();
@@ -1711,6 +2078,21 @@ void Player::setVideoTrack(int id)
 
 bool Player::addSubtitleFile(const QString &path)
 {
+    if (m_useNativeVideo) {
+        if (!QFileInfo::exists(path))
+            return false;
+        const QString abs = QFileInfo(path).absoluteFilePath();
+        int idx = m_nativeExternalSubs.indexOf(abs);
+        if (idx < 0) {
+            idx = m_nativeExternalSubs.size();
+            m_nativeExternalSubs.append(abs);
+        }
+        const QString uri = QUrl::fromLocalFile(abs).toString(QUrl::FullyEncoded);
+        if (!m_slaves.contains(uri))
+            m_slaves << uri;
+        setSubtitleTrack(kNativeExtSubBase + idx);
+        return true;
+    }
     if (!m_mp)
         return false;
     const QString uri = QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded);
@@ -1730,6 +2112,16 @@ bool Player::addSubtitleFile(const QString &path)
 
 bool Player::addAudioFile(const QString &path)
 {
+    if (m_useNativeVideo) {
+        if (!QFileInfo::exists(path))
+            return false;
+        const QString uri = QUrl::fromLocalFile(QFileInfo(path).absoluteFilePath()).toString(QUrl::FullyEncoded);
+        const QString entry = "audio:" + uri;
+        if (!m_slaves.contains(entry))
+            m_slaves << entry;
+        restart();
+        return true;
+    }
     if (!m_mp)
         return false;
     const QString uri = QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded);
@@ -1744,6 +2136,8 @@ bool Player::addAudioFile(const QString &path)
 void Player::setAudioDelay(qint64 ms)
 {
     m_audioDelay = ms;
+    if (m_nativeVideo)
+        m_nativeVideo->setAudioDelay(ms);
     if (m_mp)
         libvlc_audio_set_delay(m_mp, ms * 1000);
 }
@@ -1790,6 +2184,8 @@ int Player::stereoMode() const
 {
     if (m_useNativeAudio)
         return m_nativeAudio->stereoMode();
+    if (m_useNativeVideo)
+        return m_nativeVideo->stereoMode();
     return m_mp ? libvlc_audio_get_channel(m_mp) : 0;
 }
 
@@ -1797,6 +2193,8 @@ void Player::setStereoMode(int mode)
 {
     if (m_nativeAudio)
         m_nativeAudio->setStereoMode(mode);
+    if (m_nativeVideo)
+        m_nativeVideo->setStereoMode(mode);
     if (m_mp)
         libvlc_audio_set_channel(m_mp, mode);
 }
@@ -1834,6 +2232,8 @@ void Player::setDeinterlace(const QString &mode)
 {
     m_deinterlace = mode;
     prefs().set("video/deinterlace", mode);
+    if (m_nativeVideo)
+        m_nativeVideo->setDeinterlace(mode);
     applyDeinterlace();
 }
 
@@ -1965,6 +2365,36 @@ void Player::applyEffects(Effects::Group group)
         } else if (group == Effects::AudioFilters && !audioChain().isEmpty() && hasMedia() &&
                    m_state != Stopped && m_state != Ended) {
             restart(); // switch to libVLC for compressor/spatializer until Phase 4
+        }
+        return;
+    }
+    if (m_useNativeVideo) {
+        switch (group) {
+        case Effects::Equalizer:
+            m_nativeVideo->markFiltersDirty();
+            break;
+        case Effects::AudioFilters:
+            if (!audioChain().isEmpty() && hasMedia() && m_state != Stopped && m_state != Ended)
+                restart(); // switch to libVLC for compressor/spatializer until Phase 4
+            break;
+        case Effects::VideoAdjust:
+        case Effects::Crop:
+            emit frameReady();
+            break;
+        case Effects::SubtitleStyle:
+            if (isNativeSubtitleActive()) {
+                const int id = m_nativeSubTrack;
+                if (tryActivateNativeSubtitle(id)) {
+                    emit frameReady();
+                } else {
+                    m_nativeSubTrack = -1;
+                    m_nativeSubKey.clear();
+                    m_forceSoftware = true;
+                    m_pendingSubTrack = id;
+                    restart();
+                }
+            }
+            break;
         }
         return;
     }
@@ -2394,6 +2824,164 @@ void Player::vmemDisplay(void *opaque, void *picture)
             self->m_framePending = false;
             emit self->frameReady();
         }, Qt::QueuedConnection);
+    }
+}
+
+void Player::clearVideoFrame()
+{
+    bool hadVideo = false;
+    QVector<std::shared_ptr<FrameBuffer>> oldNative;
+    std::shared_ptr<FrameBuffer> oldFront;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        hadVideo = (m_width > 0 && m_height > 0);
+        m_width = m_height = m_displayWidth = m_displayHeight = 0;
+        oldFront = std::move(m_frontFrame);
+        m_frontSerial = 0;
+        oldNative = std::move(m_nativeSlots);
+        m_nativeSlotIdx = 0;
+    }
+    oldFront.reset();
+    oldNative.clear();
+    if (hadVideo) {
+        emit videoSizeChanged(QSize());
+        emit frameReady();
+    }
+}
+
+void Player::publishFrame(const NativeVideoPlayer::FrameData &fd)
+{
+    if (!fd.planes[0] || !fd.planes[1] || fd.width < 2 || fd.height < 2)
+        return;
+
+    PixelFormat pixFmt = PixelFormat::I420;
+    switch (fd.format) {
+    case NativeVideoPlayer::PixelFmt::I420:
+        pixFmt = PixelFormat::I420;
+        break;
+    case NativeVideoPlayer::PixelFmt::NV12:
+        pixFmt = PixelFormat::NV12;
+        break;
+    case NativeVideoPlayer::PixelFmt::P010:
+        pixFmt = PixelFormat::P010;
+        break;
+    case NativeVideoPlayer::PixelFmt::I0AL:
+        pixFmt = PixelFormat::I0AL;
+        break;
+    }
+
+    const unsigned w = qBound(2u, fd.width & ~1u, 16384u);
+    const unsigned h = qBound(2u, fd.height & ~1u, 16384u);
+    const unsigned dw = qBound(2u, fd.displayWidth ? fd.displayWidth : w, 16384u);
+    const unsigned dh = qBound(2u, fd.displayHeight ? fd.displayHeight : h, 16384u);
+    const PlaneLayout layout = computePlaneLayout(pixFmt, w, h);
+    const unsigned bpp = (pixFmt == PixelFormat::P010 || pixFmt == PixelFormat::I0AL) ? 2u : 1u;
+
+    // Acquire or allocate a 32-byte-aligned slot outside m_frameMutex so GL never stalls.
+    static constexpr int kNativePool = 3;
+    std::shared_ptr<FrameBuffer> buf;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_nativeSlots.size() < kNativePool)
+            m_nativeSlots.resize(kNativePool);
+        for (int step = 0; step < kNativePool; ++step) {
+            const int i = (m_nativeSlotIdx + step) % kNativePool;
+            auto &slot = m_nativeSlots[i];
+            if (slot && slot != m_frontFrame && slot.use_count() == 1 && slot->bytes == layout.totalBytes) {
+                buf = slot;
+                m_nativeSlotIdx = (i + 1) % kNativePool;
+                break;
+            }
+        }
+    }
+    if (!buf) {
+        buf = std::make_shared<FrameBuffer>();
+        if (!buf->allocate(layout.totalBytes))
+            return;
+    }
+    buf->format = pixFmt;
+    buf->width = w;
+    buf->height = h;
+    buf->displayWidth = dw;
+    buf->displayHeight = dh;
+    buf->pitchY = layout.pitchY;
+    buf->pitchC = layout.pitchC;
+    buf->bt709 = fd.bt709;
+
+    auto copyPlane = [](uchar *dst, unsigned dstPitch, const uint8_t *src, int srcStride, unsigned rowBytes,
+                        unsigned rows) {
+        if (!dst || !src || srcStride <= 0)
+            return;
+        const size_t copyBytes = std::min<size_t>(rowBytes, std::min<size_t>(dstPitch, size_t(srcStride)));
+        if (unsigned(srcStride) == dstPitch && copyBytes == dstPitch) {
+            std::memcpy(dst, src, size_t(dstPitch) * rows);
+        } else {
+            for (unsigned y = 0; y < rows; ++y)
+                std::memcpy(dst + size_t(y) * dstPitch, src + size_t(y) * size_t(srcStride), copyBytes);
+        }
+    };
+
+    uchar *base = buf->data;
+    copyPlane(base, layout.pitchY, fd.planes[0], fd.linesize[0], w * bpp, h);
+    if (layout.semiPlanar) {
+        copyPlane(base + layout.yBytes, layout.pitchC, fd.planes[1], fd.linesize[1], w * bpp, h / 2u);
+    } else if (fd.planes[2]) {
+        copyPlane(base + layout.yBytes, layout.pitchC, fd.planes[1], fd.linesize[1], (w / 2u) * bpp, h / 2u);
+        copyPlane(base + layout.yBytes + layout.cBytes, layout.pitchC, fd.planes[2], fd.linesize[2], (w / 2u) * bpp,
+                  h / 2u);
+    }
+
+    bool sizeChanged = false;
+    std::shared_ptr<FrameBuffer> displaced;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_nativeSlots.size() < kNativePool)
+            m_nativeSlots.resize(kNativePool);
+        sizeChanged = (m_displayWidth != dw || m_displayHeight != dh || m_width == 0 || m_height == 0);
+        m_pixelFormat = pixFmt;
+        m_width = w;
+        m_height = h;
+        m_displayWidth = dw;
+        m_displayHeight = dh;
+        m_frontFrame = buf;
+        m_frontSerial = ++m_serial;
+        // Keep buf cached in the pool so subsequent frames avoid allocation.
+        bool stored = false;
+        for (const auto &s : m_nativeSlots) {
+            if (s == buf) {
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) {
+            const int idx = m_nativeSlotIdx % kNativePool;
+            displaced = std::move(m_nativeSlots[idx]);
+            m_nativeSlots[idx] = std::move(buf);
+            m_nativeSlotIdx = (idx + 1) % kNativePool;
+        }
+    }
+    displaced.reset();
+
+    if (sizeChanged) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, sz = QSize(int(dw), int(dh))] {
+                if (m_visualActive && !sz.isEmpty()) {
+                    m_visualActive = false;
+                    emit visualizerChanged();
+                }
+                emit videoSizeChanged(sz);
+            },
+            Qt::QueuedConnection);
+    }
+    if (!m_framePending.exchange(true)) {
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                m_framePending = false;
+                emit frameReady();
+            },
+            Qt::QueuedConnection);
     }
 }
 

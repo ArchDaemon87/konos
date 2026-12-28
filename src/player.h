@@ -1,6 +1,7 @@
 #pragma once
 
 #include "effects.h"
+#include "nativevideo.h"
 #include "pipewireout.h"
 #include "subtitleparse.h"
 
@@ -141,7 +142,10 @@ public:
     bool visualizerActive() const { return m_visualActive; }
     // True while Konos's native FFmpeg + PipeWire audio engine is driving playback.
     bool isUsingNativeAudio() const { return m_useNativeAudio; }
-    // Direct in-process mono PCM tap for the 60 FPS visualizer when native audio is active.
+    // True while Konos's native FFmpeg + VA-API + PipeWire video engine is driving playback.
+    bool isUsingNativeVideo() const { return m_useNativeVideo; }
+    bool isHwDecoding() const;
+    // Direct in-process mono PCM tap for the 60 FPS visualizer when native audio/video is active.
     void setPcmTap(PipeWireOut::PcmTap tap);
 
     enum StereoMode {
@@ -190,7 +194,7 @@ public:
     };
     // Calls fn with the most recent frame while it is locked (no-op if none).
     void withFrame(const std::function<void(const Frame &)> &fn) const;
-    void setAllow10Bit(bool allow) { m_allow10Bit.store(allow, std::memory_order_relaxed); }
+    void setAllow10Bit(bool allow);
     QSize videoSize() const; // display size
     QImage snapshot() const; // RGB copy of the current frame at display size
 
@@ -262,6 +266,10 @@ private:
     bool needsSoftwareDecoding() const;
     bool isAudioOnlyMedia(const QString &location) const;
     bool canUseNativeAudio(const QString &location) const;
+    bool canUseNativeVideo(const QString &location) const;
+    void publishFrame(const NativeVideoPlayer::FrameData &fd);
+    void clearVideoFrame();
+    void discoverNativeExternalSubs(const QString &location);
     bool tryActivateNativeSubtitle(int id);
     void checkOverlayDecoding();
 
@@ -278,6 +286,9 @@ private:
     libvlc_media_t *m_media = nullptr;
     class NativeAudioPlayer *m_nativeAudio = nullptr;
     bool m_useNativeAudio = false;
+    NativeVideoPlayer *m_nativeVideo = nullptr;
+    bool m_useNativeVideo = false;
+    QStringList m_nativeExternalSubs;
     QString m_error;
 
     State m_state = Idle;
@@ -349,6 +360,8 @@ private:
 
     mutable QMutex m_frameMutex;
     QVector<FrameSlot> m_slots;
+    QVector<std::shared_ptr<FrameBuffer>> m_nativeSlots;
+    int m_nativeSlotIdx = 0;
     int m_lastUnlocked = -1;
     int m_nextSlot = 0;
     quint64 m_unlockSeq = 0;

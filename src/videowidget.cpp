@@ -183,7 +183,7 @@ void VideoWidget::updateAnimTimer()
     // Visualizer capture & animation demand.
     const bool keepCapture = rendered && m_player->visualizerActive() && activePlayback;
     const bool wantSpecAnim = keepCapture && m_player->isPlaying();
-    m_spectrum->setDirectFeed(m_player->isUsingNativeAudio());
+    m_spectrum->setDirectFeed(m_player->isUsingNativeAudio() || m_player->isUsingNativeVideo());
     m_spectrum->setActive(keepCapture);
     m_spectrum->setPlaying(wantSpecAnim);
     if (!keepCapture &&

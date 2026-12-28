@@ -277,6 +277,8 @@ private slots:
     void effectsBuiltInEqPresetsWithoutVlc();
     void pipeWireOutRingBufferClockAndPcmTap();
     void nativeAudioEnginePlaysAndFeedsSpectrum();
+    void nativeVideoEnginePlaysVideoAudioSeeksAndChapters();
+    void nativeVideoEngineHandlesAudioLessVideo();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -2064,6 +2066,151 @@ void KonosTests::nativeAudioEnginePlaysAndFeedsSpectrum()
         peak = qMax(peak, b);
     QVERIFY(peak > 0.05f);
     player.setPcmTap({});
+}
+
+void KonosTests::nativeVideoEnginePlaysVideoAudioSeeksAndChapters()
+{
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg not installed");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString metaPath = dir.filePath("chapters.txt");
+    QVERIFY(writeBytes(metaPath,
+                       ";FFMETADATA1\n"
+                       "title=Phase 2 Clip\n"
+                       "[CHAPTER]\n"
+                       "TIMEBASE=1/1000\n"
+                       "START=0\n"
+                       "END=700\n"
+                       "title=Intro\n"
+                       "[CHAPTER]\n"
+                       "TIMEBASE=1/1000\n"
+                       "START=700\n"
+                       "END=1400\n"
+                       "title=Main Part\n"));
+    const QString srtPath = dir.filePath("embedded.srt");
+    QVERIFY(writeBytes(srtPath, "1\n00:00:00,000 --> 00:00:01,400\nHello Native Video\n\n"));
+
+    const QString mkvPath = dir.filePath("clip.mkv");
+    QProcess p;
+    p.start(ffmpeg, {"-y",
+                     "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1.4",
+                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.4",
+                     "-i", srtPath,
+                     "-i", metaPath,
+                     "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map_metadata", "3", "-map_chapters", "3",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-g", "10",
+                     "-c:a", "aac", "-b:a", "96k",
+                     "-c:s", "srt",
+                     mkvPath});
+    QVERIFY(p.waitForFinished(20000));
+    if (p.exitCode() != 0)
+        QSKIP("ffmpeg could not encode H.264/AAC test clip");
+
+    // External sidecar subtitle next to clip.mkv.
+    const QString extSrt = dir.filePath("clip.en.srt");
+    QVERIFY(writeBytes(extSrt, "1\n00:00:00,000 --> 00:00:01,400\nExternal Sub Line\n\n"));
+
+    const QString cfgDir = dir.filePath("cfg");
+    QVERIFY(QDir().mkpath(cfgDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+    prefs().set("subs/fuzzy", 3);
+    fx().resetGroup(Effects::AudioFilters);
+
+    Player player;
+    QVERIFY(player.isValid());
+
+    QSignalSpy frameSpy(&player, &Player::frameReady);
+    QSignalSpy seekSpy(&player, &Player::seeked);
+    QSignalSpy endSpy(&player, &Player::endReached);
+
+    player.open(mkvPath, 0, false);
+    QVERIFY(player.isUsingNativeVideo());
+
+    // Wait for first frame and track/chapter discovery.
+    QTRY_VERIFY_WITH_TIMEOUT(player.hasVideo() && frameSpy.count() >= 1 && !player.chapterList().isEmpty(), 5000);
+    player.pause();
+    QCOMPARE(player.state(), Player::Paused);
+
+    QCOMPARE(player.videoSize(), QSize(320, 240));
+    const QImage snap = player.snapshot();
+    QVERIFY(!snap.isNull());
+    QCOMPARE(snap.size(), QSize(320, 240));
+
+    // Tracks and chapters populated natively.
+    QVERIFY(player.videoTracks().size() >= 2); // None + video stream
+    QVERIFY(player.audioTracks().size() >= 2); // None + audio stream
+    const auto subs = player.subtitleTrackList();
+    QVERIFY(subs.size() >= 2); // embedded + sidecar clip.en.srt
+    QVERIFY(!subs.first().external);
+    QVERIFY(subs.last().external);
+    QCOMPARE(subs.last().file, extSrt);
+
+    const auto chapters = player.chapterList();
+    QCOMPARE(chapters.size(), 2);
+    QCOMPARE(chapters[0].name, QString("Intro"));
+    QCOMPARE(chapters[1].name, QString("Main Part"));
+
+    // Selecting external text subtitle keeps native video engine active and renders text cues.
+    player.setSubtitleTrack(subs.last().id);
+    QVERIFY(player.isUsingNativeVideo());
+    QVERIFY(player.isNativeSubtitleActive());
+    QTRY_VERIFY_WITH_TIMEOUT(!player.activeSubtitleText(500).isEmpty(), 3000);
+    QCOMPARE(player.activeSubtitleText(500), QString("External Sub Line"));
+
+    // Seeking while paused updates time and emits seeked.
+    player.seek(700);
+    QTRY_VERIFY_WITH_TIMEOUT(seekSpy.count() >= 1, 3000);
+    QCOMPARE(player.currentChapter(), 1);
+
+    // Resume and play cleanly to EOF.
+    player.play();
+    QTRY_VERIFY_WITH_TIMEOUT(endSpy.count() >= 1, 5000);
+    QCOMPARE(player.state(), Player::Ended);
+}
+
+void KonosTests::nativeVideoEngineHandlesAudioLessVideo()
+{
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg not installed");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString mp4Path = dir.filePath("silent.mp4");
+    QProcess p;
+    p.start(ffmpeg, {"-y",
+                     "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=25:d=0.4",
+                     "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                     mp4Path});
+    QVERIFY(p.waitForFinished(15000));
+    if (p.exitCode() != 0)
+        QSKIP("ffmpeg could not encode silent MP4 test clip");
+
+    const QString cfgDir = dir.filePath("cfg");
+    QVERIFY(QDir().mkpath(cfgDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+    fx().resetGroup(Effects::AudioFilters);
+
+    Player player;
+    QVERIFY(player.isValid());
+
+    QSignalSpy endSpy(&player, &Player::endReached);
+    player.open(mp4Path, 0, false);
+    QVERIFY(player.isUsingNativeVideo());
+    QTRY_VERIFY_WITH_TIMEOUT(endSpy.count() >= 1, 5000);
+    QCOMPARE(player.state(), Player::Ended);
+    QCOMPARE(player.videoSize(), QSize(160, 120));
+    QVERIFY(player.audioTracks().isEmpty());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

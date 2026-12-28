@@ -188,6 +188,8 @@ void NativeSubtitleRenderer::resetAll()
     m_cachedBitmapCueId = 0;
     m_cachedBitmapImage = QImage();
     m_cachedBitmapRect = QRectF();
+    m_menuHighlightRect = QRectF();
+    m_menuHighlightVisible = false;
     m_mode = Mode::None;
     m_storageSize = QSize();
 #ifdef KONOS_HAS_LIBASS
@@ -482,12 +484,71 @@ NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::renderBitmapLocked(qint6
     return {m_cachedBitmapImage, m_cachedBitmapRect, m_bitmapSerial};
 }
 
+void NativeSubtitleRenderer::setMenuHighlight(const QRectF &normRect, bool visible)
+{
+    QMutexLocker lock(&m_mutex);
+    const bool nextVis = visible && normRect.isValid() && normRect.width() > 0.001 && normRect.height() > 0.001;
+    if (m_menuHighlightVisible == nextVis && m_menuHighlightRect == normRect)
+        return;
+    m_menuHighlightVisible = nextVis;
+    m_menuHighlightRect = nextVis ? normRect : QRectF();
+    ++m_menuHighlightSerial;
+}
+
+bool NativeSubtitleRenderer::hasMenuHighlight() const
+{
+    QMutexLocker lock(&m_mutex);
+    return m_menuHighlightVisible;
+}
+
 NativeSubtitleRenderer::Overlay NativeSubtitleRenderer::render(qint64 timeMs, QSize targetPx)
 {
     QMutexLocker lock(&m_mutex);
+    Overlay base;
     if (m_mode == Mode::Ass)
-        return renderAssLocked(timeMs, targetPx);
-    if (m_mode == Mode::Bitmap)
-        return renderBitmapLocked(timeMs);
-    return {};
+        base = renderAssLocked(timeMs, targetPx);
+    else if (m_mode == Mode::Bitmap)
+        base = renderBitmapLocked(timeMs);
+
+    if (!m_menuHighlightVisible || targetPx.width() < 8 || targetPx.height() < 8)
+        return base;
+
+    // Composite interactive DVD menu button highlight box at display resolution.
+    if (base.image.isNull()) {
+        const int bw = std::max(8, int(std::lround(m_menuHighlightRect.width() * targetPx.width())));
+        const int bh = std::max(8, int(std::lround(m_menuHighlightRect.height() * targetPx.height())));
+        QImage hi(bw, bh, QImage::Format_ARGB32_Premultiplied);
+        hi.fill(Qt::transparent);
+        QPainter p(&hi);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const qreal penW = std::clamp(qreal(targetPx.height()) * 0.0045, 2.0, 5.0);
+        p.setBrush(QColor(255, 255, 255, 42));
+        p.setPen(QPen(QColor(255, 255, 255, 220), penW));
+        const qreal inset = penW * 0.5 + 1.0;
+        p.drawRoundedRect(QRectF(inset, inset, bw - inset * 2.0, bh - inset * 2.0), 6.0, 6.0);
+        p.end();
+        return {std::move(hi), m_menuHighlightRect, m_menuHighlightSerial};
+    }
+
+    // Merge highlight rectangle with active SPU bitmap overlay.
+    const QRectF merged = base.normRect.united(m_menuHighlightRect);
+    const int mw = std::max(8, int(std::lround(merged.width() * targetPx.width())));
+    const int mh = std::max(8, int(std::lround(merged.height() * targetPx.height())));
+    QImage comp(mw, mh, QImage::Format_ARGB32_Premultiplied);
+    comp.fill(Qt::transparent);
+    QPainter p(&comp);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    auto toLocal = [&](const QRectF &r) {
+        return QRectF(((r.x() - merged.x()) / merged.width()) * mw, ((r.y() - merged.y()) / merged.height()) * mh,
+                      (r.width() / merged.width()) * mw, (r.height() / merged.height()) * mh);
+    };
+    p.drawImage(toLocal(base.normRect), base.image);
+    const QRectF hRect = toLocal(m_menuHighlightRect);
+    const qreal penW = std::clamp(qreal(targetPx.height()) * 0.0045, 2.0, 5.0);
+    p.setBrush(QColor(255, 255, 255, 42));
+    p.setPen(QPen(QColor(255, 255, 255, 220), penW));
+    p.drawRoundedRect(hRect.adjusted(penW * 0.5, penW * 0.5, -penW * 0.5, -penW * 0.5), 6.0, 6.0);
+    p.end();
+    return {std::move(comp), merged, base.serial ^ (m_menuHighlightSerial << 16)};
 }

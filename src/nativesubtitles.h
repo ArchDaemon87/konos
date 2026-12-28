@@ -65,6 +65,10 @@ public:
     void initBitmapMode(QSize canvasSize);
     void pushBitmapCue(qint64 startMs, qint64 endMs, QList<BitmapRect> rects, QSize canvasSize);
 
+    // Interactive DVD menu button highlight rectangle (normalized [0..1] in video frame).
+    void setMenuHighlight(const QRectF &normRect, bool visible);
+    bool hasMenuHighlight() const;
+
     // Render the active subtitle overlay for the given media timestamp (ms) and
     // target pixel size (physical display pixels of the video rect).
     Overlay render(qint64 timeMs, QSize targetPx);
@@ -105,4 +109,9 @@ private:
     QImage m_cachedBitmapImage;
     QRectF m_cachedBitmapRect;
     quint64 m_bitmapSerial = 0;
+
+    // Interactive DVD menu highlight box
+    QRectF m_menuHighlightRect;
+    bool m_menuHighlightVisible = false;
+    quint64 m_menuHighlightSerial = 0;
 };

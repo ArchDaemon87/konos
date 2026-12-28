@@ -1,6 +1,7 @@
 #pragma once
 
 #include "effects.h"
+#include "nativedisc.h"
 #include "nativevideo.h"
 #include "pipewireout.h"
 #include "subtitleparse.h"
@@ -132,7 +133,11 @@ public:
     void setSubtitleMargin(int px);
     // Native subtitle rendering (plain text, styled libass, and bitmap PGS/VobSub)
     // keeps VA-API hardware decoding active.
-    bool hasSubtitleOverlay() const { return m_useNativeVideo && m_nativeOverlaySubTrack >= 0; }
+    bool hasSubtitleOverlay() const
+    {
+        return (m_useNativeVideo && m_nativeOverlaySubTrack >= 0) ||
+               (m_useNativeDisc && m_nativeDisc && m_nativeDisc->hasSubtitleOverlay());
+    }
     bool isNativeSubtitleActive() const
     {
         return (m_nativeSubTrack >= 0 && !m_nativeSubKey.isEmpty()) || hasSubtitleOverlay();
@@ -150,6 +155,8 @@ public:
     bool isUsingNativeAudio() const { return m_useNativeAudio; }
     // True while Konos's native FFmpeg + VA-API + PipeWire video engine is driving playback.
     bool isUsingNativeVideo() const { return m_useNativeVideo; }
+    // True while Konos's native optical disc engine (Audio CD / DVD / Blu-ray) is driving playback.
+    bool isUsingNativeDisc() const { return m_useNativeDisc; }
     bool isHwDecoding() const;
     // Direct in-process mono PCM tap for the 60 FPS visualizer when native audio/video is active.
     void setPcmTap(PipeWireOut::PcmTap tap);
@@ -273,6 +280,7 @@ private:
     bool isAudioOnlyMedia(const QString &location) const;
     bool canUseNativeAudio(const QString &location) const;
     bool canUseNativeVideo(const QString &location) const;
+    bool canUseNativeDisc(const QString &location) const;
     void publishFrame(const NativeVideoPlayer::FrameData &fd);
     void clearVideoFrame();
     void discoverNativeExternalSubs(const QString &location);
@@ -294,6 +302,8 @@ private:
     bool m_useNativeAudio = false;
     NativeVideoPlayer *m_nativeVideo = nullptr;
     bool m_useNativeVideo = false;
+    NativeDiscPlayer *m_nativeDisc = nullptr;
+    bool m_useNativeDisc = false;
     QStringList m_nativeExternalSubs;
     QString m_error;
 

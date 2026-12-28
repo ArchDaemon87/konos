@@ -33,6 +33,7 @@
 #include "musicindex.h"
 #include "nativeaudio.h"
 #include "nativeaudiodsp.h"
+#include "nativedisc.h"
 #include "nativesubtitles.h"
 #include "netfeeds.h"
 #include "opensubtitles.h"
@@ -287,6 +288,8 @@ private slots:
     void nativeAudioDspBuildsAndProcessesFullFilterChain();
     void nativePlayerKeepsNativeEngineWithAudioEffectsAndRecording();
     void nativeVideoRoutesNetworkAndAdaptiveStreams();
+    void nativeDiscCapabilitiesRoutingAndUrlParsing();
+    void nativeDiscDvdClutAndMenuHighlightOverlay();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -2527,10 +2530,84 @@ void KonosTests::nativeVideoRoutesNetworkAndAdaptiveStreams()
     player.open(QStringLiteral("https://cdn.example.invalid/track.flac"), 0, true);
     QVERIFY(player.isUsingNativeAudio());
 
-    // Optical discs stay on libVLC until Phase 5.
+    // Optical discs now route to Phase 5 NativeDiscPlayer (libcdio / libdvdnav / libbluray).
     player.open(QStringLiteral("dvd:///dev/sr0"), 0, true);
     QVERIFY(!player.isUsingNativeVideo());
     QVERIFY(!player.isUsingNativeAudio());
+    QCOMPARE(player.isUsingNativeDisc(), NativeDiscPlayer::hasDvdNav());
+}
+
+void KonosTests::nativeDiscCapabilitiesRoutingAndUrlParsing()
+{
+    QVERIFY(NativeDiscPlayer::hasCdio());
+    QVERIFY(NativeDiscPlayer::hasDvdNav());
+    QVERIFY(NativeDiscPlayer::hasBluray());
+
+    const auto cd = NativeDiscPlayer::parseLocation(QStringLiteral("cdda:///dev/sr0#5"));
+    QCOMPARE(cd.kind, NativeDiscPlayer::Kind::AudioCd);
+    QCOMPARE(cd.path, QStringLiteral("/dev/sr0"));
+    QCOMPARE(cd.cdTrack, 5);
+
+    const auto dvd = NativeDiscPlayer::parseLocation(QStringLiteral("dvd:///dev/sr0"));
+    QCOMPARE(dvd.kind, NativeDiscPlayer::Kind::Dvd);
+    QCOMPARE(dvd.path, QStringLiteral("/dev/sr0"));
+
+    const auto bd = NativeDiscPlayer::parseLocation(QStringLiteral("bluray:///run/media/My%20Disc%20%231"));
+    QCOMPARE(bd.kind, NativeDiscPlayer::Kind::BluRay);
+    QCOMPARE(bd.path, QStringLiteral("/run/media/My Disc #1"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+
+    Player player;
+    QVERIFY(player.isValid());
+
+    player.open(QStringLiteral("cdda:///dev/sr0#2"), 0, true);
+    QVERIFY(player.isUsingNativeDisc());
+    player.open(QStringLiteral("dvd:///dev/sr0"), 0, true);
+    QVERIFY(player.isUsingNativeDisc());
+    player.open(QStringLiteral("bluray:///run/media/TestDisc"), 0, true);
+    QVERIFY(player.isUsingNativeDisc());
+}
+
+void KonosTests::nativeDiscDvdClutAndMenuHighlightOverlay()
+{
+    // BT.601 limited-range YCrCb -> ARGB conversion.
+    const uint32_t white = NativeDiscPlayer::dvdClutToArgb(0x00EB8080u, 0xFF);
+    QVERIFY(qRed(white) >= 250 && qGreen(white) >= 250 && qBlue(white) >= 250 && qAlpha(white) == 255);
+
+    const uint32_t black = NativeDiscPlayer::dvdClutToArgb(0x00108080u, 0xFF);
+    QVERIFY(qRed(black) <= 5 && qGreen(black) <= 5 && qBlue(black) <= 5 && qAlpha(black) == 255);
+
+    const uint32_t red = NativeDiscPlayer::dvdClutToArgb(0x0051F05Au, 0xFF);
+    QVERIFY(qRed(red) >= 220 && qGreen(red) <= 20 && qBlue(red) <= 20);
+
+    // Interactive DVD menu highlight renders both standalone and merged with a VobSub bitmap.
+    NativeSubtitleRenderer renderer;
+    QVERIFY(!renderer.hasMenuHighlight());
+    renderer.setMenuHighlight(QRectF(0.25, 0.50, 0.30, 0.10), true);
+    QVERIFY(renderer.hasMenuHighlight());
+
+    const auto hiOnly = renderer.render(0, QSize(720, 480));
+    QVERIFY(!hiOnly.image.isNull());
+    QVERIFY(hiOnly.image.width() >= 200 && hiOnly.image.height() >= 40);
+    QCOMPARE(hiOnly.normRect, QRectF(0.25, 0.50, 0.30, 0.10));
+
+    renderer.initBitmapMode(QSize(720, 480));
+    QImage spu(100, 30, QImage::Format_ARGB32_Premultiplied);
+    spu.fill(qRgba(255, 255, 255, 255));
+    renderer.pushBitmapCue(0, 5000, {{spu, 100, 100}}, QSize(720, 480));
+
+    const auto merged = renderer.render(1000, QSize(720, 480));
+    QVERIFY(!merged.image.isNull());
+    QVERIFY(merged.normRect.contains(QRectF(0.25, 0.50, 0.30, 0.10)));
+
+    renderer.setMenuHighlight({}, false);
+    QVERIFY(!renderer.hasMenuHighlight());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

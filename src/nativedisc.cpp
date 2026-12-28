@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -190,7 +191,33 @@ struct DiscDeintGraph {
     ~DiscDeintGraph() { reset(); }
 };
 
-QImage bitmapRectToImage(const AVSubtitleRect *r, const std::array<uint32_t, 16> *clutOverride)
+inline uint32_t premultiplyArgb(uint32_t a, uint32_t rgb)
+{
+    if (a == 0)
+        return 0;
+    if (a >= 255u)
+        return 0xFF000000u | (rgb & 0x00FFFFFFu);
+    const uint32_t pr = (((rgb >> 16) & 0xFFu) * a + 127u) / 255u;
+    const uint32_t pg = (((rgb >> 8) & 0xFFu) * a + 127u) / 255u;
+    const uint32_t pb = ((rgb & 0xFFu) * a + 127u) / 255u;
+    return (a << 24) | (pr << 16) | (pg << 8) | pb;
+}
+
+QByteArray formatDvdSubPalette(const std::array<uint32_t, 16> &clut)
+{
+    QByteArray out;
+    out.reserve(16 * 7);
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0)
+            out.append(',');
+        char hex[8];
+        std::snprintf(hex, sizeof(hex), "%06x", clut[i] & 0x00FFFFFFu);
+        out.append(hex, 6);
+    }
+    return out;
+}
+
+QImage bitmapRectToImage(const AVSubtitleRect *r)
 {
     if (!r || r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0] || !r->data[1])
         return {};
@@ -200,23 +227,8 @@ QImage bitmapRectToImage(const AVSubtitleRect *r, const std::array<uint32_t, 16>
         const uint8_t *src = r->data[0] + size_t(y) * size_t(r->linesize[0]);
         auto *dst = reinterpret_cast<uint32_t *>(img.scanLine(y));
         for (int x = 0; x < r->w; ++x) {
-            const uint8_t idx = src[x];
-            uint32_t c = pal[idx];
-            if (clutOverride && idx < 16) {
-                const uint32_t a = (c >> 24) & 0xFFu;
-                c = (a << 24) | ((*clutOverride)[idx] & 0x00FFFFFFu);
-            }
-            const uint32_t a = (c >> 24) & 0xFFu;
-            if (a == 0) {
-                dst[x] = 0;
-            } else if (a == 255u) {
-                dst[x] = c;
-            } else {
-                const uint32_t pr = (((c >> 16) & 0xFFu) * a + 127u) / 255u;
-                const uint32_t pg = (((c >> 8) & 0xFFu) * a + 127u) / 255u;
-                const uint32_t pb = ((c & 0xFFu) * a + 127u) / 255u;
-                dst[x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-            }
+            const uint32_t c = pal[src[x]];
+            dst[x] = premultiplyArgb((c >> 24) & 0xFFu, c);
         }
     }
     return img;
@@ -264,9 +276,24 @@ public:
     // Interactive DVD nav synchronization (protected by dvdMutex).
     QMutex dvdMutex;
 #ifdef KONOS_HAS_DVDNAV
+    struct MenuSpuRect {
+        int x = 0, y = 0, w = 0, h = 0;
+        std::vector<uint8_t> pixels;         // 2-bit DVD SPU pixel codes (0..3)
+        std::array<uint32_t, 4> normalPal{}; // premultiplied ARGB outside active button
+    };
+    struct MenuSpu {
+        QSize canvas;
+        QList<MenuSpuRect> rects;
+        bool valid = false;
+    };
+
     dvdnav_t *dvdNav = nullptr;
     pci_t lastPci{};
     bool hasPci = false;
+    MenuSpu menuSpu;
+    std::array<uint32_t, 16> dvdClut{};
+    bool hasDvdClut = false;
+    uint32_t activeHighlightBtn = 0;
     std::atomic<bool> stillInterrupt{false};
 #endif
 
@@ -286,36 +313,111 @@ public:
     }
 
 #ifdef KONOS_HAS_DVDNAV
-    void updateDvdHighlightLocked(uint32_t btnNum)
+    // Composites the DVD's native menu SPU bitmap using the active button's real
+    // btn_colit color/alpha palette inside its bounding rect, falling back to a
+    // clean selection box only when the menu has no visible SPU highlight artwork.
+    void compositeMenuSpuLocked()
     {
-        if (!hasPci || lastPci.hli.hl_gi.btn_ns == 0) {
-            owner->m_subRenderer.setMenuHighlight({}, false);
-            return;
+        const btni_t *activeBtn = nullptr;
+        QRectF normRect;
+        if (hasPci && lastPci.hli.hl_gi.btn_ns > 0 && activeHighlightBtn > 0) {
+            const int idx = int(activeHighlightBtn) - 1;
+            if (idx >= 0 && idx < lastPci.hli.hl_gi.btn_ns && idx < 36) {
+                const btni_t &b = lastPci.hli.btnit[idx];
+                activeBtn = &b;
+                const double fw = std::max(320, decodedVideoW.load(std::memory_order_relaxed));
+                const double fh = std::max(240, decodedVideoH.load(std::memory_order_relaxed));
+                const double x0 = std::clamp(double(b.x_start) / fw, 0.0, 1.0);
+                const double y0 = std::clamp(double(b.y_start) / fh, 0.0, 1.0);
+                const double x1 = std::clamp(double(b.x_end) / fw, 0.0, 1.0);
+                const double y1 = std::clamp(double(b.y_end) / fh, 0.0, 1.0);
+                if (x1 > x0 && y1 > y0)
+                    normRect = QRectF(x0, y0, x1 - x0, y1 - y0);
+            }
         }
-        const int idx = int(btnNum) - 1;
-        if (idx < 0 || idx >= lastPci.hli.hl_gi.btn_ns || idx >= 36) {
-            owner->m_subRenderer.setMenuHighlight({}, false);
-            return;
-        }
-        const btni_t &b = lastPci.hli.btnit[idx];
-        const double fw = std::max(320, decodedVideoW.load(std::memory_order_relaxed));
-        const double fh = std::max(240, decodedVideoH.load(std::memory_order_relaxed));
-        const double x0 = std::clamp(double(b.x_start) / fw, 0.0, 1.0);
-        const double y0 = std::clamp(double(b.y_start) / fh, 0.0, 1.0);
-        const double x1 = std::clamp(double(b.x_end) / fw, 0.0, 1.0);
-        const double y1 = std::clamp(double(b.y_end) / fh, 0.0, 1.0);
-        if (x1 > x0 && y1 > y0) {
-            owner->m_subRenderer.setMenuHighlight(QRectF(x0, y0, x1 - x0, y1 - y0), true);
-            QMetaObject::invokeMethod(
-                owner,
-                [o = owner, g = gen] {
-                    if (o->m_sessionGen == g)
-                        emit o->subtitleOverlayUpdated();
-                },
-                Qt::QueuedConnection);
+
+        if (menuSpu.valid && !menuSpu.rects.isEmpty()) {
+            const bool useBtnPalette =
+                activeBtn && hasDvdClut && activeBtn->btn_coln >= 1 && activeBtn->btn_coln <= 3;
+            std::array<uint32_t, 4> selPal{};
+            int bx0 = 0, bx1 = -1, by0 = 0, by1 = -1;
+            if (useBtnPalette) {
+                const uint32_t coli = lastPci.hli.btn_colit.btn_coli[activeBtn->btn_coln - 1][0];
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t ci = (coli >> (16 + i * 4)) & 0xFu;
+                    const uint32_t a = ((coli >> (i * 4)) & 0xFu) * 17u;
+                    selPal[i] = premultiplyArgb(a, dvdClut[ci]);
+                }
+                bx0 = int(activeBtn->x_start);
+                bx1 = int(activeBtn->x_end);
+                by0 = int(activeBtn->y_start);
+                by1 = int(activeBtn->y_end);
+            }
+
+            QList<NativeSubtitleRenderer::BitmapRect> rendered;
+            int highlightedPixels = 0;
+            for (const MenuSpuRect &r : menuSpu.rects) {
+                if (r.w <= 0 || r.h <= 0 || int(r.pixels.size()) < r.w * r.h)
+                    continue;
+                QImage img(r.w, r.h, QImage::Format_ARGB32_Premultiplied);
+                bool hasVisible = false;
+                for (int ly = 0; ly < r.h; ++ly) {
+                    const int gy = r.y + ly;
+                    const bool inY = useBtnPalette && gy >= by0 && gy <= by1;
+                    const uint8_t *src = r.pixels.data() + size_t(ly) * size_t(r.w);
+                    auto *dst = reinterpret_cast<uint32_t *>(img.scanLine(ly));
+                    for (int lx = 0; lx < r.w; ++lx) {
+                        const uint8_t pIdx = src[lx] & 3u;
+                        const int gx = r.x + lx;
+                        uint32_t px;
+                        if (inY && gx >= bx0 && gx <= bx1) {
+                            px = selPal[pIdx];
+                            if ((px >> 24) > 0)
+                                ++highlightedPixels;
+                        } else {
+                            px = r.normalPal[pIdx];
+                        }
+                        if ((px >> 24) > 0)
+                            hasVisible = true;
+                        dst[lx] = px;
+                    }
+                }
+                if (hasVisible)
+                    rendered.append({std::move(img), r.x, r.y});
+            }
+
+            owner->m_subRenderer.initBitmapMode(menuSpu.canvas);
+            owner->m_subRenderer.clearDynamicCues();
+            if (!rendered.isEmpty())
+                owner->m_subRenderer.pushBitmapCue(0, qint64(1) << 50, std::move(rendered), menuSpu.canvas);
+
+            // Only show the fallback rectangle if the DVD menu SPU didn't draw visible
+            // themed artwork inside the selected button.
+            if (highlightedPixels > 0)
+                owner->m_subRenderer.setMenuHighlight({}, false);
+            else if (normRect.isValid())
+                owner->m_subRenderer.setMenuHighlight(normRect, true);
+            else
+                owner->m_subRenderer.setMenuHighlight({}, false);
+        } else if (normRect.isValid()) {
+            owner->m_subRenderer.setMenuHighlight(normRect, true);
         } else {
             owner->m_subRenderer.setMenuHighlight({}, false);
         }
+
+        QMetaObject::invokeMethod(
+            owner,
+            [o = owner, g = gen] {
+                if (o->m_sessionGen == g)
+                    emit o->subtitleOverlayUpdated();
+            },
+            Qt::QueuedConnection);
+    }
+
+    void updateDvdHighlightLocked(uint32_t btnNum)
+    {
+        activeHighlightBtn = btnNum;
+        compositeMenuSpuLocked();
     }
 #endif
 
@@ -827,7 +929,12 @@ protected:
             vCtx = avcodec_alloc_context3(dec);
             if (!vCtx || avcodec_parameters_to_context(vCtx, st->codecpar) < 0)
                 return false;
-            if (self->wantHwDecode && discCodecSupportsVaapi(dec) && QFileInfo::exists(QStringLiteral("/dev/dri/renderD128"))) {
+            // Skip VA-API for DVD MPEG-1/2: 480i/576i software decode uses <1% CPU and avoids
+            // Linux Mesa VA-API MPEG-2 custom intra-quantizer matrix checkerboard artifacts on
+            // still screens (e.g. FBI warning cards). Keep VA-API for Blu-ray H.264/HEVC/VC-1.
+            const bool isMpeg12 = (dec->id == AV_CODEC_ID_MPEG2VIDEO || dec->id == AV_CODEC_ID_MPEG1VIDEO);
+            if (self->wantHwDecode && !isMpeg12 && discCodecSupportsVaapi(dec) &&
+                QFileInfo::exists(QStringLiteral("/dev/dri/renderD128"))) {
                 if (av_hwdevice_ctx_create(&hwDev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0) == 0) {
                     vCtx->hw_device_ctx = av_buffer_ref(hwDev);
                     vCtx->get_format = &selectDiscVaapiFmt;
@@ -835,10 +942,8 @@ protected:
                 }
             }
             if (!usingVaapi) {
-                const bool lowLatencyMpeg =
-                    (dec->id == AV_CODEC_ID_MPEG2VIDEO || dec->id == AV_CODEC_ID_MPEG1VIDEO);
                 vCtx->thread_count = std::min(8, std::max(2, QThread::idealThreadCount()));
-                vCtx->thread_type = lowLatencyMpeg ? FF_THREAD_SLICE : (FF_THREAD_FRAME | FF_THREAD_SLICE);
+                vCtx->thread_type = isMpeg12 ? FF_THREAD_SLICE : (FF_THREAD_FRAME | FF_THREAD_SLICE);
             }
             if (avcodec_open2(vCtx, dec, nullptr) < 0) {
                 if (usingVaapi) {
@@ -920,7 +1025,18 @@ protected:
             if (!dec)
                 return false;
             sCtx = avcodec_alloc_context3(dec);
-            if (!sCtx || avcodec_parameters_to_context(sCtx, st->codecpar) < 0 || avcodec_open2(sCtx, dec, nullptr) < 0) {
+            if (!sCtx || avcodec_parameters_to_context(sCtx, st->codecpar) < 0) {
+                avcodec_free_context(&sCtx);
+                return false;
+            }
+            AVDictionary *sOpts = nullptr;
+            if (dec->id == AV_CODEC_ID_DVD_SUBTITLE && hasClut) {
+                const QByteArray pal = formatDvdSubPalette(clut);
+                av_dict_set(&sOpts, "palette", pal.constData(), 0);
+            }
+            const int openRc = avcodec_open2(sCtx, dec, &sOpts);
+            av_dict_free(&sOpts);
+            if (openRc < 0) {
                 avcodec_free_context(&sCtx);
                 return false;
             }
@@ -1230,23 +1346,50 @@ protected:
                     const qint64 baseMs = self->currentTimeMs.load(std::memory_order_relaxed);
                     const QSize canvas(sCtx->width > 0 ? sCtx->width : self->decodedVideoW.load(),
                                        sCtx->height > 0 ? sCtx->height : self->decodedVideoH.load());
+#ifdef KONOS_HAS_DVDNAV
+                    if (isMenu && sCtx->codec_id == AV_CODEC_ID_DVD_SUBTITLE) {
+                        MenuSpu spu;
+                        spu.canvas = canvas;
+                        for (unsigned i = 0; i < sub.num_rects; ++i) {
+                            const AVSubtitleRect *r = sub.rects[i];
+                            if (!r || r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0] || !r->data[1])
+                                continue;
+                            MenuSpuRect mr;
+                            mr.x = r->x;
+                            mr.y = r->y;
+                            mr.w = r->w;
+                            mr.h = r->h;
+                            mr.pixels.resize(size_t(r->w) * size_t(r->h));
+                            for (int y = 0; y < r->h; ++y) {
+                                std::memcpy(mr.pixels.data() + size_t(y) * size_t(r->w),
+                                            r->data[0] + size_t(y) * size_t(r->linesize[0]), size_t(r->w));
+                            }
+                            const auto *pal = reinterpret_cast<const uint32_t *>(r->data[1]);
+                            const int nCol = std::min(4, std::max(0, r->nb_colors));
+                            for (int c = 0; c < nCol; ++c)
+                                mr.normalPal[c] = premultiplyArgb((pal[c] >> 24) & 0xFFu, pal[c]);
+                            spu.rects.append(std::move(mr));
+                        }
+                        if (!spu.rects.isEmpty()) {
+                            spu.valid = true;
+                            QMutexLocker lock(&self->dvdMutex);
+                            self->menuSpu = std::move(spu);
+                            self->compositeMenuSpuLocked();
+                        }
+                        return;
+                    }
+#endif
                     QList<NativeSubtitleRenderer::BitmapRect> rects;
                     for (unsigned i = 0; i < sub.num_rects; ++i) {
-                        QImage img = bitmapRectToImage(sub.rects[i], hasClut ? &clut : nullptr);
+                        QImage img = bitmapRectToImage(sub.rects[i]);
                         if (!img.isNull())
                             rects.append({std::move(img), sub.rects[i]->x, sub.rects[i]->y});
                     }
-                    // DVD menu subpictures replace the prior menu SPU and stay visible until
-                    // replaced or the menu exits.
-                    if (isMenu)
-                        self->owner->m_subRenderer.clearDynamicCues();
-                    const qint64 startMs = isMenu ? 0 : (baseMs + qint64(sub.start_display_time));
-                    const qint64 endMs = isMenu
-                                             ? (qint64(1) << 50)
-                                             : ((sub.end_display_time > sub.start_display_time &&
-                                                 sub.end_display_time < 600000u)
-                                                    ? (baseMs + qint64(sub.end_display_time))
-                                                    : (startMs + 8000));
+                    const qint64 startMs = baseMs + qint64(sub.start_display_time);
+                    const qint64 endMs = (sub.end_display_time > sub.start_display_time &&
+                                          sub.end_display_time < 600000u)
+                                             ? (baseMs + qint64(sub.end_display_time))
+                                             : (startMs + 8000);
                     self->owner->m_subRenderer.pushBitmapCue(startMs, endMs, std::move(rects), canvas);
                     QMetaObject::invokeMethod(
                         self->owner,
@@ -1373,6 +1516,11 @@ protected:
         };
 
         auto clearDvdOverlay = [&](bool clearTrack) {
+            if (clearTrack) {
+                QMutexLocker lock(&dvdMutex);
+                menuSpu = {};
+                activeHighlightBtn = 0;
+            }
             owner->m_subRenderer.setMenuHighlight({}, false);
             if (clearTrack)
                 owner->m_subRenderer.clearTrack();
@@ -1459,21 +1607,30 @@ protected:
                     if (hl->display && rs->inMenu)
                         rs->self->updateDvdHighlightLocked(hl->buttonN);
                     else
-                        rs->self->owner->m_subRenderer.setMenuHighlight({}, false);
+                        rs->self->updateDvdHighlightLocked(0);
                     continue;
                 }
                 case DVDNAV_SPU_CLUT_CHANGE: {
                     const auto *raw = reinterpret_cast<const uint32_t *>(buf);
+                    std::array<uint32_t, 16> nextClut{};
                     for (int i = 0; i < 16; ++i)
-                        rs->pipe->clut[i] = NativeDiscPlayer::dvdClutToArgb(raw[i], 0xFF);
+                        nextClut[i] = NativeDiscPlayer::dvdClutToArgb(raw[i], 0xFF);
+                    rs->pipe->clut = nextClut;
                     rs->pipe->hasClut = true;
+                    {
+                        QMutexLocker lock(&rs->self->dvdMutex);
+                        rs->self->dvdClut = nextClut;
+                        rs->self->hasDvdClut = true;
+                        if (rs->self->menuSpu.valid)
+                            rs->self->compositeMenuSpuLocked();
+                    }
                     continue;
                 }
                 case DVDNAV_VTS_CHANGE: {
                     const bool wasInMenu = rs->inMenu;
                     rs->onVtsOrCellChange(&rs->inMenu);
                     if (wasInMenu || !rs->inMenu)
-                        rs->clearOverlay(!rs->inMenu);
+                        rs->clearOverlay(true);
                     if (rs->deliveredAnyBlock) {
                         // Return EOF so runDvd() drains the outgoing cell and cleanly reopens
                         // FFmpeg's MPEG-PS demuxer for the new VTS (aspect/audio/SPU streams).
@@ -1485,14 +1642,14 @@ protected:
                 case DVDNAV_CELL_CHANGE: {
                     const bool wasInMenu = rs->inMenu;
                     rs->onVtsOrCellChange(&rs->inMenu);
+                    // Only clear when actually exiting menu domain; intra-menu cell loops
+                    // (e.g. animated DVD menus) keep the active menu SPU highlight alive.
                     if (wasInMenu && !rs->inMenu) {
                         rs->clearOverlay(true);
                         if (rs->deliveredAnyBlock) {
                             rs->vtsChanged = true;
                             return AVERROR_EOF;
                         }
-                    } else if (wasInMenu) {
-                        rs->clearOverlay(false);
                     }
                     continue;
                 }

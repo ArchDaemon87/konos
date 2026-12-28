@@ -835,8 +835,10 @@ protected:
                 }
             }
             if (!usingVaapi) {
+                const bool lowLatencyMpeg =
+                    (dec->id == AV_CODEC_ID_MPEG2VIDEO || dec->id == AV_CODEC_ID_MPEG1VIDEO);
                 vCtx->thread_count = std::min(8, std::max(2, QThread::idealThreadCount()));
-                vCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                vCtx->thread_type = lowLatencyMpeg ? FF_THREAD_SLICE : (FF_THREAD_FRAME | FF_THREAD_SLICE);
             }
             if (avcodec_open2(vCtx, dec, nullptr) < 0) {
                 if (usingVaapi) {
@@ -846,8 +848,10 @@ protected:
                     vCtx = avcodec_alloc_context3(dec);
                     if (!vCtx || avcodec_parameters_to_context(vCtx, st->codecpar) < 0)
                         return false;
+                    const bool lowLatencyMpeg =
+                        (dec->id == AV_CODEC_ID_MPEG2VIDEO || dec->id == AV_CODEC_ID_MPEG1VIDEO);
                     vCtx->thread_count = std::min(8, std::max(2, QThread::idealThreadCount()));
-                    vCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                    vCtx->thread_type = lowLatencyMpeg ? FF_THREAD_SLICE : (FF_THREAD_FRAME | FF_THREAD_SLICE);
                     if (avcodec_open2(vCtx, dec, nullptr) < 0)
                         return false;
                 } else {
@@ -1077,7 +1081,75 @@ protected:
                 cb(fd);
         }
 
-        void decodePacket(AVPacket *pkt)
+        void presentDecodedFrame(AVFrame *decoded, const AVStream *st)
+        {
+            AVFrame *cpu = decoded;
+            if (decoded->format == AV_PIX_FMT_VAAPI) {
+                av_frame_unref(swFrame);
+                if (av_hwframe_transfer_data(swFrame, decoded, 0) == 0) {
+                    av_frame_copy_props(swFrame, decoded);
+                    cpu = swFrame;
+                } else {
+                    return;
+                }
+            }
+            QString dMode;
+            {
+                QMutexLocker lock(&self->filterMutex);
+                dMode = self->deinterlaceMode;
+            }
+            const bool wantDeint =
+                !dMode.isEmpty() && dMode != QLatin1String("off") &&
+                (dMode != QLatin1String("auto") || (cpu->flags & AV_FRAME_FLAG_INTERLACED) != 0 ||
+                 deint.graph != nullptr);
+            if (!wantDeint) {
+                if (deint.graph)
+                    deint.reset();
+                emitCpuFrame(cpu, st);
+            } else {
+                if (!deint.graph || deint.width != cpu->width || deint.height != cpu->height ||
+                    deint.pixFmt != AVPixelFormat(cpu->format) || deint.mode != dMode) {
+                    if (!deint.init(cpu->width, cpu->height, AVPixelFormat(cpu->format), st->time_base,
+                                    st->sample_aspect_ratio, dMode)) {
+                        emitCpuFrame(cpu, st);
+                        return;
+                    }
+                }
+                if (av_buffersrc_add_frame_flags(deint.src, cpu, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
+                    while (!self->abort.load(std::memory_order_acquire) &&
+                           av_buffersink_get_frame(deint.sink, deintFrame) >= 0) {
+                        emitCpuFrame(deintFrame, st);
+                        av_frame_unref(deintFrame);
+                    }
+                } else {
+                    emitCpuFrame(cpu, st);
+                }
+            }
+        }
+
+        // Drains any buffered I/P frames out of the video decoder (critical for 1-frame DVD still menus).
+        void drainVideo()
+        {
+            if (!vCtx || !fmt || activeVideo < 0 || unsigned(activeVideo) >= fmt->nb_streams)
+                return;
+            AVStream *st = fmt->streams[activeVideo];
+            avcodec_send_packet(vCtx, nullptr);
+            while (!self->abort.load(std::memory_order_acquire) && avcodec_receive_frame(vCtx, vFrame) == 0) {
+                presentDecodedFrame(vFrame, st);
+                av_frame_unref(vFrame);
+            }
+            if (deint.graph && av_buffersrc_add_frame(deint.src, nullptr) >= 0) {
+                while (!self->abort.load(std::memory_order_acquire) &&
+                       av_buffersink_get_frame(deint.sink, deintFrame) >= 0) {
+                    emitCpuFrame(deintFrame, st);
+                    av_frame_unref(deintFrame);
+                }
+            }
+            avcodec_flush_buffers(vCtx);
+            deint.reset();
+        }
+
+        void decodePacket(AVPacket *pkt, bool autoOpenMenuSub = false)
         {
             if (!fmt || !pkt)
                 return;
@@ -1093,55 +1165,17 @@ protected:
                 if (openAudio(pkt->stream_index))
                     publishStreams();
             }
+            if (autoOpenMenuSub && activeSub < 0 && unsigned(pkt->stream_index) < fmt->nb_streams &&
+                fmt->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                if (openSubtitle(pkt->stream_index))
+                    publishStreams();
+            }
 
             if (pkt->stream_index == activeVideo && vCtx) {
                 if (avcodec_send_packet(vCtx, pkt) == 0) {
                     AVStream *st = fmt->streams[activeVideo];
                     while (!self->abort.load(std::memory_order_acquire) && avcodec_receive_frame(vCtx, vFrame) == 0) {
-                        AVFrame *cpu = vFrame;
-                        if (vFrame->format == AV_PIX_FMT_VAAPI) {
-                            av_frame_unref(swFrame);
-                            if (av_hwframe_transfer_data(swFrame, vFrame, 0) == 0) {
-                                av_frame_copy_props(swFrame, vFrame);
-                                cpu = swFrame;
-                            } else {
-                                av_frame_unref(vFrame);
-                                continue;
-                            }
-                        }
-                        QString dMode;
-                        {
-                            QMutexLocker lock(&self->filterMutex);
-                            dMode = self->deinterlaceMode;
-                        }
-                        const bool wantDeint =
-                            !dMode.isEmpty() && dMode != QLatin1String("off") &&
-                            (dMode != QLatin1String("auto") || (cpu->flags & AV_FRAME_FLAG_INTERLACED) != 0 ||
-                             deint.graph != nullptr);
-                        if (!wantDeint) {
-                            if (deint.graph)
-                                deint.reset();
-                            emitCpuFrame(cpu, st);
-                        } else {
-                            if (!deint.graph || deint.width != cpu->width || deint.height != cpu->height ||
-                                deint.pixFmt != AVPixelFormat(cpu->format) || deint.mode != dMode) {
-                                if (!deint.init(cpu->width, cpu->height, AVPixelFormat(cpu->format), st->time_base,
-                                                st->sample_aspect_ratio, dMode)) {
-                                    emitCpuFrame(cpu, st);
-                                    av_frame_unref(vFrame);
-                                    continue;
-                                }
-                            }
-                            if (av_buffersrc_add_frame_flags(deint.src, cpu, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
-                                while (!self->abort.load(std::memory_order_acquire) &&
-                                       av_buffersink_get_frame(deint.sink, deintFrame) >= 0) {
-                                    emitCpuFrame(deintFrame, st);
-                                    av_frame_unref(deintFrame);
-                                }
-                            } else {
-                                emitCpuFrame(cpu, st);
-                            }
-                        }
+                        presentDecodedFrame(vFrame, st);
                         av_frame_unref(vFrame);
                     }
                 }
@@ -1188,17 +1222,12 @@ protected:
                     }
                 }
             } else if (pkt->stream_index == activeSub && sCtx) {
-                AVStream *st = fmt->streams[activeSub];
                 AVSubtitle sub{};
                 int gotSub = 0;
                 if (avcodec_decode_subtitle2(sCtx, &sub, &gotSub, pkt) >= 0 && gotSub) {
                     auto freeSub = qScopeGuard([&] { avsubtitle_free(&sub); });
-                    qint64 baseMs = self->currentTimeMs.load(std::memory_order_relaxed);
-                    if (sub.pts != AV_NOPTS_VALUE)
-                        baseMs = std::max<qint64>(0, sub.pts / 1000);
-                    else if (pkt->pts != AV_NOPTS_VALUE && st->time_base.den > 0)
-                        baseMs = std::max<qint64>(0, av_rescale_q(pkt->pts, st->time_base, AVRational{1, 1000}));
-
+                    const bool isMenu = self->owner->inMenu();
+                    const qint64 baseMs = self->currentTimeMs.load(std::memory_order_relaxed);
                     const QSize canvas(sCtx->width > 0 ? sCtx->width : self->decodedVideoW.load(),
                                        sCtx->height > 0 ? sCtx->height : self->decodedVideoH.load());
                     QList<NativeSubtitleRenderer::BitmapRect> rects;
@@ -1207,10 +1236,14 @@ protected:
                         if (!img.isNull())
                             rects.append({std::move(img), sub.rects[i]->x, sub.rects[i]->y});
                     }
-                    const qint64 startMs = baseMs + qint64(sub.start_display_time);
-                    const qint64 endMs = (sub.end_display_time > sub.start_display_time && sub.end_display_time < 600000u)
-                                             ? (baseMs + qint64(sub.end_display_time))
-                                             : (startMs + 8000);
+                    // DVD menu subpictures stay visible until replaced or menu exits.
+                    const qint64 startMs = isMenu ? 0 : (baseMs + qint64(sub.start_display_time));
+                    const qint64 endMs = isMenu
+                                             ? (qint64(1) << 50)
+                                             : ((sub.end_display_time > sub.start_display_time &&
+                                                 sub.end_display_time < 600000u)
+                                                    ? (baseMs + qint64(sub.end_display_time))
+                                                    : (startMs + 8000));
                     self->owner->m_subRenderer.pushBitmapCue(startMs, endMs, std::move(rects), canvas);
                     QMetaObject::invokeMethod(
                         self->owner,
@@ -1257,22 +1290,7 @@ protected:
             out.setPcmTap(owner->m_pcmTap);
         }
 
-        DiscAvPipeline pipe(this);
-        AVFormatContext *fmt = nullptr;
-        AVIOContext *avio = nullptr;
-        AVPacket *pkt = av_packet_alloc();
-
-        auto cleanup = qScopeGuard([&] {
-            pipe.closeDecoders();
-            av_packet_free(&pkt);
-            if (fmt) {
-                fmt->pb = nullptr;
-                avformat_close_input(&fmt);
-            }
-            if (avio) {
-                av_freep(&avio->buffer);
-                avio_context_free(&avio);
-            }
+        auto cleanupNav = qScopeGuard([&] {
             {
                 QMutexLocker lock(&dvdMutex);
                 dvdNav = nullptr;
@@ -1283,7 +1301,7 @@ protected:
             out.close();
         });
 
-        auto refreshDvdTitlesAndChapters = [&] {
+        auto refreshDvdTitlesAndChapters = [&](bool *outInMenu = nullptr) {
             QList<TitleInfo> tList;
             int32_t nTitles = 0;
             if (dvdnav_get_number_of_titles(nav, &nTitles) == DVDNAV_STATUS_OK && nTitles > 0) {
@@ -1306,6 +1324,8 @@ protected:
             int32_t curTitle = 0, curPart = 0;
             dvdnav_current_title_info(nav, &curTitle, &curPart);
             const bool menu = !dvdnav_is_domain_vts(nav);
+            if (outInMenu)
+                *outInMenu = menu;
 
             QList<NativeVideoPlayer::ChapterInfo> cList;
             qint64 titleDurMs = 0;
@@ -1353,16 +1373,23 @@ protected:
             Session *self = nullptr;
             dvdnav_t *nav = nullptr;
             DiscAvPipeline *pipe = nullptr;
-            std::function<void()> onVtsOrCellChange;
+            std::function<void(bool *)> onVtsOrCellChange;
+            bool inMenu = false;
+            bool deliveredAnyBlock = false;
+            bool stillPending = false;
+            int stillLength = 0;
+            bool waitPending = false;
+            bool vtsChanged = false;
             bool hopFlush = false;
             bool eof = false;
         };
-        DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, false, false};
 
         auto readBlock = [](void *opaque, uint8_t *buf, int bufSize) -> int {
             auto *rs = static_cast<DvdReaderState *>(opaque);
             if (bufSize < DVD_VIDEO_LB_LEN)
                 return AVERROR(EINVAL);
+            if (rs->stillPending || rs->waitPending || rs->vtsChanged || rs->eof)
+                return AVERROR_EOF;
 
             while (!rs->self->abort.load(std::memory_order_acquire)) {
                 int event = 0, len = 0;
@@ -1376,17 +1403,19 @@ protected:
 
                 switch (event) {
                 case DVDNAV_BLOCK_OK:
+                    rs->deliveredAnyBlock = true;
                     return len > 0 ? len : DVD_VIDEO_LB_LEN;
                 case DVDNAV_NOP:
                     continue;
                 case DVDNAV_NAV_PACKET: {
                     QMutexLocker lock(&rs->self->dvdMutex);
+                    rs->inMenu = !dvdnav_is_domain_vts(rs->nav);
                     if (const pci_t *pci = dvdnav_get_current_nav_pci(rs->nav)) {
                         rs->self->lastPci = *pci;
                         rs->self->hasPci = true;
                         uint32_t btn = 0;
                         if (dvdnav_get_current_highlight(rs->nav, reinterpret_cast<int32_t *>(&btn)) == DVDNAV_STATUS_OK &&
-                            btn > 0 && !dvdnav_is_domain_vts(rs->nav)) {
+                            btn > 0 && rs->inMenu) {
                             rs->self->updateDvdHighlightLocked(btn);
                         }
                     }
@@ -1408,35 +1437,37 @@ protected:
                     rs->pipe->hasClut = true;
                     continue;
                 }
-                case DVDNAV_VTS_CHANGE:
+                case DVDNAV_VTS_CHANGE: {
+                    rs->onVtsOrCellChange(&rs->inMenu);
+                    if (rs->deliveredAnyBlock) {
+                        // Return EOF so runDvd() drains the outgoing cell and cleanly reopens
+                        // FFmpeg's MPEG-PS demuxer for the new VTS (aspect/audio/SPU streams).
+                        rs->vtsChanged = true;
+                        return AVERROR_EOF;
+                    }
+                    continue;
+                }
                 case DVDNAV_CELL_CHANGE:
-                    rs->onVtsOrCellChange();
+                    rs->onVtsOrCellChange(&rs->inMenu);
                     continue;
                 case DVDNAV_HOP_CHANNEL:
                     rs->hopFlush = true;
+                    if (rs->deliveredAnyBlock) {
+                        rs->vtsChanged = true;
+                        return AVERROR_EOF;
+                    }
                     continue;
-                case DVDNAV_WAIT: {
-                    QMutexLocker lock(&rs->self->dvdMutex);
-                    dvdnav_wait_skip(rs->nav);
-                    continue;
-                }
+                case DVDNAV_WAIT:
+                    // Never skip before flushing decoded video frames to the screen.
+                    rs->waitPending = true;
+                    return AVERROR_EOF;
                 case DVDNAV_STILL_FRAME: {
+                    // Never sleep inside readBlock(): return EOF first so av_read_frame()
+                    // and drainVideo() render the still/menu I-frame BEFORE waiting!
                     const auto *still = reinterpret_cast<const dvdnav_still_event_t *>(buf);
-                    rs->self->stillInterrupt.store(false, std::memory_order_release);
-                    QElapsedTimer stillTimer;
-                    stillTimer.start();
-                    while (!rs->self->abort.load(std::memory_order_acquire) &&
-                           !rs->self->stillInterrupt.load(std::memory_order_acquire)) {
-                        if (still->length != 0xFF && stillTimer.elapsed() >= qint64(still->length) * 1000)
-                            break;
-                        QMutexLocker lock(&rs->self->wakeMutex);
-                        rs->self->wakeCond.wait(&rs->self->wakeMutex, 30);
-                    }
-                    if (!rs->self->abort.load(std::memory_order_acquire)) {
-                        QMutexLocker lock(&rs->self->dvdMutex);
-                        dvdnav_still_skip(rs->nav);
-                    }
-                    continue;
+                    rs->stillPending = true;
+                    rs->stillLength = still->length;
+                    return AVERROR_EOF;
                 }
                 case DVDNAV_STOP:
                     rs->eof = true;
@@ -1448,113 +1479,58 @@ protected:
             return AVERROR_EOF;
         };
 
-        unsigned char *ioBuf = static_cast<unsigned char *>(av_malloc(32768));
-        avio = avio_alloc_context(ioBuf, 32768, 0, &rState, readBlock, nullptr, nullptr);
-        if (!avio) {
-            av_free(ioBuf);
-            postError(QObject::tr("Could not open “%1”.").arg(parsed.path));
-            return;
-        }
-
-        fmt = avformat_alloc_context();
-        fmt->pb = avio;
-        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-        const AVInputFormat *mpegPs = av_find_input_format("mpeg");
-        if (avformat_open_input(&fmt, nullptr, mpegPs, nullptr) < 0) {
-            postError(QObject::tr("Could not open “%1”.").arg(parsed.path));
-            return;
-        }
-        avformat_find_stream_info(fmt, nullptr);
-        pipe.fmt = fmt;
-
-        const int bestV = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-        const int bestA = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestV, nullptr, 0);
-        if (bestV >= 0)
-            pipe.openVideo(bestV);
-        if (bestA >= 0)
-            pipe.openAudio(bestA);
-        pipe.publishStreams();
-        refreshDvdTitlesAndChapters();
-
-        if (startPaused) {
-            paused.store(true, std::memory_order_release);
-            out.setPaused(true);
-            postState(NativeDiscPlayer::Paused);
-        } else {
-            postState(NativeDiscPlayer::Playing);
-        }
-
+        bool announcedStart = false;
+        std::array<uint32_t, 16> savedClut{};
+        bool savedHasClut = false;
         QElapsedTimer timeClock;
         timeClock.start();
         qint64 lastEmitMs = -1;
 
+        // Outer loop re-creates the MPEG-PS demuxer cleanly across VTS / menu transitions.
         while (!abort.load(std::memory_order_acquire)) {
-            if (const int t = reqTitle.exchange(-1, std::memory_order_acq_rel); t >= 0) {
-                {
-                    QMutexLocker lock(&dvdMutex);
-                    dvdnav_title_play(nav, t + 1);
-                    stillInterrupt.store(true, std::memory_order_release);
+            DiscAvPipeline pipe(this);
+            pipe.clut = savedClut;
+            pipe.hasClut = savedHasClut;
+            AVFormatContext *fmt = nullptr;
+            AVIOContext *avio = nullptr;
+            AVPacket *pkt = av_packet_alloc();
+
+            auto cleanupVts = qScopeGuard([&] {
+                savedClut = pipe.clut;
+                savedHasClut = pipe.hasClut;
+                pipe.closeDecoders();
+                av_packet_free(&pkt);
+                if (fmt) {
+                    fmt->pb = nullptr;
+                    avformat_close_input(&fmt);
                 }
-                pipe.flushAll();
-                refreshDvdTitlesAndChapters();
-            }
-            if (const int c = reqChapter.exchange(-1, std::memory_order_acq_rel); c >= 0) {
-                {
-                    QMutexLocker lock(&dvdMutex);
-                    int32_t curT = 1, curP = 1;
-                    dvdnav_current_title_info(nav, &curT, &curP);
-                    if (curT > 0)
-                        dvdnav_part_play(nav, curT, c + 1);
-                    stillInterrupt.store(true, std::memory_order_release);
+                if (avio) {
+                    av_freep(&avio->buffer);
+                    avio_context_free(&avio);
                 }
-                pipe.flushAll();
-                refreshDvdTitlesAndChapters();
-            }
-            if (const qint64 sk = seekTargetMs.exchange(-1, std::memory_order_acq_rel); sk >= 0) {
-                {
-                    QMutexLocker lock(&dvdMutex);
-                    dvdnav_time_search(nav, uint64_t(sk) * 90ULL);
-                }
-                pipe.flushAll();
-                currentTimeMs.store(sk, std::memory_order_release);
-                QMetaObject::invokeMethod(
-                    owner,
-                    [o = owner, g = gen, sk] {
-                        if (o->m_sessionGen != g)
-                            return;
-                        o->m_lastTime.store(sk, std::memory_order_release);
-                        emit o->seeked(sk);
-                        emit o->timeChanged(sk);
-                    },
-                    Qt::QueuedConnection);
-            }
-            if (const int reqA = switchAudio.exchange(-2, std::memory_order_acq_rel); reqA != -2) {
-                pipe.openAudio(reqA);
-                pipe.publishStreams();
-            }
-            if (const int reqV = switchVideo.exchange(-2, std::memory_order_acq_rel); reqV != -2) {
-                pipe.openVideo(reqV);
-                pipe.publishStreams();
-            }
-            if (const int reqS = switchSub.exchange(-2, std::memory_order_acq_rel); reqS != -2) {
-                pipe.openSubtitle(reqS);
-                pipe.publishStreams();
+            });
+
+            DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, false, false, false, 0, false, false,
+                                  false, false};
+
+            // Small 4 KB (2 DVD sectors) IO buffer keeps menu/still transitions instant.
+            constexpr int kDvdIoBuf = 4096;
+            unsigned char *ioBuf = static_cast<unsigned char *>(av_malloc(kDvdIoBuf));
+            avio = avio_alloc_context(ioBuf, kDvdIoBuf, 0, &rState, readBlock, nullptr, nullptr);
+            if (!avio) {
+                av_free(ioBuf);
+                postError(QObject::tr("Could not open “%1”.").arg(parsed.path));
+                return;
             }
 
-            if (paused.load(std::memory_order_acquire)) {
-                QMutexLocker lock(&wakeMutex);
-                wakeCond.wait(&wakeMutex, 30);
-                continue;
-            }
-
-            if (rState.hopFlush) {
-                rState.hopFlush = false;
-                pipe.flushAll();
-            }
-
-            const int rr = av_read_frame(fmt, pkt);
-            if (rr < 0) {
-                if (rState.eof || rr == AVERROR_EOF) {
+            fmt = avformat_alloc_context();
+            fmt->pb = avio;
+            fmt->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOBUFFER;
+            fmt->probesize = 65536;
+            fmt->max_analyze_duration = 300000;
+            const AVInputFormat *mpegPs = av_find_input_format("mpeg");
+            if (avformat_open_input(&fmt, nullptr, mpegPs, nullptr) < 0) {
+                if (rState.eof) {
                     QMetaObject::invokeMethod(
                         owner,
                         [o = owner, g = gen] {
@@ -1566,33 +1542,207 @@ protected:
                         Qt::QueuedConnection);
                     return;
                 }
-                continue;
-            }
-            pipe.decodePacket(pkt);
-            av_packet_unref(pkt);
-
-            if (timeClock.elapsed() >= 250) {
-                timeClock.restart();
-                int64_t t90 = 0;
-                {
+                if (rState.stillPending) {
                     QMutexLocker lock(&dvdMutex);
-                    t90 = dvdnav_get_current_time(nav);
+                    dvdnav_still_skip(nav);
+                    continue;
                 }
-                const qint64 ms = std::max<qint64>(0, t90 / 90);
-                currentTimeMs.store(ms, std::memory_order_release);
-                if (ms != lastEmitMs) {
-                    lastEmitMs = ms;
+                if (rState.waitPending) {
+                    QMutexLocker lock(&dvdMutex);
+                    dvdnav_wait_skip(nav);
+                    continue;
+                }
+                postError(QObject::tr("Could not open “%1”.").arg(parsed.path));
+                return;
+            }
+            avformat_find_stream_info(fmt, nullptr);
+            pipe.fmt = fmt;
+
+            const int bestV = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            const int bestA = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestV, nullptr, 0);
+            if (bestV >= 0)
+                pipe.openVideo(bestV);
+            if (bestA >= 0)
+                pipe.openAudio(bestA);
+            if (rState.inMenu) {
+                const int menuSub = av_find_best_stream(fmt, AVMEDIA_TYPE_SUBTITLE, -1, bestV, nullptr, 0);
+                if (menuSub >= 0)
+                    pipe.openSubtitle(menuSub);
+            }
+            pipe.publishStreams();
+            refreshDvdTitlesAndChapters(&rState.inMenu);
+
+            if (!announcedStart) {
+                announcedStart = true;
+                if (startPaused) {
+                    paused.store(true, std::memory_order_release);
+                    out.setPaused(true);
+                    postState(NativeDiscPlayer::Paused);
+                } else {
+                    postState(NativeDiscPlayer::Playing);
+                }
+            }
+
+            bool reopenVts = false;
+            while (!abort.load(std::memory_order_acquire)) {
+                if (const int t = reqTitle.exchange(-1, std::memory_order_acq_rel); t >= 0) {
+                    {
+                        QMutexLocker lock(&dvdMutex);
+                        dvdnav_title_play(nav, t + 1);
+                        stillInterrupt.store(true, std::memory_order_release);
+                    }
+                    pipe.flushAll();
+                    reopenVts = true;
+                    break;
+                }
+                if (const int c = reqChapter.exchange(-1, std::memory_order_acq_rel); c >= 0) {
+                    {
+                        QMutexLocker lock(&dvdMutex);
+                        int32_t curT = 1, curP = 1;
+                        dvdnav_current_title_info(nav, &curT, &curP);
+                        if (curT > 0)
+                            dvdnav_part_play(nav, curT, c + 1);
+                        stillInterrupt.store(true, std::memory_order_release);
+                    }
+                    pipe.flushAll();
+                    avio_flush(avio);
+                    avio->eof_reached = 0;
+                    avio->error = 0;
+                    refreshDvdTitlesAndChapters(&rState.inMenu);
+                }
+                if (const qint64 sk = seekTargetMs.exchange(-1, std::memory_order_acq_rel); sk >= 0) {
+                    {
+                        QMutexLocker lock(&dvdMutex);
+                        dvdnav_time_search(nav, uint64_t(sk) * 90ULL);
+                    }
+                    pipe.flushAll();
+                    avio_flush(avio);
+                    avio->eof_reached = 0;
+                    avio->error = 0;
+                    currentTimeMs.store(sk, std::memory_order_release);
                     QMetaObject::invokeMethod(
                         owner,
-                        [o = owner, g = gen, ms] {
+                        [o = owner, g = gen, sk] {
                             if (o->m_sessionGen != g)
                                 return;
-                            o->m_lastTime.store(ms, std::memory_order_release);
-                            emit o->timeChanged(ms);
+                            o->m_lastTime.store(sk, std::memory_order_release);
+                            emit o->seeked(sk);
+                            emit o->timeChanged(sk);
                         },
                         Qt::QueuedConnection);
                 }
+                if (const int reqA = switchAudio.exchange(-2, std::memory_order_acq_rel); reqA != -2) {
+                    pipe.openAudio(reqA);
+                    pipe.publishStreams();
+                }
+                if (const int reqV = switchVideo.exchange(-2, std::memory_order_acq_rel); reqV != -2) {
+                    pipe.openVideo(reqV);
+                    pipe.publishStreams();
+                }
+                if (const int reqS = switchSub.exchange(-2, std::memory_order_acq_rel); reqS != -2) {
+                    pipe.openSubtitle(reqS);
+                    pipe.publishStreams();
+                }
+
+                if (paused.load(std::memory_order_acquire)) {
+                    QMutexLocker lock(&wakeMutex);
+                    wakeCond.wait(&wakeMutex, 30);
+                    continue;
+                }
+
+                const int rr = av_read_frame(fmt, pkt);
+                if (rr < 0) {
+                    if (rState.stillPending) {
+                        // First flush the MPEG-2 decoder so the still/menu I-frame is ON SCREEN!
+                        pipe.drainVideo();
+                        stillInterrupt.store(false, std::memory_order_release);
+                        QElapsedTimer stillTimer;
+                        stillTimer.start();
+                        while (!abort.load(std::memory_order_acquire) &&
+                               !stillInterrupt.load(std::memory_order_acquire) &&
+                               reqTitle.load(std::memory_order_acquire) < 0 &&
+                               reqChapter.load(std::memory_order_acquire) < 0) {
+                            if (rState.stillLength != 0xFF && stillTimer.elapsed() >= qint64(rState.stillLength) * 1000)
+                                break;
+                            QMutexLocker lock(&wakeMutex);
+                            wakeCond.wait(&wakeMutex, 25);
+                        }
+                        if (!abort.load(std::memory_order_acquire)) {
+                            QMutexLocker lock(&dvdMutex);
+                            dvdnav_still_skip(nav);
+                        }
+                        rState.stillPending = false;
+                        rState.stillLength = 0;
+                        avio_flush(avio);
+                        avio->eof_reached = 0;
+                        avio->error = 0;
+                        continue;
+                    }
+                    if (rState.waitPending) {
+                        pipe.drainVideo();
+                        {
+                            QMutexLocker lock(&dvdMutex);
+                            dvdnav_wait_skip(nav);
+                        }
+                        rState.waitPending = false;
+                        avio_flush(avio);
+                        avio->eof_reached = 0;
+                        avio->error = 0;
+                        continue;
+                    }
+                    if (rState.vtsChanged) {
+                        if (!rState.hopFlush)
+                            pipe.drainVideo();
+                        owner->m_subRenderer.clearDynamicCues();
+                        reopenVts = true;
+                        break;
+                    }
+                    if (rState.eof) {
+                        pipe.drainVideo();
+                        QMetaObject::invokeMethod(
+                            owner,
+                            [o = owner, g = gen] {
+                                if (o->m_sessionGen != g)
+                                    return;
+                                o->setState(NativeDiscPlayer::Ended);
+                                emit o->endReached();
+                            },
+                            Qt::QueuedConnection);
+                        return;
+                    }
+                    // Recover from transient MPEG-PS EOF between cells.
+                    reopenVts = true;
+                    break;
+                }
+
+                pipe.decodePacket(pkt, rState.inMenu);
+                av_packet_unref(pkt);
+
+                if (timeClock.elapsed() >= 250) {
+                    timeClock.restart();
+                    int64_t t90 = 0;
+                    {
+                        QMutexLocker lock(&dvdMutex);
+                        t90 = dvdnav_get_current_time(nav);
+                    }
+                    const qint64 ms = std::max<qint64>(0, t90 / 90);
+                    currentTimeMs.store(ms, std::memory_order_release);
+                    if (ms != lastEmitMs) {
+                        lastEmitMs = ms;
+                        QMetaObject::invokeMethod(
+                            owner,
+                            [o = owner, g = gen, ms] {
+                                if (o->m_sessionGen != g)
+                                    return;
+                                o->m_lastTime.store(ms, std::memory_order_release);
+                                emit o->timeChanged(ms);
+                            },
+                            Qt::QueuedConnection);
+                    }
+                }
             }
+            if (!reopenVts)
+                break;
         }
 #endif
     }

@@ -5,7 +5,7 @@
 **A modern, Wayland-native desktop media player for videos, music, optical discs, and streams — built for [Omarchy](https://omarchy.org/).**
 
 [![Stable Release](https://img.shields.io/badge/stable-v1.0.1-2ea043?style=flat-square)](https://github.com/ArchDaemon87/konos/releases/tag/v1.0.1)
-[![Beta Branch](https://img.shields.io/badge/beta-2.0%20(dev%2F2.0)-d29922?style=flat-square)](https://github.com/ArchDaemon87/konos/tree/dev/2.0)
+[![Beta Release](https://img.shields.io/badge/beta-v2.0.0--beta.1-d29922?style=flat-square)](https://github.com/ArchDaemon87/konos/releases/tag/v2.0.0-beta.1)
 [![Language](https://img.shields.io/badge/C%2B%2B17-Qt%206%20Widgets-00599C?style=flat-square)](CMakeLists.txt)
 [![Platform](https://img.shields.io/badge/Linux-Wayland%20%7C%20Omarchy-1793D1?style=flat-square)](#omarchy--wayland-integration)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
@@ -14,9 +14,32 @@
 
 ![Konos Media Player](docs/screenshot.png)
 
-[Features](#features-konos-10-stable) · [Konos vs. VLC](#what-sets-konos-apart-from-vlc) · [Konos 2.0 Beta](#konos-20-beta-dev20) · [Dependencies](#dependencies) · [Building](#building-and-testing) · [Shortcuts](#keyboard-shortcuts)
+[Install](#installation-arch-linux--omarchy) · [Features](#features-konos-10-stable) · [Konos vs. VLC](#what-sets-konos-apart-from-vlc) · [Konos 2.0 Beta](#konos-20-beta-dev20) · [Dependencies](#dependencies) · [Building](#building-and-testing) · [Shortcuts](#keyboard-shortcuts)
 
 </div>
+
+---
+
+## Installation (Arch Linux / Omarchy)
+
+Pre-built `x86_64` Pacman packages (`.pkg.tar.zst`) and verified `PKGBUILD` recipes are published on [GitHub Releases](https://github.com/ArchDaemon87/konos/releases). `konos` (1.0 stable) and `konos-beta` (2.0 beta) cleanly swap with each other via `provides`/`conflicts`.
+
+### Konos 1.0.1 (Stable — Recommended)
+
+```sh
+curl -fLO https://github.com/ArchDaemon87/konos/releases/download/v1.0.1/konos-1.0.1-1-x86_64.pkg.tar.zst
+sudo pacman -U konos-1.0.1-1-x86_64.pkg.tar.zst
+```
+
+### Konos 2.0.0 Beta 1 (Zero-libVLC Testing Build)
+
+```sh
+curl -fLO https://github.com/ArchDaemon87/konos/releases/download/v2.0.0-beta.1/konos-beta-2.0.0beta1-1-x86_64.pkg.tar.zst
+sudo pacman -U konos-beta-2.0.0beta1-1-x86_64.pkg.tar.zst
+```
+
+> **Build via `makepkg` (including `aarch64`):** Download the `PKGBUILD` attached to either the [`v1.0.1`](https://github.com/ArchDaemon87/konos/releases/tag/v1.0.1) or [`v2.0.0-beta.1`](https://github.com/ArchDaemon87/konos/releases/tag/v2.0.0-beta.1) release and run `makepkg -si`.
+> **Local dev install note:** If you previously installed to `~/.local` via `cmake --install`, remove that copy (`xargs rm < build/install_manifest.txt`) so it does not shadow `/usr/bin/konos`.
 
 ---
 
@@ -110,6 +133,15 @@ Konos 2.0 completes the transition from a VLC overhaul into a **100% independent
 - **Clean, verified core:** compiles with `-Wall -Wextra` at zero warnings and ships with **81 passing headless unit tests**.
 
 ### Trying the 2.0 Beta
+
+Install the pre-built Pacman package from the [`v2.0.0-beta.1`](https://github.com/ArchDaemon87/konos/releases/tag/v2.0.0-beta.1) release:
+
+```sh
+curl -fLO https://github.com/ArchDaemon87/konos/releases/download/v2.0.0-beta.1/konos-beta-2.0.0beta1-1-x86_64.pkg.tar.zst
+sudo pacman -U konos-beta-2.0.0beta1-1-x86_64.pkg.tar.zst
+```
+
+Or build directly from `dev/2.0`:
 
 ```sh
 git clone https://github.com/ArchDaemon87/konos.git

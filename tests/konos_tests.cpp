@@ -2609,6 +2609,13 @@ void KonosTests::nativeDiscDvdClutAndMenuHighlightOverlay()
 
     renderer.setMenuHighlight({}, false);
     QVERIFY(!renderer.hasMenuHighlight());
+
+    // Exiting a DVD menu clears both the persistent menu SPU bitmap cue and bitmap mode.
+    renderer.pushBitmapCue(0, qint64(1) << 50, {{spu, 100, 100}}, QSize(720, 480));
+    QVERIFY(!renderer.render(30000, QSize(720, 480)).image.isNull());
+    renderer.clearTrack();
+    QVERIFY(!renderer.isActive());
+    QVERIFY(renderer.render(30000, QSize(720, 480)).image.isNull());
 }
 
 void KonosTests::nativeEngineModulesAndStreamArgs()

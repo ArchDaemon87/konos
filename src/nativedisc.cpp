@@ -1226,7 +1226,7 @@ protected:
                 int gotSub = 0;
                 if (avcodec_decode_subtitle2(sCtx, &sub, &gotSub, pkt) >= 0 && gotSub) {
                     auto freeSub = qScopeGuard([&] { avsubtitle_free(&sub); });
-                    const bool isMenu = autoOpenMenuSub || self->owner->inMenu();
+                    const bool isMenu = autoOpenMenuSub;
                     const qint64 baseMs = self->currentTimeMs.load(std::memory_order_relaxed);
                     const QSize canvas(sCtx->width > 0 ? sCtx->width : self->decodedVideoW.load(),
                                        sCtx->height > 0 ? sCtx->height : self->decodedVideoH.load());
@@ -1236,7 +1236,10 @@ protected:
                         if (!img.isNull())
                             rects.append({std::move(img), sub.rects[i]->x, sub.rects[i]->y});
                     }
-                    // DVD menu subpictures stay visible until replaced or menu exits.
+                    // DVD menu subpictures replace the prior menu SPU and stay visible until
+                    // replaced or the menu exits.
+                    if (isMenu)
+                        self->owner->m_subRenderer.clearDynamicCues();
                     const qint64 startMs = isMenu ? 0 : (baseMs + qint64(sub.start_display_time));
                     const qint64 endMs = isMenu
                                              ? (qint64(1) << 50)
@@ -1369,11 +1372,27 @@ protected:
                 Qt::QueuedConnection);
         };
 
+        auto clearDvdOverlay = [&](bool clearTrack) {
+            owner->m_subRenderer.setMenuHighlight({}, false);
+            if (clearTrack)
+                owner->m_subRenderer.clearTrack();
+            else
+                owner->m_subRenderer.clearDynamicCues();
+            QMetaObject::invokeMethod(
+                owner,
+                [o = owner, g = gen] {
+                    if (o->m_sessionGen == g)
+                        emit o->subtitleOverlayUpdated();
+                },
+                Qt::QueuedConnection);
+        };
+
         struct DvdReaderState {
             Session *self = nullptr;
             dvdnav_t *nav = nullptr;
             DiscAvPipeline *pipe = nullptr;
             std::function<void(bool *)> onVtsOrCellChange;
+            std::function<void(bool)> clearOverlay;
             bool inMenu = false;
             bool deliveredAnyBlock = false;
             bool stillPending = false;
@@ -1408,15 +1427,28 @@ protected:
                 case DVDNAV_NOP:
                     continue;
                 case DVDNAV_NAV_PACKET: {
-                    QMutexLocker lock(&rs->self->dvdMutex);
-                    rs->inMenu = !dvdnav_is_domain_vts(rs->nav);
-                    if (const pci_t *pci = dvdnav_get_current_nav_pci(rs->nav)) {
-                        rs->self->lastPci = *pci;
-                        rs->self->hasPci = true;
-                        uint32_t btn = 0;
-                        if (dvdnav_get_current_highlight(rs->nav, reinterpret_cast<int32_t *>(&btn)) == DVDNAV_STATUS_OK &&
-                            btn > 0 && rs->inMenu) {
-                            rs->self->updateDvdHighlightLocked(btn);
+                    const bool wasInMenu = rs->inMenu;
+                    bool nowInMenu = false;
+                    {
+                        QMutexLocker lock(&rs->self->dvdMutex);
+                        nowInMenu = !dvdnav_is_domain_vts(rs->nav);
+                        rs->inMenu = nowInMenu;
+                        if (const pci_t *pci = dvdnav_get_current_nav_pci(rs->nav)) {
+                            rs->self->lastPci = *pci;
+                            rs->self->hasPci = true;
+                            uint32_t btn = 0;
+                            if (dvdnav_get_current_highlight(rs->nav, reinterpret_cast<int32_t *>(&btn)) ==
+                                    DVDNAV_STATUS_OK &&
+                                btn > 0 && nowInMenu) {
+                                rs->self->updateDvdHighlightLocked(btn);
+                            }
+                        }
+                    }
+                    if (wasInMenu && !nowInMenu) {
+                        rs->clearOverlay(true);
+                        if (rs->deliveredAnyBlock) {
+                            rs->vtsChanged = true;
+                            return AVERROR_EOF;
                         }
                     }
                     continue;
@@ -1424,7 +1456,7 @@ protected:
                 case DVDNAV_HIGHLIGHT: {
                     const auto *hl = reinterpret_cast<const dvdnav_highlight_event_t *>(buf);
                     QMutexLocker lock(&rs->self->dvdMutex);
-                    if (hl->display)
+                    if (hl->display && rs->inMenu)
                         rs->self->updateDvdHighlightLocked(hl->buttonN);
                     else
                         rs->self->owner->m_subRenderer.setMenuHighlight({}, false);
@@ -1438,7 +1470,10 @@ protected:
                     continue;
                 }
                 case DVDNAV_VTS_CHANGE: {
+                    const bool wasInMenu = rs->inMenu;
                     rs->onVtsOrCellChange(&rs->inMenu);
+                    if (wasInMenu || !rs->inMenu)
+                        rs->clearOverlay(!rs->inMenu);
                     if (rs->deliveredAnyBlock) {
                         // Return EOF so runDvd() drains the outgoing cell and cleanly reopens
                         // FFmpeg's MPEG-PS demuxer for the new VTS (aspect/audio/SPU streams).
@@ -1447,9 +1482,20 @@ protected:
                     }
                     continue;
                 }
-                case DVDNAV_CELL_CHANGE:
+                case DVDNAV_CELL_CHANGE: {
+                    const bool wasInMenu = rs->inMenu;
                     rs->onVtsOrCellChange(&rs->inMenu);
+                    if (wasInMenu && !rs->inMenu) {
+                        rs->clearOverlay(true);
+                        if (rs->deliveredAnyBlock) {
+                            rs->vtsChanged = true;
+                            return AVERROR_EOF;
+                        }
+                    } else if (wasInMenu) {
+                        rs->clearOverlay(false);
+                    }
                     continue;
+                }
                 case DVDNAV_HOP_CHANNEL:
                     rs->hopFlush = true;
                     if (rs->deliveredAnyBlock) {
@@ -1515,8 +1561,10 @@ protected:
                 QMutexLocker lock(&dvdMutex);
                 initInMenu = !dvdnav_is_domain_vts(nav);
             }
-            DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, initInMenu, false, false, 0, false,
-                                  false, false, false};
+            if (!initInMenu)
+                clearDvdOverlay(true);
+            DvdReaderState rState{this, nav, &pipe, refreshDvdTitlesAndChapters, clearDvdOverlay, initInMenu, false,
+                                  false, 0, false, false, false, false};
 
             // Small 4 KB (2 DVD sectors) IO buffer keeps menu/still transitions instant.
             // IMPORTANT: Do NOT set AVFMT_FLAG_NOBUFFER here — 1-frame DVD still menus rely
@@ -1565,6 +1613,10 @@ protected:
             }
             avformat_find_stream_info(fmt, nullptr);
             pipe.fmt = fmt;
+            {
+                QMutexLocker lock(&dvdMutex);
+                rState.inMenu = !dvdnav_is_domain_vts(nav);
+            }
 
             const int bestV = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
             const int bestA = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestV, nullptr, 0);
@@ -1576,6 +1628,8 @@ protected:
                 const int menuSub = av_find_best_stream(fmt, AVMEDIA_TYPE_SUBTITLE, -1, bestV, nullptr, 0);
                 if (menuSub >= 0)
                     pipe.openSubtitle(menuSub);
+            } else {
+                clearDvdOverlay(true);
             }
             pipe.publishStreams();
             refreshDvdTitlesAndChapters(&rState.inMenu);
@@ -1681,6 +1735,9 @@ protected:
                         }
                         rState.stillPending = false;
                         rState.stillLength = 0;
+                        // Clear the outgoing still/menu SPU overlay & highlight before reopening
+                        // so menu button outlines never linger onto the feature or next menu.
+                        clearDvdOverlay(true);
                         // Reopen MPEG-PS cleanly for the next cell/menu so no stale demuxer
                         // EOF state carries over across consecutive still frames.
                         reopenVts = true;
@@ -1693,13 +1750,14 @@ protected:
                             dvdnav_wait_skip(nav);
                         }
                         rState.waitPending = false;
+                        clearDvdOverlay(rState.inMenu);
                         reopenVts = true;
                         break;
                     }
                     if (rState.vtsChanged) {
                         if (!rState.hopFlush)
                             pipe.drainVideo();
-                        owner->m_subRenderer.clearDynamicCues();
+                        clearDvdOverlay(true);
                         reopenVts = true;
                         break;
                     }

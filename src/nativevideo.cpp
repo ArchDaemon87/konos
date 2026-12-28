@@ -435,6 +435,7 @@ public:
     std::atomic<qint64> seekTargetMs{-1};
     std::atomic<int> switchAudioStream{-2}; // -2: no change, -1: off, >=0: stream index
     std::atomic<int> switchVideoStream{-2};
+    std::atomic<int> switchSubStream{-2};
     std::atomic<bool> filtersDirty{false};
     std::atomic<float> rate{1.0f};
     std::atomic<qint64> audioDelayMs{0};
@@ -661,6 +662,34 @@ protected:
         if (bestVideo < 0 && bestAudio < 0) {
             postError(QObject::tr("Could not open “%1”.").arg(location));
             return;
+        }
+
+        // Extract embedded font attachments (TTF/OTF in MKV/MP4) for libass rendering.
+        owner->m_subRenderer.clearFonts();
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            const AVStream *st = fmt->streams[i];
+            if (st->codecpar->codec_type != AVMEDIA_TYPE_ATTACHMENT)
+                continue;
+            if (!st->codecpar->extradata || st->codecpar->extradata_size <= 0)
+                continue;
+            const QString fname = dictVal(st->metadata, {"filename", "FILENAME"});
+            const QString mime = dictVal(st->metadata, {"mimetype", "MIMETYPE"}).toLower();
+            const bool isFont = st->codecpar->codec_id == AV_CODEC_ID_TTF || st->codecpar->codec_id == AV_CODEC_ID_OTF ||
+                                mime.contains(QLatin1String("font")) || mime.contains(QLatin1String("truetype")) ||
+                                mime.contains(QLatin1String("opentype")) ||
+                                fname.endsWith(QLatin1String(".ttf"), Qt::CaseInsensitive) ||
+                                fname.endsWith(QLatin1String(".otf"), Qt::CaseInsensitive) ||
+                                fname.endsWith(QLatin1String(".ttc"), Qt::CaseInsensitive);
+            if (isFont) {
+                owner->m_subRenderer.addFontAttachment(
+                    fname, QByteArray(reinterpret_cast<const char *>(st->codecpar->extradata),
+                                      st->codecpar->extradata_size));
+            }
+        }
+        if (bestVideo >= 0 && fmt->streams[bestVideo]->codecpar->width > 0 &&
+            fmt->streams[bestVideo]->codecpar->height > 0) {
+            owner->m_subRenderer.setVideoStorageSize(
+                QSize(fmt->streams[bestVideo]->codecpar->width, fmt->streams[bestVideo]->codecpar->height));
         }
 
         const int64_t containerStartUs = fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time : 0;
@@ -1350,11 +1379,165 @@ protected:
         });
 
         // -----------------------------------------------------------------
-        // Demux Loop (runs on Session thread)
+        // Demux Loop (runs on Session thread) + Embedded Subtitle Decoder
         AVPacket *pkt = av_packet_alloc();
-        auto freePkt = qScopeGuard([&] { av_packet_free(&pkt); });
+        AVCodecContext *subCtx = nullptr;
+        int activeSub = -1;
+        bool activeSubIsBitmap = false;
+        auto freePktAndSub = qScopeGuard([&] {
+            avcodec_free_context(&subCtx);
+            av_packet_free(&pkt);
+        });
         if (!pkt)
             return;
+
+        auto closeSubStream = [&] {
+            avcodec_free_context(&subCtx);
+            activeSub = -1;
+            activeSubIsBitmap = false;
+        };
+
+        auto openSubStream = [&](int idx) {
+            closeSubStream();
+            if (idx < 0 || unsigned(idx) >= fmt->nb_streams) {
+                owner->m_subRenderer.clearTrack();
+                return;
+            }
+            AVStream *st = fmt->streams[idx];
+            if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
+                owner->m_subRenderer.clearTrack();
+                return;
+            }
+            const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+            if (!dec) {
+                owner->m_subRenderer.clearTrack();
+                return;
+            }
+            subCtx = avcodec_alloc_context3(dec);
+            if (!subCtx || avcodec_parameters_to_context(subCtx, st->codecpar) < 0 ||
+                avcodec_open2(subCtx, dec, nullptr) < 0) {
+                closeSubStream();
+                owner->m_subRenderer.clearTrack();
+                return;
+            }
+            const AVCodecDescriptor *desc = avcodec_descriptor_get(st->codecpar->codec_id);
+            activeSubIsBitmap = desc && ((desc->props & AV_CODEC_PROP_BITMAP_SUB) != 0);
+            activeSub = idx;
+
+            QSize canvasSize(1920, 1080);
+            if (subCtx->width > 0 && subCtx->height > 0)
+                canvasSize = QSize(subCtx->width, subCtx->height);
+            else if (activeVideo >= 0 && fmt->streams[activeVideo]->codecpar->width > 0 &&
+                     fmt->streams[activeVideo]->codecpar->height > 0)
+                canvasSize = QSize(fmt->streams[activeVideo]->codecpar->width, fmt->streams[activeVideo]->codecpar->height);
+
+            if (activeSubIsBitmap) {
+                owner->m_subRenderer.initBitmapMode(canvasSize);
+            } else {
+                QByteArray header;
+                if (subCtx->subtitle_header && subCtx->subtitle_header_size > 0)
+                    header = QByteArray(reinterpret_cast<const char *>(subCtx->subtitle_header),
+                                        subCtx->subtitle_header_size);
+                else if (st->codecpar->extradata && st->codecpar->extradata_size > 0)
+                    header = QByteArray(reinterpret_cast<const char *>(st->codecpar->extradata),
+                                        st->codecpar->extradata_size);
+                owner->m_subRenderer.initAssStream(header);
+            }
+        };
+
+        auto decodeSubPacket = [&](AVPacket *spkt) {
+            if (!subCtx || activeSub < 0 || unsigned(activeSub) >= fmt->nb_streams)
+                return;
+            AVStream *st = fmt->streams[activeSub];
+            AVSubtitle sub{};
+            int gotSub = 0;
+            if (avcodec_decode_subtitle2(subCtx, &sub, &gotSub, spkt) < 0 || !gotSub)
+                return;
+            auto freeSub = qScopeGuard([&] { avsubtitle_free(&sub); });
+
+            qint64 baseMs = 0;
+            if (sub.pts != AV_NOPTS_VALUE)
+                baseMs = std::max<qint64>(0, (sub.pts - containerStartUs) / 1000);
+            else if (spkt->pts != AV_NOPTS_VALUE && st->time_base.den > 0)
+                baseMs = std::max<qint64>(0, av_rescale_q(spkt->pts, st->time_base, AVRational{1, 1000}) -
+                                                 containerStartUs / 1000);
+            else
+                baseMs = currentTimeMs.load(std::memory_order_relaxed);
+
+            qint64 durMs = 0;
+            if (spkt->duration > 0 && st->time_base.den > 0)
+                durMs = av_rescale_q(spkt->duration, st->time_base, AVRational{1, 1000});
+            if (durMs <= 0 && sub.end_display_time > sub.start_display_time && sub.end_display_time < 600000u)
+                durMs = qint64(sub.end_display_time - sub.start_display_time);
+
+            if (activeSubIsBitmap) {
+                QSize canvasSize(1920, 1080);
+                if (subCtx->width > 0 && subCtx->height > 0)
+                    canvasSize = QSize(subCtx->width, subCtx->height);
+                else if (activeVideo >= 0 && fmt->streams[activeVideo]->codecpar->width > 0 &&
+                         fmt->streams[activeVideo]->codecpar->height > 0)
+                    canvasSize = QSize(fmt->streams[activeVideo]->codecpar->width,
+                                       fmt->streams[activeVideo]->codecpar->height);
+
+                QList<NativeSubtitleRenderer::BitmapRect> rects;
+                for (unsigned i = 0; i < sub.num_rects; ++i) {
+                    const AVSubtitleRect *r = sub.rects[i];
+                    if (!r || r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0] || !r->data[1])
+                        continue;
+                    const auto *pal = reinterpret_cast<const uint32_t *>(r->data[1]);
+                    QImage img(r->w, r->h, QImage::Format_ARGB32_Premultiplied);
+                    for (int y = 0; y < r->h; ++y) {
+                        const uint8_t *src = r->data[0] + size_t(y) * size_t(r->linesize[0]);
+                        auto *dst = reinterpret_cast<uint32_t *>(img.scanLine(y));
+                        for (int x = 0; x < r->w; ++x) {
+                            const uint32_t c = pal[src[x]];
+                            const uint32_t a = (c >> 24) & 0xFFu;
+                            if (a == 0) {
+                                dst[x] = 0;
+                            } else if (a == 255u) {
+                                dst[x] = c;
+                            } else {
+                                const uint32_t pr = (((c >> 16) & 0xFFu) * a + 127u) / 255u;
+                                const uint32_t pg = (((c >> 8) & 0xFFu) * a + 127u) / 255u;
+                                const uint32_t pb = ((c & 0xFFu) * a + 127u) / 255u;
+                                dst[x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                            }
+                        }
+                    }
+                    rects.append({std::move(img), r->x, r->y});
+                }
+                const qint64 startMs = baseMs + qint64(sub.start_display_time);
+                const qint64 endMs = (sub.end_display_time > sub.start_display_time && sub.end_display_time < 600000u)
+                                         ? (baseMs + qint64(sub.end_display_time))
+                                         : (startMs + (durMs > 0 ? durMs : 10000));
+                owner->m_subRenderer.pushBitmapCue(startMs, endMs, std::move(rects), canvasSize);
+                QMetaObject::invokeMethod(
+                    owner,
+                    [o = owner, g = gen] {
+                        if (o->m_sessionGen == g)
+                            emit o->subtitleOverlayUpdated();
+                    },
+                    Qt::QueuedConnection);
+            } else {
+                bool fed = false;
+                for (unsigned i = 0; i < sub.num_rects; ++i) {
+                    const AVSubtitleRect *r = sub.rects[i];
+                    if (r && r->type == SUBTITLE_ASS && r->ass && *r->ass) {
+                        owner->m_subRenderer.feedAssChunk(QByteArray(r->ass), baseMs, durMs > 0 ? durMs : 4000);
+                        fed = true;
+                    }
+                }
+                if (fed) {
+                    QMetaObject::invokeMethod(
+                        owner,
+                        [o = owner, g = gen] {
+                            if (o->m_sessionGen == g)
+                                emit o->subtitleOverlayUpdated();
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        };
 
         QElapsedTimer timeEmitClock;
         timeEmitClock.start();
@@ -1405,6 +1588,16 @@ protected:
                     hasPendingPkt = false;
                 }
             }
+            const int reqS = switchSubStream.exchange(-2, std::memory_order_acq_rel);
+            if (reqS != -2 && reqS != activeSub) {
+                openSubStream(reqS);
+                // Re-seek to current position when enabling an embedded subtitle stream
+                // so already-demuxed packets around the current timestamp are decoded immediately.
+                if (activeSub >= 0 && canSeek && seekTargetMs.load(std::memory_order_relaxed) < 0) {
+                    seekTargetMs.store(std::max<qint64>(0, currentTimeMs.load(std::memory_order_relaxed)),
+                                       std::memory_order_release);
+                }
+            }
 
             // Seek requests.
             const qint64 reqSeek = seekTargetMs.exchange(-1, std::memory_order_acq_rel);
@@ -1423,6 +1616,9 @@ protected:
                     showSeekFrame.store(true, std::memory_order_release);
                     videoQ.flush();
                     audioQ.flush();
+                    if (subCtx)
+                        avcodec_flush_buffers(subCtx);
+                    owner->m_subRenderer.clearDynamicCues();
                     if (activeAudio >= 0) {
                         out.flush((clampedSeek * kOutSampleRate) / 1000);
                         anchorAudioClock(sec);
@@ -1491,6 +1687,10 @@ protected:
                     QMutexLocker lock(&wakeMutex);
                     wakeCond.wait(&wakeMutex, 12);
                 }
+            } else if (activeSub >= 0 && pkt->stream_index == activeSub) {
+                decodeSubPacket(pkt);
+                av_packet_unref(pkt);
+                hasPendingPkt = false;
             } else {
                 av_packet_unref(pkt);
                 hasPendingPkt = false;
@@ -1599,6 +1799,7 @@ void NativeVideoPlayer::startSession(const QString &location, qint64 startMs, bo
 void NativeVideoPlayer::open(const QString &location, qint64 startMs, bool startPaused)
 {
     stopSession();
+    m_subRenderer.resetAll();
     m_location = location;
     m_title.clear();
     m_artist.clear();
@@ -1769,9 +1970,44 @@ void NativeVideoPlayer::setVideoTrack(int streamId)
         QMutexLocker lock(&m_metaMutex);
         m_selectedVideo = streamId;
     }
-    if (m_session)
+    if (m_session) {
         m_session->switchVideoStream.store(streamId, std::memory_order_release);
+        m_session->requestWake();
+    }
     emit tracksChanged();
+}
+
+void NativeVideoPlayer::setSubtitleTrack(int streamId)
+{
+    if (streamId < 0)
+        m_subRenderer.clearTrack();
+    if (m_session) {
+        m_session->switchSubStream.store(streamId, std::memory_order_release);
+        m_session->requestWake();
+    }
+}
+
+bool NativeVideoPlayer::loadExternalAssSubtitle(const QString &path)
+{
+    if (m_session) {
+        m_session->switchSubStream.store(-1, std::memory_order_release);
+        m_session->requestWake();
+    }
+    return m_subRenderer.loadAssFile(path);
+}
+
+void NativeVideoPlayer::clearSubtitleOverlay()
+{
+    if (m_session) {
+        m_session->switchSubStream.store(-1, std::memory_order_release);
+        m_session->requestWake();
+    }
+    m_subRenderer.clearTrack();
+}
+
+NativeSubtitleRenderer::Overlay NativeVideoPlayer::renderSubtitleOverlay(qint64 timeMs, QSize targetPx)
+{
+    return m_subRenderer.render(timeMs, targetPx);
 }
 
 int NativeVideoPlayer::audioTrack() const

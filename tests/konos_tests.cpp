@@ -32,6 +32,7 @@
 #include "mediadialogs.h"
 #include "musicindex.h"
 #include "nativeaudio.h"
+#include "nativesubtitles.h"
 #include "netfeeds.h"
 #include "opensubtitles.h"
 #include "pipewireout.h"
@@ -279,6 +280,9 @@ private slots:
     void nativeAudioEnginePlaysAndFeedsSpectrum();
     void nativeVideoEnginePlaysVideoAudioSeeksAndChapters();
     void nativeVideoEngineHandlesAudioLessVideo();
+    void nativeSubtitlesLibassRendersStyledAss();
+    void nativeSubtitlesBitmapPgsAndVobSubOverlay();
+    void nativeVideoEngineRendersEmbeddedAssWithoutVlcFallback();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -2211,6 +2215,158 @@ void KonosTests::nativeVideoEngineHandlesAudioLessVideo()
     QCOMPARE(player.state(), Player::Ended);
     QCOMPARE(player.videoSize(), QSize(160, 120));
     QVERIFY(player.audioTracks().isEmpty());
+}
+
+void KonosTests::nativeSubtitlesLibassRendersStyledAss()
+{
+    if (!NativeSubtitleRenderer::hasLibass())
+        QSKIP("libass not enabled");
+
+    const QByteArray assScript =
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 320\n"
+        "PlayResY: 240\n"
+        "\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Sans,28,&H0000FFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,0,5,10,10,10,1\n"
+        "\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:02.00,Default,,0,0,0,,HELLO LIBASS\n";
+
+    NativeSubtitleRenderer renderer;
+    renderer.setVideoStorageSize(QSize(320, 240));
+    QVERIFY(renderer.loadAssMemory(assScript));
+    QCOMPARE(renderer.mode(), NativeSubtitleRenderer::Mode::Ass);
+
+    const auto ov1 = renderer.render(500, QSize(320, 240));
+    QVERIFY(!ov1.image.isNull());
+    QVERIFY(ov1.normRect.width() > 0.05 && ov1.normRect.height() > 0.05);
+    QVERIFY(ov1.normRect.left() >= 0.0 && ov1.normRect.right() <= 1.001);
+    QVERIFY(ov1.normRect.top() >= 0.0 && ov1.normRect.bottom() <= 1.001);
+
+    int visiblePixels = 0;
+    for (int y = 0; y < ov1.image.height(); ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(ov1.image.constScanLine(y));
+        for (int x = 0; x < ov1.image.width(); ++x) {
+            if (qAlpha(row[x]) > 64)
+                ++visiblePixels;
+        }
+    }
+    QVERIFY(visiblePixels > 30);
+
+    // Same timestamp + size should hit the libass change-detection cache.
+    const auto ovCached = renderer.render(500, QSize(320, 240));
+    QCOMPARE(ovCached.serial, ov1.serial);
+
+    // After the dialogue ends, overlay clears cleanly.
+    const auto ovEmpty = renderer.render(5000, QSize(320, 240));
+    QVERIFY(ovEmpty.image.isNull());
+}
+
+void KonosTests::nativeSubtitlesBitmapPgsAndVobSubOverlay()
+{
+    NativeSubtitleRenderer renderer;
+    renderer.initBitmapMode(QSize(1920, 1080));
+    QCOMPARE(renderer.mode(), NativeSubtitleRenderer::Mode::Bitmap);
+
+    QImage bmp(100, 40, QImage::Format_ARGB32_Premultiplied);
+    bmp.fill(qRgba(255, 255, 0, 255));
+    renderer.pushBitmapCue(1000, 5000, {{bmp, 910, 960}}, QSize(1920, 1080));
+    // PGS clear display-set packet at 2500ms caps the previous cue's end time.
+    renderer.pushBitmapCue(2500, 2500, {}, QSize(1920, 1080));
+
+    QVERIFY(renderer.render(500, QSize(1920, 1080)).image.isNull());
+    const auto active = renderer.render(1500, QSize(1920, 1080));
+    QVERIFY(!active.image.isNull());
+    QCOMPARE(active.image.size(), QSize(100, 40));
+    QVERIFY(std::abs(active.normRect.x() - (910.0 / 1920.0)) < 0.002);
+    QVERIFY(std::abs(active.normRect.y() - (960.0 / 1080.0)) < 0.002);
+    QVERIFY(renderer.render(2600, QSize(1920, 1080)).image.isNull());
+
+    renderer.clearDynamicCues();
+    QVERIFY(renderer.render(1500, QSize(1920, 1080)).image.isNull());
+}
+
+void KonosTests::nativeVideoEngineRendersEmbeddedAssWithoutVlcFallback()
+{
+    if (!NativeSubtitleRenderer::hasLibass())
+        QSKIP("libass not enabled");
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg not installed");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString assPath = dir.filePath("styled.ass");
+    QVERIFY(writeBytes(
+        assPath,
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 320\n"
+        "PlayResY: 240\n"
+        "\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.40,Default,,0,0,0,,Embedded ASS Line\n"));
+
+    const QString mkvPath = dir.filePath("ass_clip.mkv");
+    QProcess p;
+    p.start(ffmpeg, {"-y",
+                     "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1.4",
+                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.4",
+                     "-i", assPath,
+                     "-map", "0:v", "-map", "1:a", "-map", "2:s",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-g", "10",
+                     "-c:a", "aac", "-b:a", "96k",
+                     "-c:s", "ass",
+                     mkvPath});
+    QVERIFY(p.waitForFinished(20000));
+    if (p.exitCode() != 0)
+        QSKIP("ffmpeg could not encode MKV with embedded ASS track");
+
+    const QString cfgDir = dir.filePath("cfg");
+    QVERIFY(QDir().mkpath(cfgDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+    fx().resetGroup(Effects::AudioFilters);
+    fx().d().subEmbeddedStyle = true;
+
+    Player player;
+    QVERIFY(player.isValid());
+    player.open(mkvPath, 0, false);
+    QVERIFY(player.isUsingNativeVideo());
+    QTRY_VERIFY_WITH_TIMEOUT(player.hasVideo() && !player.subtitleTrackList().isEmpty(), 5000);
+    player.pause();
+
+    // Selecting embedded styled ASS stays on native video engine (NO libVLC fallback!).
+    const int subId = player.subtitleTrackList().first().id;
+    player.setSubtitleTrack(subId);
+    QVERIFY(player.isUsingNativeVideo());
+    QVERIFY(player.hasSubtitleOverlay());
+    QCOMPARE(player.subtitleTrack(), subId);
+
+    // Wait for demux micro-seek to feed the embedded ASS dialogue packet into libass.
+    QTRY_VERIFY_WITH_TIMEOUT(!player.renderSubtitleOverlay(500, QSize(320, 240)).image.isNull(), 5000);
+    const auto ov = player.renderSubtitleOverlay(500, QSize(320, 240));
+    QVERIFY(!ov.image.isNull());
+    QVERIFY(ov.image.width() > 10 && ov.image.height() > 6);
+
+    // Disabling embedded style switches cleanly back to plain text cues without leaving native video.
+    fx().d().subEmbeddedStyle = false;
+    player.setSubtitleTrack(subId);
+    QVERIFY(player.isUsingNativeVideo());
+    QVERIFY(!player.hasSubtitleOverlay());
+    QVERIFY(player.isNativeSubtitleActive());
+    fx().d().subEmbeddedStyle = true;
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

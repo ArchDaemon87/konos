@@ -99,6 +99,10 @@ VideoWidget::VideoWidget(Player *player, QWidget *parent) : QOpenGLWidget(parent
     connect(player, &Player::timeChanged, this, [this](qint64 ms) {
         if (!isVisible() || !m_player->isNativeSubtitleActive())
             return;
+        if (m_player->hasSubtitleOverlay()) {
+            update();
+            return;
+        }
         const QString text = m_player->activeSubtitleText(ms);
         if (text != m_lastSubText)
             update();
@@ -793,7 +797,26 @@ void VideoWidget::paintGL()
     glClear(GL_COLOR_BUFFER_BIT);
     m_titleRect = m_artistRect = m_albumRect = m_visRect = m_vinylRect = QRectF();
     if (paintVideo()) {
-        if (m_player->isNativeSubtitleActive()) {
+        if (m_player->hasSubtitleOverlay()) {
+            m_lastSubText.clear();
+            const QSize frame = m_player->videoSize();
+            const QRectF rawTarget =
+                frame.isEmpty() ? QRectF(rect()) : videoRect(orientedSize(sourceRect(frame).size()));
+            const QRectF target = rawTarget.intersected(QRectF(rect()));
+            const qreal dpr = devicePixelRatioF();
+            const QSize targetPx(qMax(2, qRound(target.width() * dpr)), qMax(2, qRound(target.height() * dpr)));
+            const NativeSubtitleRenderer::Overlay ov = m_player->renderSubtitleOverlay(m_player->time(), targetPx);
+            if (!ov.image.isNull() && ov.normRect.isValid()) {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glEnable(GL_BLEND);
+                QPainter p(this);
+                p.setRenderHint(QPainter::SmoothPixmapTransform);
+                const QRectF dst(target.x() + ov.normRect.x() * target.width(),
+                                 target.y() + ov.normRect.y() * target.height(),
+                                 ov.normRect.width() * target.width(), ov.normRect.height() * target.height());
+                p.drawImage(dst, ov.image);
+            }
+        } else if (m_player->isNativeSubtitleActive()) {
             const QString subText = m_player->activeSubtitleText(m_player->time());
             m_lastSubText = subText;
             if (!subText.isEmpty()) {

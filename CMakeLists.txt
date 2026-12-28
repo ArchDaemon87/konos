@@ -18,6 +18,7 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavfi
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(LIBPULSE QUIET IMPORTED_TARGET libpulse)
 pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(LIBASS QUIET IMPORTED_TARGET libass)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -47,6 +48,10 @@ endif()
 if(PIPEWIRE_FOUND)
   target_compile_definitions(konos_core PUBLIC KONOS_HAS_PIPEWIRE)
   target_link_libraries(konos_core PUBLIC PkgConfig::PIPEWIRE)
+endif()
+if(LIBASS_FOUND)
+  target_compile_definitions(konos_core PUBLIC KONOS_HAS_LIBASS)
+  target_link_libraries(konos_core PUBLIC PkgConfig::LIBASS)
 endif()
 target_compile_options(konos_core PUBLIC -Wall -Wextra)
 

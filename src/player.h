@@ -130,9 +130,15 @@ public:
 
     // Subtitle position: pixels up from the bottom of the picture (applies live).
     void setSubtitleMargin(int px);
-    // Native text-subtitle rendering keeps VA-API hardware decoding active.
-    bool isNativeSubtitleActive() const { return m_nativeSubTrack >= 0 && !m_nativeSubKey.isEmpty(); }
+    // Native subtitle rendering (plain text, styled libass, and bitmap PGS/VobSub)
+    // keeps VA-API hardware decoding active.
+    bool hasSubtitleOverlay() const { return m_useNativeVideo && m_nativeOverlaySubTrack >= 0; }
+    bool isNativeSubtitleActive() const
+    {
+        return (m_nativeSubTrack >= 0 && !m_nativeSubKey.isEmpty()) || hasSubtitleOverlay();
+    }
     QString activeSubtitleText(qint64 timeMs) const;
+    NativeSubtitleRenderer::Overlay renderSubtitleOverlay(qint64 timeMs, QSize targetPx) const;
     static QString subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qint64 delayMs = 0,
                                   float durationFactor = 0.0f);
     // Audio-only media: native 60 FPS visualizer mode ("spectrum", "mirror",
@@ -313,6 +319,7 @@ private:
     float m_lastEqPreamp = 0.0f;
     QVector<float> m_lastEqBands;
     int m_nativeSubTrack = -1;
+    int m_nativeOverlaySubTrack = -1;
     QString m_nativeSubKey;
     QStringList m_slaves;
     libvlc_renderer_item_t *m_renderer = nullptr;

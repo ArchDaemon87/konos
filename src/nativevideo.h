@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nativesubtitles.h"
 #include "pipewireout.h"
 
 #include <QList>
@@ -87,6 +88,11 @@ public:
     // Track selection (AVStream index, or -1 to disable).
     void setAudioTrack(int streamId);
     void setVideoTrack(int streamId);
+    void setSubtitleTrack(int streamId);
+    bool loadExternalAssSubtitle(const QString &path);
+    void clearSubtitleOverlay();
+    bool hasSubtitleOverlay() const { return m_subRenderer.isActive(); }
+    NativeSubtitleRenderer::Overlay renderSubtitleOverlay(qint64 timeMs, QSize targetPx);
     int audioTrack() const;
     int videoTrack() const;
     QList<StreamTrack> tracks() const;
@@ -116,6 +122,7 @@ signals:
     void metaChanged();
     void tracksChanged();
     void chaptersChanged();
+    void subtitleOverlayUpdated();
     void errorOccurred(const QString &message);
 
 private:
@@ -155,6 +162,7 @@ private:
     mutable QMutex m_cbMutex;
     FrameCallback m_frameCallback;
     PipeWireOut::PcmTap m_pcmTap;
+    NativeSubtitleRenderer m_subRenderer;
 
     quint64 m_sessionGen = 0;
     Session *m_session = nullptr;

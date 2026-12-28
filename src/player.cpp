@@ -272,6 +272,11 @@ Player::Player(QObject *parent) : QObject(parent)
             return;
         emit chaptersChanged();
     });
+    connect(m_nativeVideo, &NativeVideoPlayer::subtitleOverlayUpdated, this, [this] {
+        if (!m_useNativeVideo)
+            return;
+        emit frameReady();
+    });
     connect(m_nativeVideo, &NativeVideoPlayer::errorOccurred, this, [this](const QString &msg) {
         if (!m_useNativeVideo)
             return;
@@ -910,6 +915,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_deferredPlay = false;
         m_sessionRestored = false;
         m_nativeSubTrack = -1;
+        m_nativeOverlaySubTrack = -1;
         m_nativeSubKey.clear();
         m_location = location;
         m_title.clear();
@@ -950,6 +956,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_deferredPlay = false;
         m_sessionRestored = false;
         m_nativeSubTrack = -1;
+        m_nativeOverlaySubTrack = -1;
         m_nativeSubKey.clear();
         m_location = location;
         m_title.clear();
@@ -1017,6 +1024,7 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
     m_deferredPlay = false;
     m_sessionRestored = false;
     m_nativeSubTrack = -1;
+    m_nativeOverlaySubTrack = -1;
     m_nativeSubKey.clear();
     m_location = location;
     m_title.clear();
@@ -1187,16 +1195,16 @@ bool Player::tryActivateNativeSubtitle(int id)
     if (!chosen)
         return false;
 
-    // Bitmap subtitle tracks (Blu-ray PGS, DVD VobSub, DVB, etc.) cannot be drawn as text.
-    // Styled SSA/ASS tracks stay on libVLC's libass when "Use the subtitles' own styling" is on
-    // until Phase 3 adds native libass + bitmap GPU compositing.
+    // Bitmap subtitle tracks (Blu-ray PGS, DVD VobSub, DVB, etc.) and styled ASS/SSA
+    // tracks run natively via NativeSubtitleRenderer (libass + RGBA overlay) on the
+    // native video engine while keeping VA-API hardware decoding active.
+    bool isBitmap = false;
     bool isStyledAss = chosen->external && (chosen->file.endsWith(".ass", Qt::CaseInsensitive) ||
                                             chosen->file.endsWith(".ssa", Qt::CaseInsensitive));
     if (m_useNativeVideo && !chosen->external) {
         for (const NativeVideoPlayer::StreamTrack &st : m_nativeVideo->tracks()) {
             if (st.type == 2 && st.id == id) {
-                if (st.isBitmapSubtitle)
-                    return false;
+                isBitmap = st.isBitmapSubtitle;
                 if (st.codec == QLatin1String("ASS") || st.codec == QLatin1String("SSA"))
                     isStyledAss = true;
                 embeddedIndex = st.subtitleIndex >= 0 ? st.subtitleIndex : embeddedIndex;
@@ -1218,7 +1226,22 @@ bool Player::tryActivateNativeSubtitle(int id)
             break;
         }
     }
-    if (isStyledAss && fx().data().subEmbeddedStyle)
+
+    if (m_useNativeVideo && (isBitmap || (isStyledAss && fx().data().subEmbeddedStyle && NativeSubtitleRenderer::hasLibass()))) {
+        m_nativeSubTrack = -1;
+        m_nativeSubKey.clear();
+        if (chosen->external) {
+            if (!m_nativeVideo->loadExternalAssSubtitle(chosen->file))
+                return false;
+        } else {
+            m_nativeVideo->setSubtitleTrack(id);
+        }
+        m_nativeOverlaySubTrack = id;
+        emit frameReady();
+        return true;
+    }
+
+    if (isBitmap || (isStyledAss && fx().data().subEmbeddedStyle))
         return false;
 
     const QString key = chosen->external ? chosen->file : SubtitleCues::embeddedKey(m_location, embeddedIndex);
@@ -1228,6 +1251,10 @@ bool Player::tryActivateNativeSubtitle(int id)
     if (st == SubtitleCues::Failed)
         return false;
 
+    if (m_useNativeVideo) {
+        m_nativeOverlaySubTrack = -1;
+        m_nativeVideo->clearSubtitleOverlay();
+    }
     m_nativeSubTrack = id;
     m_nativeSubKey = key;
     if (!m_useNativeVideo && m_mp)
@@ -1274,12 +1301,23 @@ QString Player::subtitleTextAt(const QList<SubtitleCue> &cues, qint64 timeMs, qi
 
 QString Player::activeSubtitleText(qint64 timeMs) const
 {
-    if (!isNativeSubtitleActive())
+    if (m_nativeSubTrack < 0 || m_nativeSubKey.isEmpty())
         return {};
     const qint64 scaled = (m_subSpeed > 0.0f && std::abs(m_subSpeed - 1.0f) > 0.001f)
                               ? qint64(double(timeMs) * double(m_subSpeed))
                               : timeMs;
     return subtitleTextAt(SubtitleCues::instance().cues(m_nativeSubKey), scaled, m_subDelay, m_subDuration);
+}
+
+NativeSubtitleRenderer::Overlay Player::renderSubtitleOverlay(qint64 timeMs, QSize targetPx) const
+{
+    if (!hasSubtitleOverlay() || !m_nativeVideo)
+        return {};
+    const qint64 scaled = (m_subSpeed > 0.0f && std::abs(m_subSpeed - 1.0f) > 0.001f)
+                              ? qint64(double(timeMs) * double(m_subSpeed))
+                              : timeMs;
+    const qint64 adjusted = std::max<qint64>(0, scaled - m_subDelay);
+    return m_nativeVideo->renderSubtitleOverlay(adjusted, targetPx);
 }
 
 void Player::setRenderer(libvlc_renderer_item_t *item)
@@ -1376,6 +1414,7 @@ void Player::stop()
     m_overlayCheckTimer.stop();
     m_deferredPlay = false;
     m_nativeSubTrack = -1;
+    m_nativeOverlaySubTrack = -1;
     m_nativeSubKey.clear();
     if (m_useNativeAudio) {
         m_nativeAudio->stop();
@@ -1815,6 +1854,8 @@ int Player::audioTrack() const
 }
 int Player::subtitleTrack() const
 {
+    if (m_nativeOverlaySubTrack >= 0)
+        return m_nativeOverlaySubTrack;
     if (m_nativeSubTrack >= 0)
         return m_nativeSubTrack;
     if (m_useNativeVideo)
@@ -2039,14 +2080,17 @@ void Player::setSubtitleTrack(int id)
 {
     const bool wasNative = isNativeSubtitleActive();
     m_nativeSubTrack = -1;
+    m_nativeOverlaySubTrack = -1;
     m_nativeSubKey.clear();
+    if (m_useNativeVideo && id < 0)
+        m_nativeVideo->clearSubtitleOverlay();
     if (id >= 0 && tryActivateNativeSubtitle(id)) {
         emit tracksChanged();
         return;
     }
     if (m_useNativeVideo) {
         if (id >= 0) {
-            // Bitmap subtitle or styled ASS requested: fall back to libVLC until Phase 3 adds libass.
+            // Fallback to libVLC only if libass is unavailable or activation failed.
             m_forceSoftware = true;
             m_pendingSubTrack = id;
             restart();
@@ -2383,12 +2427,14 @@ void Player::applyEffects(Effects::Group group)
             break;
         case Effects::SubtitleStyle:
             if (isNativeSubtitleActive()) {
-                const int id = m_nativeSubTrack;
+                const int id = m_nativeOverlaySubTrack >= 0 ? m_nativeOverlaySubTrack : m_nativeSubTrack;
                 if (tryActivateNativeSubtitle(id)) {
                     emit frameReady();
                 } else {
                     m_nativeSubTrack = -1;
+                    m_nativeOverlaySubTrack = -1;
                     m_nativeSubKey.clear();
+                    m_nativeVideo->clearSubtitleOverlay();
                     m_forceSoftware = true;
                     m_pendingSubTrack = id;
                     restart();

@@ -83,6 +83,8 @@ public:
     QString audioDevice() const { return m_deviceId; }
     void setDeinterlace(const QString &mode);
     QString deinterlace() const { return m_deinterlace; }
+    void setRecording(bool on, const QString &outputPath = {});
+    bool isRecording() const { return m_recording; }
     void markFiltersDirty();
 
     // Track selection (AVStream index, or -1 to disable).
@@ -150,6 +152,8 @@ private:
     int m_stereoMode = 1;
     QString m_deviceId;
     QString m_deinterlace = QStringLiteral("auto");
+    bool m_recording = false;
+    QString m_recordPath;
     std::atomic<float> m_replayGainLinear{1.0f};
     bool m_deferredPlay = false;
 

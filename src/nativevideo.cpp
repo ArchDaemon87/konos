@@ -1,9 +1,11 @@
 #include "nativevideo.h"
 #include "effects.h"
 #include "locations.h"
+#include "nativeaudiodsp.h"
 #include "prefs.h"
 #include "version.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -54,43 +56,130 @@ QString dictVal(const AVDictionary *dict, std::initializer_list<const char *> ke
     return {};
 }
 
-QString buildAtempoChain(float rate)
-{
-    rate = std::clamp(rate, 0.25f, 4.0f);
-    if (std::abs(rate - 1.0f) < 0.005f)
-        return {};
-    QStringList parts;
-    float r = rate;
-    while (r > 2.0f) {
-        parts << QStringLiteral("atempo=2.0");
-        r *= 0.5f;
-    }
-    while (r < 0.5f) {
-        parts << QStringLiteral("atempo=0.5");
-        r *= 2.0f;
-    }
-    parts << QStringLiteral("atempo=%1").arg(double(r), 0, 'f', 4);
-    return parts.join(QLatin1Char(','));
-}
+// Live zero-reencode MPEG-TS stream-copy recorder driven directly by the demux loop.
+struct LiveRecorder {
+    AVFormatContext *outFmt = nullptr;
+    int inVideoIdx = -1;
+    int inAudioIdx = -1;
+    int outVideoIdx = -1;
+    int outAudioIdx = -1;
+    bool gotVideoKey = false;
+    int64_t baseVideoDts = AV_NOPTS_VALUE;
+    int64_t baseAudioDts = AV_NOPTS_VALUE;
+    QString path;
 
-QString buildVideoAudioFilterSpec(float rate, const EffectsData &ed)
-{
-    QStringList chain;
-    if (const QString tempo = buildAtempoChain(rate); !tempo.isEmpty())
-        chain << tempo;
-    if (ed.eqEnabled) {
-        const float preampDb = std::clamp(ed.eqPreamp - 12.0f, -20.0f, 20.0f);
-        if (std::abs(preampDb) > 0.05f)
-            chain << QStringLiteral("volume=%1dB").arg(double(preampDb), 0, 'f', 2);
-        static constexpr int kFreqs[Effects::kEqBandCount] = {60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000};
-        for (int i = 0; i < Effects::kEqBandCount && i < ed.eqBands.size(); ++i) {
-            const float g = std::clamp(ed.eqBands[i], -20.0f, 20.0f);
-            if (std::abs(g) > 0.05f)
-                chain << QStringLiteral("equalizer=f=%1:t=o:w=1.0:g=%2").arg(kFreqs[i]).arg(double(g), 0, 'f', 2);
+    bool isOpen() const { return outFmt != nullptr; }
+
+    bool start(const QString &filePath, AVFormatContext *inFmt, int vIdx, int aIdx)
+    {
+        stop();
+        if (filePath.isEmpty() || !inFmt || (vIdx < 0 && aIdx < 0))
+            return false;
+        QDir().mkpath(QFileInfo(filePath).absolutePath());
+        const QByteArray enc = QFile::encodeName(filePath);
+        if (avformat_alloc_output_context2(&outFmt, nullptr, "mpegts", enc.constData()) < 0 || !outFmt) {
+            stop();
+            return false;
         }
+        auto addStream = [&](int inIdx) -> int {
+            if (inIdx < 0 || unsigned(inIdx) >= inFmt->nb_streams)
+                return -1;
+            const AVStream *inSt = inFmt->streams[inIdx];
+            AVStream *outSt = avformat_new_stream(outFmt, nullptr);
+            if (!outSt)
+                return -1;
+            if (avcodec_parameters_copy(outSt->codecpar, inSt->codecpar) < 0)
+                return -1;
+            outSt->codecpar->codec_tag = 0;
+            outSt->time_base = inSt->time_base;
+            return outSt->index;
+        };
+        outVideoIdx = addStream(vIdx);
+        outAudioIdx = addStream(aIdx);
+        if (outVideoIdx < 0 && outAudioIdx < 0) {
+            stop();
+            return false;
+        }
+        if (!(outFmt->oformat->flags & AVFMT_NOFILE)) {
+            if (avio_open(&outFmt->pb, enc.constData(), AVIO_FLAG_WRITE) < 0) {
+                stop();
+                return false;
+            }
+        }
+        if (avformat_write_header(outFmt, nullptr) < 0) {
+            stop();
+            return false;
+        }
+        inVideoIdx = outVideoIdx >= 0 ? vIdx : -1;
+        inAudioIdx = outAudioIdx >= 0 ? aIdx : -1;
+        gotVideoKey = (inVideoIdx < 0);
+        baseVideoDts = AV_NOPTS_VALUE;
+        baseAudioDts = AV_NOPTS_VALUE;
+        path = filePath;
+        return true;
     }
-    return chain.join(QLatin1Char(','));
-}
+
+    void writePacket(AVFormatContext *inFmt, const AVPacket *src)
+    {
+        if (!outFmt || !inFmt || !src)
+            return;
+        int outIdx = -1;
+        int64_t *baseDts = nullptr;
+        if (src->stream_index == inVideoIdx && outVideoIdx >= 0) {
+            if (!gotVideoKey) {
+                if (!(src->flags & AV_PKT_FLAG_KEY))
+                    return;
+                gotVideoKey = true;
+            }
+            outIdx = outVideoIdx;
+            baseDts = &baseVideoDts;
+        } else if (src->stream_index == inAudioIdx && outAudioIdx >= 0) {
+            if (!gotVideoKey)
+                return;
+            outIdx = outAudioIdx;
+            baseDts = &baseAudioDts;
+        } else {
+            return;
+        }
+        AVPacket *dup = av_packet_clone(src);
+        if (!dup)
+            return;
+        const AVStream *inSt = inFmt->streams[src->stream_index];
+        const AVStream *outSt = outFmt->streams[outIdx];
+        const int64_t refDts = dup->dts != AV_NOPTS_VALUE ? dup->dts : dup->pts;
+        if (*baseDts == AV_NOPTS_VALUE && refDts != AV_NOPTS_VALUE)
+            *baseDts = refDts;
+        if (*baseDts != AV_NOPTS_VALUE) {
+            if (dup->pts != AV_NOPTS_VALUE)
+                dup->pts = std::max<int64_t>(0, dup->pts - *baseDts);
+            if (dup->dts != AV_NOPTS_VALUE)
+                dup->dts = std::max<int64_t>(0, dup->dts - *baseDts);
+        }
+        av_packet_rescale_ts(dup, inSt->time_base, outSt->time_base);
+        dup->stream_index = outIdx;
+        dup->pos = -1;
+        av_interleaved_write_frame(outFmt, dup);
+        av_packet_free(&dup);
+    }
+
+    void stop()
+    {
+        if (outFmt) {
+            if (outFmt->pb) {
+                av_write_trailer(outFmt);
+                avio_closep(&outFmt->pb);
+            }
+            avformat_free_context(outFmt);
+            outFmt = nullptr;
+        }
+        inVideoIdx = inAudioIdx = outVideoIdx = outAudioIdx = -1;
+        gotVideoKey = false;
+        baseVideoDts = baseAudioDts = AV_NOPTS_VALUE;
+        path.clear();
+    }
+
+    ~LiveRecorder() { stop(); }
+};
 
 // Thread-safe bounded packet queue with serial tags for instant seek flushing.
 struct PacketQueue {
@@ -216,72 +305,6 @@ struct PacketQueue {
         QMutexLocker lock(&mutex);
         return serial;
     }
-};
-
-struct AudioFilterGraph {
-    AVFilterGraph *graph = nullptr;
-    AVFilterContext *src = nullptr;
-    AVFilterContext *sink = nullptr;
-    QString spec;
-
-    void reset()
-    {
-        avfilter_graph_free(&graph);
-        src = nullptr;
-        sink = nullptr;
-        spec.clear();
-    }
-
-    bool init(int rateHz, const QString &filterSpec)
-    {
-        reset();
-        if (filterSpec.isEmpty())
-            return true;
-        graph = avfilter_graph_alloc();
-        if (!graph)
-            return false;
-        const AVFilter *abuffer = avfilter_get_by_name("abuffer");
-        const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
-        if (!abuffer || !abuffersink) {
-            reset();
-            return false;
-        }
-        const QByteArray args =
-            QStringLiteral("time_base=1/%1:sample_rate=%1:sample_fmt=flt:channel_layout=stereo").arg(rateHz).toUtf8();
-        if (avfilter_graph_create_filter(&src, abuffer, "in", args.constData(), nullptr, graph) < 0 ||
-            avfilter_graph_create_filter(&sink, abuffersink, "out", nullptr, nullptr, graph) < 0) {
-            reset();
-            return false;
-        }
-        AVFilterInOut *outputs = avfilter_inout_alloc();
-        AVFilterInOut *inputs = avfilter_inout_alloc();
-        if (!outputs || !inputs) {
-            avfilter_inout_free(&outputs);
-            avfilter_inout_free(&inputs);
-            reset();
-            return false;
-        }
-        outputs->name = av_strdup("in");
-        outputs->filter_ctx = src;
-        outputs->pad_idx = 0;
-        outputs->next = nullptr;
-        inputs->name = av_strdup("out");
-        inputs->filter_ctx = sink;
-        inputs->pad_idx = 0;
-        inputs->next = nullptr;
-        const QByteArray bytes = filterSpec.toUtf8();
-        const int rc = avfilter_graph_parse_ptr(graph, bytes.constData(), &inputs, &outputs, nullptr);
-        avfilter_inout_free(&inputs);
-        avfilter_inout_free(&outputs);
-        if (rc < 0 || avfilter_graph_config(graph, nullptr) < 0) {
-            reset();
-            return false;
-        }
-        spec = filterSpec;
-        return true;
-    }
-
-    ~AudioFilterGraph() { reset(); }
 };
 
 // On-demand yadif deinterlacer: only instantiated when frames are interlaced
@@ -425,6 +448,8 @@ public:
     bool dummyOutput = false;
     bool wantHwDecode = true;
     QString deviceId;
+    QString proxyUrl;
+    int preferredResolution = 0;
 
     PipeWireOut out;
     PacketQueue videoQ;
@@ -437,6 +462,7 @@ public:
     std::atomic<int> switchVideoStream{-2};
     std::atomic<int> switchSubStream{-2};
     std::atomic<bool> filtersDirty{false};
+    std::atomic<bool> recordDirty{false};
     std::atomic<float> rate{1.0f};
     std::atomic<qint64> audioDelayMs{0};
     std::atomic<qint64> currentTimeMs{0};
@@ -453,6 +479,8 @@ public:
     QMutex filterMutex;
     QString wantedFilterSpec;
     QString deinterlaceMode;
+    bool wantedRecording = false;
+    QString wantedRecordPath;
 
     QMutex wakeMutex;
     QWaitCondition wakeCond;
@@ -593,11 +621,19 @@ protected:
 
         AVDictionary *opts = nullptr;
         if (isRemote) {
+            const QString scheme = url.scheme().toLower();
             av_dict_set(&opts, "user_agent", "Konos/" KONOS_VERSION, 0);
-            av_dict_set(&opts, "reconnect", "1", 0);
-            av_dict_set(&opts, "reconnect_streamed", "1", 0);
-            av_dict_set(&opts, "reconnect_delay_max", "5", 0);
             av_dict_set(&opts, "rw_timeout", "15000000", 0);
+            if (scheme == QLatin1String("rtsp") || scheme == QLatin1String("rtsps")) {
+                av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+            } else {
+                av_dict_set(&opts, "reconnect", "1", 0);
+                av_dict_set(&opts, "reconnect_streamed", "1", 0);
+                av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+                av_dict_set(&opts, "icy", "1", 0);
+                if (!proxyUrl.isEmpty())
+                    av_dict_set(&opts, "http_proxy", proxyUrl.toUtf8().constData(), 0);
+            }
         }
         const QByteArray encoded = isRemote ? openTarget.toUtf8() : QFile::encodeName(openTarget);
         const int openRc = avformat_open_input(&fmt, encoded.constData(), nullptr, &opts);
@@ -616,6 +652,28 @@ protected:
         int bestVideo = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (bestVideo >= 0 && (fmt->streams[bestVideo]->disposition & AV_DISPOSITION_ATTACHED_PIC))
             bestVideo = -1;
+        // For adaptive HLS/DASH streams with multiple video variants, honor video/streamResolution.
+        if (isRemote && preferredResolution > 0) {
+            int chosenV = -1;
+            int bestDiff = INT_MAX;
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                const AVStream *st = fmt->streams[i];
+                if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || (st->disposition & AV_DISPOSITION_ATTACHED_PIC))
+                    continue;
+                const int h = st->codecpar->height;
+                if (h <= 0)
+                    continue;
+                // Prefer highest resolution <= preferredResolution; else closest above.
+                const int diff = (h <= preferredResolution) ? (preferredResolution - h)
+                                                            : (100000 + (h - preferredResolution));
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    chosenV = int(i);
+                }
+            }
+            if (chosenV >= 0)
+                bestVideo = chosenV;
+        }
         int bestAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestVideo, nullptr, 0);
 
         QList<StreamTrack> discoveredTracks;
@@ -819,25 +877,20 @@ protected:
                 SwrContext *swr = nullptr;
                 AVPacket *pkt = av_packet_alloc();
                 AVFrame *frame = av_frame_alloc();
-                AVFrame *fltFrame = av_frame_alloc();
-                AVFrame *sinkFrame = av_frame_alloc();
-                AudioFilterGraph filterGraph;
+                NativeAudioDsp dsp;
                 int openedStream = -1;
                 quint64 lastSerial = 0;
                 bool clockAnchored = false;
-                qint64 nextFltPts = 0;
                 std::vector<float> resampBuf;
 
                 auto closeAudio = [&] {
-                    filterGraph.reset();
+                    dsp.reset();
                     swr_free(&swr);
                     avcodec_free_context(&aCtx);
                     openedStream = -1;
                 };
                 auto guard = qScopeGuard([&] {
                     closeAudio();
-                    av_frame_free(&sinkFrame);
-                    av_frame_free(&fltFrame);
                     av_frame_free(&frame);
                     av_packet_free(&pkt);
                     audioFinished.store(true, std::memory_order_release);
@@ -886,8 +939,8 @@ protected:
                         QMutexLocker lock(&filterMutex);
                         spec = wantedFilterSpec;
                     }
-                    if (spec != filterGraph.spec)
-                        filterGraph.init(kOutSampleRate, spec);
+                    if (spec != dsp.spec())
+                        dsp.init(kOutSampleRate, spec);
                 };
 
                 auto writeOut = [&](const float *pcm, int frames, quint64 serial) -> bool {
@@ -917,30 +970,9 @@ protected:
                 };
 
                 auto pushPcm = [&](const float *pcm, int frames, quint64 serial) -> bool {
-                    if (frames <= 0)
-                        return true;
-                    if (!filterGraph.graph)
-                        return writeOut(pcm, frames, serial);
-                    av_frame_unref(fltFrame);
-                    fltFrame->format = AV_SAMPLE_FMT_FLT;
-                    fltFrame->sample_rate = kOutSampleRate;
-                    av_channel_layout_default(&fltFrame->ch_layout, kOutChannels);
-                    fltFrame->nb_samples = frames;
-                    fltFrame->pts = nextFltPts;
-                    nextFltPts += frames;
-                    if (av_frame_get_buffer(fltFrame, 0) < 0)
-                        return writeOut(pcm, frames, serial);
-                    std::memcpy(fltFrame->data[0], pcm, size_t(frames) * kOutChannels * sizeof(float));
-                    if (av_buffersrc_add_frame_flags(filterGraph.src, fltFrame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
-                        return writeOut(pcm, frames, serial);
-                    while (av_buffersink_get_frame(filterGraph.sink, sinkFrame) >= 0) {
-                        const bool ok =
-                            writeOut(reinterpret_cast<const float *>(sinkFrame->data[0]), sinkFrame->nb_samples, serial);
-                        av_frame_unref(sinkFrame);
-                        if (!ok)
-                            return false;
-                    }
-                    return true;
+                    return dsp.process(pcm, frames, [&](const float *outPcm, int outFrames) {
+                        return writeOut(outPcm, outFrames, serial);
+                    });
                 };
 
                 openAudioStream(activeAudio);
@@ -964,12 +996,11 @@ protected:
                             avcodec_flush_buffers(aCtx);
                         if (swr)
                             swr_convert(swr, nullptr, 0, nullptr, 0);
-                        if (filterGraph.graph)
-                            syncAudioFilters();
+                        if (dsp.isActive())
+                            dsp.init(kOutSampleRate, dsp.spec());
                         out.flush(out.playedFrames());
                         lastSerial = pktSerial;
                         clockAnchored = false;
-                        nextFltPts = 0;
                     }
 
                     if (filtersDirty.load(std::memory_order_relaxed))
@@ -991,13 +1022,9 @@ protected:
                                     break;
                             }
                         }
-                        if (filterGraph.graph && av_buffersrc_add_frame(filterGraph.src, nullptr) >= 0) {
-                            while (av_buffersink_get_frame(filterGraph.sink, sinkFrame) >= 0) {
-                                writeOut(reinterpret_cast<const float *>(sinkFrame->data[0]), sinkFrame->nb_samples,
-                                         pktSerial);
-                                av_frame_unref(sinkFrame);
-                            }
-                        }
+                        dsp.flush([&](const float *outPcm, int outFrames) {
+                            return writeOut(outPcm, outFrames, pktSerial);
+                        });
                         out.setFinished(true);
                         while (!abort.load(std::memory_order_acquire) && !out.isDrained() &&
                                audioQ.currentSerial() == pktSerial) {
@@ -1379,17 +1406,37 @@ protected:
         });
 
         // -----------------------------------------------------------------
-        // Demux Loop (runs on Session thread) + Embedded Subtitle Decoder
+        // Demux Loop (runs on Session thread) + Embedded Subtitle Decoder + Live Recorder
         AVPacket *pkt = av_packet_alloc();
         AVCodecContext *subCtx = nullptr;
+        LiveRecorder recorder;
         int activeSub = -1;
         bool activeSubIsBitmap = false;
+        QString lastIcyTitle = metaTitle;
         auto freePktAndSub = qScopeGuard([&] {
+            recorder.stop();
             avcodec_free_context(&subCtx);
             av_packet_free(&pkt);
         });
         if (!pkt)
             return;
+
+        auto syncRecorder = [&] {
+            recordDirty.store(false, std::memory_order_relaxed);
+            bool wantRec = false;
+            QString recPath;
+            {
+                QMutexLocker lock(&filterMutex);
+                wantRec = wantedRecording;
+                recPath = wantedRecordPath;
+            }
+            if (!wantRec) {
+                recorder.stop();
+            } else if (!recorder.isOpen() || recorder.path != recPath) {
+                recorder.start(recPath, fmt, activeVideo, activeAudio);
+            }
+        };
+        syncRecorder();
 
         auto closeSubStream = [&] {
             avcodec_free_context(&subCtx);
@@ -1641,10 +1688,14 @@ protected:
                 }
             }
 
+            if (recordDirty.load(std::memory_order_relaxed))
+                syncRecorder();
+
             emitTime(false);
 
             if (demuxEof) {
                 if (videoFinished.load(std::memory_order_acquire) && audioFinished.load(std::memory_order_acquire)) {
+                    recorder.stop();
                     emitTime(true);
                     QMetaObject::invokeMethod(
                         owner,
@@ -1669,6 +1720,23 @@ protected:
                     videoQ.pushEof();
                     audioQ.pushEof();
                     continue;
+                }
+                if (recorder.isOpen())
+                    recorder.writePacket(fmt, pkt);
+                if (isRemote) {
+                    const QString icy = dictVal(fmt->metadata, {"StreamTitle"});
+                    if (!icy.isEmpty() && icy != lastIcyTitle) {
+                        lastIcyTitle = icy;
+                        QMetaObject::invokeMethod(
+                            owner,
+                            [o = owner, g = gen, icy] {
+                                if (o->m_sessionGen != g)
+                                    return;
+                                o->m_title = icy;
+                                emit o->metaChanged();
+                            },
+                            Qt::QueuedConnection);
+                    }
                 }
                 hasPendingPkt = true;
             }
@@ -1767,7 +1835,7 @@ void NativeVideoPlayer::pushFilterSpecToSession()
 {
     if (!m_session)
         return;
-    const QString spec = buildVideoAudioFilterSpec(m_rate, fx().data());
+    const QString spec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
     {
         QMutexLocker lock(&m_session->filterMutex);
         m_session->wantedFilterSpec = spec;
@@ -1788,10 +1856,14 @@ void NativeVideoPlayer::startSession(const QString &location, qint64 startMs, bo
                      prefs().string("audio/output") == QLatin1String("dummy");
     s->wantHwDecode = prefs().flag("video/hw");
     s->deviceId = m_deviceId;
+    s->proxyUrl = prefs().string("network/proxy").trimmed();
+    s->preferredResolution = prefs().integer("video/streamResolution");
     s->rate.store(m_rate, std::memory_order_relaxed);
     s->audioDelayMs.store(m_audioDelayMs, std::memory_order_relaxed);
-    s->wantedFilterSpec = buildVideoAudioFilterSpec(m_rate, fx().data());
+    s->wantedFilterSpec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
     s->deinterlaceMode = m_deinterlace;
+    s->wantedRecording = m_recording;
+    s->wantedRecordPath = m_recordPath;
     m_session = s;
     s->start();
 }
@@ -1945,6 +2017,21 @@ void NativeVideoPlayer::setDeinterlace(const QString &mode)
     if (m_session) {
         QMutexLocker lock(&m_session->filterMutex);
         m_session->deinterlaceMode = mode;
+    }
+}
+
+void NativeVideoPlayer::setRecording(bool on, const QString &outputPath)
+{
+    m_recording = on;
+    m_recordPath = on ? outputPath : QString();
+    if (m_session) {
+        {
+            QMutexLocker lock(&m_session->filterMutex);
+            m_session->wantedRecording = m_recording;
+            m_session->wantedRecordPath = m_recordPath;
+        }
+        m_session->recordDirty.store(true, std::memory_order_release);
+        m_session->requestWake();
     }
 }
 

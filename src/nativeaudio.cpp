@@ -3,6 +3,7 @@
 #include "effects.h"
 #include "locations.h"
 #include "musicindex.h"
+#include "nativeaudiodsp.h"
 #include "prefs.h"
 #include "version.h"
 
@@ -24,9 +25,6 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavfilter/avfilter.h>
-#include <libavfilter/buffersink.h>
-#include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/dict.h>
@@ -100,47 +98,6 @@ QString cacheAttachedPic(AVFormatContext *fmt)
     return {};
 }
 
-// Builds a chained atempo filter string for arbitrary rates (0.25x..4.0x).
-QString buildAtempoFilter(float rate)
-{
-    rate = std::clamp(rate, 0.25f, 4.0f);
-    if (std::abs(rate - 1.0f) < 0.005f)
-        return {};
-    QStringList parts;
-    float r = rate;
-    while (r > 2.0f) {
-        parts << QStringLiteral("atempo=2.0");
-        r *= 0.5f;
-    }
-    while (r < 0.5f) {
-        parts << QStringLiteral("atempo=0.5");
-        r *= 2.0f;
-    }
-    parts << QStringLiteral("atempo=%1").arg(double(r), 0, 'f', 4);
-    return parts.join(QLatin1Char(','));
-}
-
-// Builds a native libavfilter filter spec for 10-band ISO EQ + atempo.
-QString buildAudioFilterSpec(float rate, const EffectsData &ed)
-{
-    QStringList chain;
-    if (const QString tempo = buildAtempoFilter(rate); !tempo.isEmpty())
-        chain << tempo;
-    if (ed.eqEnabled) {
-        // EffectsData::eqPreamp uses 12.0 dB as unity gain (matching classic 10-band EQ presets).
-        const float preampDb = std::clamp(ed.eqPreamp - 12.0f, -20.0f, 20.0f);
-        if (std::abs(preampDb) > 0.05f)
-            chain << QStringLiteral("volume=%1dB").arg(double(preampDb), 0, 'f', 2);
-        static constexpr int kFreqs[Effects::kEqBandCount] = {60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000};
-        for (int i = 0; i < Effects::kEqBandCount && i < ed.eqBands.size(); ++i) {
-            const float g = std::clamp(ed.eqBands[i], -20.0f, 20.0f);
-            if (std::abs(g) > 0.05f)
-                chain << QStringLiteral("equalizer=f=%1:t=o:w=1.0:g=%2").arg(kFreqs[i]).arg(double(g), 0, 'f', 2);
-        }
-    }
-    return chain.join(QLatin1Char(','));
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -156,6 +113,7 @@ public:
     bool dummyOutput = false;
     QString deviceId;
     QString replayGainMode;
+    QString proxyUrl;
 
     PipeWireOut out;
     std::atomic<bool> abort{false};
@@ -181,85 +139,6 @@ public:
         requestWake();
     }
 
-    struct FilterChain {
-        AVFilterGraph *graph = nullptr;
-        AVFilterContext *src = nullptr;
-        AVFilterContext *sink = nullptr;
-        QString spec;
-        int sampleRate = 0;
-
-        void reset()
-        {
-            avfilter_graph_free(&graph);
-            src = nullptr;
-            sink = nullptr;
-            spec.clear();
-            sampleRate = 0;
-        }
-
-        bool init(int rateHz, const QString &filterSpec)
-        {
-            reset();
-            if (filterSpec.isEmpty())
-                return true;
-            graph = avfilter_graph_alloc();
-            if (!graph)
-                return false;
-
-            const AVFilter *abuffer = avfilter_get_by_name("abuffer");
-            const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
-            if (!abuffer || !abuffersink) {
-                reset();
-                return false;
-            }
-
-            const QByteArray args =
-                QStringLiteral("time_base=1/%1:sample_rate=%1:sample_fmt=flt:channel_layout=stereo")
-                    .arg(rateHz)
-                    .toUtf8();
-            if (avfilter_graph_create_filter(&src, abuffer, "in", args.constData(), nullptr, graph) < 0) {
-                reset();
-                return false;
-            }
-            if (avfilter_graph_create_filter(&sink, abuffersink, "out", nullptr, nullptr, graph) < 0) {
-                reset();
-                return false;
-            }
-
-            AVFilterInOut *outputs = avfilter_inout_alloc();
-            AVFilterInOut *inputs = avfilter_inout_alloc();
-            if (!outputs || !inputs) {
-                avfilter_inout_free(&outputs);
-                avfilter_inout_free(&inputs);
-                reset();
-                return false;
-            }
-            outputs->name = av_strdup("in");
-            outputs->filter_ctx = src;
-            outputs->pad_idx = 0;
-            outputs->next = nullptr;
-
-            inputs->name = av_strdup("out");
-            inputs->filter_ctx = sink;
-            inputs->pad_idx = 0;
-            inputs->next = nullptr;
-
-            const QByteArray specBytes = filterSpec.toUtf8();
-            const int rc = avfilter_graph_parse_ptr(graph, specBytes.constData(), &inputs, &outputs, nullptr);
-            avfilter_inout_free(&inputs);
-            avfilter_inout_free(&outputs);
-            if (rc < 0 || avfilter_graph_config(graph, nullptr) < 0) {
-                reset();
-                return false;
-            }
-            spec = filterSpec;
-            sampleRate = rateHz;
-            return true;
-        }
-
-        ~FilterChain() { reset(); }
-    };
-
 protected:
     void run() override
     {
@@ -268,14 +147,10 @@ protected:
         SwrContext *swr = nullptr;
         AVPacket *pkt = nullptr;
         AVFrame *frame = nullptr;
-        AVFrame *fltFrame = nullptr;
-        AVFrame *sinkFrame = nullptr;
-        FilterChain filterChain;
+        NativeAudioDsp dsp;
 
         auto cleanup = qScopeGuard([&] {
-            filterChain.reset();
-            av_frame_free(&sinkFrame);
-            av_frame_free(&fltFrame);
+            dsp.reset();
             av_frame_free(&frame);
             av_packet_free(&pkt);
             swr_free(&swr);
@@ -330,6 +205,8 @@ protected:
             av_dict_set(&opts, "reconnect_delay_max", "5", 0);
             av_dict_set(&opts, "icy", "1", 0);
             av_dict_set(&opts, "rw_timeout", "15000000", 0);
+            if (!proxyUrl.isEmpty())
+                av_dict_set(&opts, "http_proxy", proxyUrl.toUtf8().constData(), 0);
         }
 
         const QByteArray encoded = isRemote ? openTarget.toUtf8() : QFile::encodeName(openTarget);
@@ -492,14 +369,12 @@ protected:
 
         pkt = av_packet_alloc();
         frame = av_frame_alloc();
-        fltFrame = av_frame_alloc();
-        sinkFrame = av_frame_alloc();
-        if (!pkt || !frame || !fltFrame || !sinkFrame) {
+        if (!pkt || !frame) {
             postError(QObject::tr("Could not open “%1”.").arg(location));
             return;
         }
 
-        // Build initial filter chain if tempo != 1.0 or EQ is active (spec computed on GUI thread).
+        // Build initial DSP chain if tempo != 1.0 or audio effects are active.
         auto syncFilters = [&] {
             filtersDirty.store(false, std::memory_order_relaxed);
             QString spec;
@@ -507,8 +382,8 @@ protected:
                 QMutexLocker lock(&filterMutex);
                 spec = wantedFilterSpec;
             }
-            if (spec != filterChain.spec)
-                filterChain.init(kOutSampleRate, spec);
+            if (spec != dsp.spec())
+                dsp.init(kOutSampleRate, spec);
         };
         syncFilters();
 
@@ -520,7 +395,6 @@ protected:
         bool demuxEof = false;
         bool decoderFlushed = false;
         bool clockSynced = (streamPosMs > 0);
-        qint64 nextFilterPts = 0;
 
         auto writeAllToOut = [&](const float *interleaved, int frames) -> bool {
             int offset = 0;
@@ -566,33 +440,7 @@ protected:
         };
 
         auto pushResampled = [&](const float *pcm, int frames) -> bool {
-            if (frames <= 0)
-                return true;
-            if (!filterChain.graph)
-                return writeAllToOut(pcm, frames);
-
-            // Feed through libavfilter (atempo / 10-band EQ).
-            av_frame_unref(fltFrame);
-            fltFrame->format = AV_SAMPLE_FMT_FLT;
-            fltFrame->sample_rate = kOutSampleRate;
-            av_channel_layout_default(&fltFrame->ch_layout, kOutChannels);
-            fltFrame->nb_samples = frames;
-            fltFrame->pts = nextFilterPts;
-            nextFilterPts += frames;
-            if (av_frame_get_buffer(fltFrame, 0) < 0)
-                return writeAllToOut(pcm, frames);
-            std::memcpy(fltFrame->data[0], pcm, size_t(frames) * kOutChannels * sizeof(float));
-
-            if (av_buffersrc_add_frame_flags(filterChain.src, fltFrame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
-                return writeAllToOut(pcm, frames);
-            while (av_buffersink_get_frame(filterChain.sink, sinkFrame) >= 0) {
-                const bool ok =
-                    writeAllToOut(reinterpret_cast<const float *>(sinkFrame->data[0]), sinkFrame->nb_samples);
-                av_frame_unref(sinkFrame);
-                if (!ok)
-                    return false;
-            }
-            return true;
+            return dsp.process(pcm, frames, writeAllToOut);
         };
 
         while (!abort.load(std::memory_order_acquire)) {
@@ -604,13 +452,12 @@ protected:
                 if (av_seek_frame(fmt, -1, targetUs, AVSEEK_FLAG_BACKWARD) >= 0) {
                     avcodec_flush_buffers(codecCtx);
                     swr_convert(swr, nullptr, 0, nullptr, 0);
-                    if (filterChain.graph)
-                        syncFilters();
+                    if (dsp.isActive())
+                        dsp.init(kOutSampleRate, dsp.spec());
                     out.flush((clampedSeek * kOutSampleRate) / 1000);
                     demuxEof = false;
                     decoderFlushed = false;
                     clockSynced = true;
-                    nextFilterPts = 0;
                     currentTimeMs.store(clampedSeek, std::memory_order_release);
                     QMetaObject::invokeMethod(
                         owner,
@@ -724,12 +571,7 @@ protected:
                     if (flushed > 0)
                         pushResampled(resampBuf.data(), flushed);
                 }
-                if (filterChain.graph && av_buffersrc_add_frame(filterChain.src, nullptr) >= 0) {
-                    while (av_buffersink_get_frame(filterChain.sink, sinkFrame) >= 0) {
-                        writeAllToOut(reinterpret_cast<const float *>(sinkFrame->data[0]), sinkFrame->nb_samples);
-                        av_frame_unref(sinkFrame);
-                    }
-                }
+                dsp.flush(writeAllToOut);
 
                 out.setFinished(true);
                 while (!abort.load(std::memory_order_acquire) && !out.isDrained()) {
@@ -814,7 +656,7 @@ void NativeAudioPlayer::pushFilterSpecToWorker()
 {
     if (!m_worker)
         return;
-    const QString spec = buildAudioFilterSpec(m_rate, fx().data());
+    const QString spec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
     {
         QMutexLocker lock(&m_worker->filterMutex);
         m_worker->wantedFilterSpec = spec;
@@ -835,7 +677,8 @@ void NativeAudioPlayer::startWorker(const QString &location, qint64 startMs, boo
                      prefs().string("audio/output") == QLatin1String("dummy");
     w->deviceId = m_deviceId;
     w->replayGainMode = prefs().string("audio/replayGain");
-    w->wantedFilterSpec = buildAudioFilterSpec(m_rate, fx().data());
+    w->proxyUrl = prefs().string("network/proxy").trimmed();
+    w->wantedFilterSpec = NativeAudioDsp::buildFilterSpec(m_rate, fx().data(), kOutSampleRate);
     m_worker = w;
     w->start();
 }

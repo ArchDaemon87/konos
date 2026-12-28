@@ -32,6 +32,7 @@
 #include "mediadialogs.h"
 #include "musicindex.h"
 #include "nativeaudio.h"
+#include "nativeaudiodsp.h"
 #include "nativesubtitles.h"
 #include "netfeeds.h"
 #include "opensubtitles.h"
@@ -283,6 +284,9 @@ private slots:
     void nativeSubtitlesLibassRendersStyledAss();
     void nativeSubtitlesBitmapPgsAndVobSubOverlay();
     void nativeVideoEngineRendersEmbeddedAssWithoutVlcFallback();
+    void nativeAudioDspBuildsAndProcessesFullFilterChain();
+    void nativePlayerKeepsNativeEngineWithAudioEffectsAndRecording();
+    void nativeVideoRoutesNetworkAndAdaptiveStreams();
     void windowLoadsAndAnswersTheKeyboard();
 };
 
@@ -2367,6 +2371,166 @@ void KonosTests::nativeVideoEngineRendersEmbeddedAssWithoutVlcFallback()
     QVERIFY(!player.hasSubtitleOverlay());
     QVERIFY(player.isNativeSubtitleActive());
     fx().d().subEmbeddedStyle = true;
+}
+
+void KonosTests::nativeAudioDspBuildsAndProcessesFullFilterChain()
+{
+    EffectsData ed;
+    // Bypass when nothing is enabled at 1.0x.
+    QVERIFY(NativeAudioDsp::buildFilterSpec(1.0f, ed, 48000).isEmpty());
+
+    // Enable EQ + Compressor + Headphone Spatializer + Stereo Widen + Normalize + 1.25x tempo.
+    ed.eqEnabled = true;
+    ed.eqTwoPass = true;
+    ed.eqPreamp = 14.0f;
+    ed.eqBands = {3.0f, 2.0f, 0.0f, -1.0f, 0.0f, 1.5f, 2.5f, 3.0f, 2.0f, 1.0f};
+    ed.compEnabled = true;
+    ed.spatialEnabled = true;
+    ed.spatialMode = 0; // headphone bs2b
+    ed.widenEnabled = true;
+    ed.normalize = true;
+
+    const QString specHp = NativeAudioDsp::buildFilterSpec(1.25f, ed, 48000);
+    QVERIFY(specHp.contains("atempo="));
+    QVERIFY(specHp.contains("equalizer="));
+    QVERIFY(specHp.contains("acompressor="));
+    QVERIFY(specHp.contains("stereowiden="));
+    QVERIFY(specHp.contains("dynaudnorm="));
+    QVERIFY(specHp.contains("aformat=sample_fmts=flt:channel_layouts=stereo:sample_rates=48000"));
+
+    // Generate 4096 stereo frames of 440 Hz sine wave.
+    std::vector<float> sine(4096 * 2);
+    for (int i = 0; i < 4096; ++i) {
+        const float v = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / 48000.0f);
+        sine[size_t(i) * 2] = v;
+        sine[size_t(i) * 2 + 1] = v;
+    }
+
+    auto verifyChain = [&](const QString &spec) {
+        NativeAudioDsp dsp;
+        QVERIFY2(dsp.init(48000, spec), qPrintable(spec));
+        QVERIFY(dsp.isActive());
+        int totalOut = 0;
+        float peak = 0.0f;
+        bool allFinite = true;
+        auto collect = [&](const float *pcm, int frames) {
+            totalOut += frames;
+            for (int i = 0; i < frames * 2; ++i) {
+                if (!std::isfinite(pcm[i]))
+                    allFinite = false;
+                peak = qMax(peak, std::abs(pcm[i]));
+            }
+            return true;
+        };
+        QVERIFY(dsp.process(sine.data(), 4096, collect));
+        dsp.flush(collect);
+        QVERIFY(allFinite);
+        QVERIFY(totalOut > 1000);
+        QVERIFY(peak > 0.01f);
+    };
+
+    verifyChain(specHp);
+
+    // Also test room reverb spatializer mode (spatialMode == 1).
+    ed.spatialMode = 1;
+    ed.reverbSize = 7.0f;
+    ed.reverbWidth = 8.0f;
+    ed.reverbWet = 4.0f;
+    ed.reverbDry = 6.0f;
+    ed.reverbDamp = 4.0f;
+    const QString specRoom = NativeAudioDsp::buildFilterSpec(1.0f, ed, 48000);
+    QVERIFY(specRoom.contains("aecho="));
+    verifyChain(specRoom);
+}
+
+void KonosTests::nativePlayerKeepsNativeEngineWithAudioEffectsAndRecording()
+{
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        QSKIP("ffmpeg not installed");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString mp4Path = dir.filePath("rec_src.mp4");
+    QProcess p;
+    p.start(ffmpeg, {"-y",
+                     "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=0.8",
+                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.8",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-g", "10",
+                     "-c:a", "aac", "-b:a", "96k",
+                     mp4Path});
+    QVERIFY(p.waitForFinished(20000));
+    if (p.exitCode() != 0)
+        QSKIP("ffmpeg could not encode MP4 test clip");
+
+    const QString cfgDir = dir.filePath("cfg");
+    const QString recDir = dir.filePath("recordings");
+    QVERIFY(QDir().mkpath(cfgDir));
+    QVERIFY(QDir().mkpath(recDir));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+    prefs().set("record/dir", recDir);
+
+    fx().resetGroup(Effects::Equalizer);
+    fx().resetGroup(Effects::AudioFilters);
+    fx().d().eqEnabled = true;
+    fx().d().compEnabled = true;
+    fx().d().widenEnabled = true;
+    fx().d().normalize = true;
+    auto resetFx = qScopeGuard([] {
+        fx().resetGroup(Effects::Equalizer);
+        fx().resetGroup(Effects::AudioFilters);
+    });
+
+    Player player;
+    QVERIFY(player.isValid());
+    player.setRecording(true);
+
+    QSignalSpy endSpy(&player, &Player::endReached);
+    player.open(mp4Path, 0, false);
+    // Stays 100% native even with full audio DSP chain + live MPEG-TS recording!
+    QVERIFY(player.isUsingNativeVideo());
+    QVERIFY(!player.recordingPath().isEmpty());
+
+    QTRY_VERIFY_WITH_TIMEOUT(endSpy.count() >= 1, 5000);
+    player.setRecording(false);
+    QCOMPARE(player.state(), Player::Ended);
+
+    const QFileInfo recInfo(player.recordingPath());
+    QVERIFY2(recInfo.exists() && recInfo.size() > 2048, qPrintable(player.recordingPath()));
+}
+
+void KonosTests::nativeVideoRoutesNetworkAndAdaptiveStreams()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    prefs().reload();
+    prefs().set("audio/output", QStringLiteral("dummy"));
+
+    Player player;
+    QVERIFY(player.isValid());
+
+    // Deferred paused opens check engine routing cleanly without making network calls.
+    player.open(QStringLiteral("https://stream.example.invalid/live/playlist.m3u8"), 0, true);
+    QVERIFY(player.isUsingNativeVideo());
+
+    player.open(QStringLiteral("https://radio.example.invalid/stream"), 0, true);
+    QVERIFY(player.isUsingNativeVideo());
+
+    player.open(QStringLiteral("rtsp://camera.example.invalid:554/main"), 0, true);
+    QVERIFY(player.isUsingNativeVideo());
+
+    player.open(QStringLiteral("https://cdn.example.invalid/track.flac"), 0, true);
+    QVERIFY(player.isUsingNativeAudio());
+
+    // Optical discs stay on libVLC until Phase 5.
+    player.open(QStringLiteral("dvd:///dev/sr0"), 0, true);
+    QVERIFY(!player.isUsingNativeVideo());
+    QVERIFY(!player.isUsingNativeAudio());
 }
 
 void KonosTests::windowLoadsAndAnswersTheKeyboard()

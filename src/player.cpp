@@ -265,6 +265,14 @@ Player::Player(QObject *parent) : QObject(parent)
     connect(m_nativeVideo, &NativeVideoPlayer::tracksChanged, this, [this] {
         if (!m_useNativeVideo)
             return;
+        // Remote extensionless audio streams (internet radio) have no video track:
+        // enable the 60 FPS native visualizer when active.
+        const bool hasVid = !videoTracks().isEmpty();
+        const bool wantVis = !hasVid && !m_visualizer.isEmpty();
+        if (m_visualActive != wantVis) {
+            m_visualActive = wantVis;
+            emit visualizerChanged();
+        }
         emit tracksChanged();
     });
     connect(m_nativeVideo, &NativeVideoPlayer::chaptersChanged, this, [this] {
@@ -802,11 +810,6 @@ bool Player::canUseNativeAudio(const QString &location) const
         return false;
     if (Disc::isDiscLocation(location))
         return false;
-    // Legacy VLC-only audio filter chains (compressor/spatializer/widen/normalize)
-    // move to native libavfilter in Phase 4; 10-band EQ, tempo, ReplayGain, and
-    // stereo routing already run natively in Phase 1.
-    if (!audioChain().isEmpty())
-        return false;
     const QUrl url(location);
     const bool isUrl = url.isValid() && url.scheme().size() > 1;
     if (isUrl && !url.isLocalFile()) {
@@ -820,13 +823,11 @@ bool Player::canUseNativeAudio(const QString &location) const
 
 bool Player::canUseNativeVideo(const QString &location) const
 {
-    if (location.isEmpty() || m_recording || m_renderer || m_forceSoftware)
+    if (location.isEmpty() || m_renderer || m_forceSoftware)
         return false;
     if (Disc::isDiscLocation(location) || m_mediaOptions.contains(location))
         return false;
-    if (!audioChain().isEmpty())
-        return false;
-    // External audio dubs stay on libVLC until Phase 4; external subtitles work natively.
+    // External audio dubs stay on libVLC until Phase 5 cleanup; external subtitles work natively.
     for (const QString &s : m_slaves) {
         if (s.startsWith(QLatin1String("audio:")))
             return false;
@@ -835,11 +836,15 @@ bool Player::canUseNativeVideo(const QString &location) const
     const bool isUrl = url.isValid() && url.scheme().size() > 1;
     if (isUrl && !url.isLocalFile()) {
         const QString scheme = url.scheme().toLower();
-        return (scheme == QLatin1String("http") || scheme == QLatin1String("https")) &&
-               Library::isVideoFile(url.path());
+        return scheme == QLatin1String("http") || scheme == QLatin1String("https") ||
+               scheme == QLatin1String("rtsp") || scheme == QLatin1String("rtsps") ||
+               scheme == QLatin1String("rtp") || scheme == QLatin1String("udp") ||
+               scheme == QLatin1String("mms") || scheme == QLatin1String("mmsh");
     }
     const QString localPath = (isUrl && url.isLocalFile()) ? url.toLocalFile() : location;
-    return Library::isVideoFile(localPath) && QFileInfo::exists(localPath);
+    if (!QFileInfo::exists(localPath))
+        return false;
+    return Library::isVideoFile(localPath) || (m_recording && Library::isAudioFile(localPath));
 }
 
 void Player::discoverNativeExternalSubs(const QString &location)
@@ -975,6 +980,16 @@ void Player::open(const QString &location, qint64 startMs, bool startPaused)
         m_nativeVideo->setAudioDelay(m_audioDelay);
         m_nativeVideo->setDeinterlace(m_deinterlace);
         m_nativeVideo->setAllow10Bit(m_allow10Bit.load(std::memory_order_relaxed));
+        if (m_recording) {
+            const QString recDir = prefs().string("record/dir");
+            QDir().mkpath(recDir);
+            m_recordPath = recDir + QLatin1Char('/') + QFileInfo(title()).completeBaseName() + QLatin1Char(' ') +
+                           QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh.mm.ss")) +
+                           QStringLiteral(".ts");
+            m_nativeVideo->setRecording(true, m_recordPath);
+        } else {
+            m_nativeVideo->setRecording(false);
+        }
         emit mediaChanged();
         if (prevVisualActive != m_visualActive)
             emit visualizerChanged();
@@ -2286,6 +2301,20 @@ void Player::setRecording(bool on)
     if (on == m_recording)
         return;
     m_recording = on;
+    if (m_useNativeVideo) {
+        if (on) {
+            const QString recDir = prefs().string("record/dir");
+            QDir().mkpath(recDir);
+            m_recordPath = recDir + QLatin1Char('/') + QFileInfo(title()).completeBaseName() + QLatin1Char(' ') +
+                           QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh.mm.ss")) +
+                           QStringLiteral(".ts");
+            m_nativeVideo->setRecording(true, m_recordPath);
+        } else {
+            m_nativeVideo->setRecording(false);
+        }
+        emit recordingChanged(on);
+        return;
+    }
     emit recordingChanged(on);
     if (!m_location.isEmpty())
         restart();
@@ -2404,22 +2433,15 @@ void Player::applySubtitleFilter(void *o)
 void Player::applyEffects(Effects::Group group)
 {
     if (m_useNativeAudio) {
-        if (group == Effects::Equalizer) {
+        if (group == Effects::Equalizer || group == Effects::AudioFilters)
             m_nativeAudio->markFiltersDirty();
-        } else if (group == Effects::AudioFilters && !audioChain().isEmpty() && hasMedia() &&
-                   m_state != Stopped && m_state != Ended) {
-            restart(); // switch to libVLC for compressor/spatializer until Phase 4
-        }
         return;
     }
     if (m_useNativeVideo) {
         switch (group) {
         case Effects::Equalizer:
-            m_nativeVideo->markFiltersDirty();
-            break;
         case Effects::AudioFilters:
-            if (!audioChain().isEmpty() && hasMedia() && m_state != Stopped && m_state != Ended)
-                restart(); // switch to libVLC for compressor/spatializer until Phase 4
+            m_nativeVideo->markFiltersDirty();
             break;
         case Effects::VideoAdjust:
         case Effects::Crop:
